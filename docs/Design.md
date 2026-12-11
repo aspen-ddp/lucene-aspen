@@ -56,7 +56,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
 chunk except a file's last is full, so the chunk for an offset is a division.
 
-## Writing and committing *(planned)*
+## Writing and committing *(locks and output built)*
 
 - `createOutput` inserts a `Writing` entry (must not exist). Writes are buffered (1 MiB) and appended to the current
   chunk; a new chunk is allocated in the transaction that adds it to the chunk map. `close` marks the entry `Complete`,
@@ -75,6 +75,15 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   second `close` does nothing. Only `write.lock` fences transactions. Every metadata-changing writer
   transaction takes a shared revision lock on the fence (`FenceHolder.guard`), so a writer that lost the lock can change
   nothing. Data appends are not fenced; they are harmless since only a fenced `close` makes a file visible.
+- `AspenIndexOutput` buffers `writeBufferSize` bytes. A flush appends to the current chunk (`tx.append` at the
+  `AppendPosition` held, re-read after the first chunk's allocation) and splits at buffer and chunk boundaries, so no
+  append exceeds the chunk size and none is empty. The first bytes of each new chunk are the allocation's initial
+  content, in one fenced transaction that also calls `FileTable.prepareAddChunk` (chunk key, `chunkCount + 1`, length
+  so far). Both are retried by `LeaseManager.retrying`. After an unknown outcome a new chunk is recognised by its chunk
+  key existing, an append by `readAppendPosition` showing the revision of an attempted transaction. Appends are not
+  fenced; a fenced writer fails `WriterFenced` fast on the next chunk or `close`. A content IDA that cannot append is
+  `UnsupportedContentIda`. Flush and `close` block (bounded by `ioTimeout`); a failed flush breaks the output, so later
+  writes and `close` throw `IOException` and the entry stays `Writing`. `close` flushes and completes the entry.
 - `rename` is one transaction, so a Lucene commit (`pending_segments_N` to `segments_N`) is one atomic Aspen
   transaction.
 

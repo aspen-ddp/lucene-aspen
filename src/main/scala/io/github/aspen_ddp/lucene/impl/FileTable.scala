@@ -40,7 +40,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
   /** Runs one commit attempt. When it ends aborted and `fence` has moved on since the holder took it, the writer was
     * taken over: the retrying ends with `WriterFenced` instead of repeating aborts until the timeout
     */
-  private def guarded[T](fence: Option[FenceHolder])(attempt: => Future[T]): Future[T] =
+  private[impl] def guarded[T](fence: Option[FenceHolder])(attempt: => Future[T]): Future[T] =
     attempt.recoverWith:
       case aborted: TransactionAborted =>
         fence match
@@ -128,6 +128,10 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
               val done = current.copy(state = FileState.Complete, length = length)
               tree(Keys.FilesTree, timed).prepareUpdates(
                 List(TKVLInsert(key, Value(done.toArray), requiredRevision = Some(vs.revision))), Nil))
+
+  /** The pointer stored for chunk number `index` of file `fileId`, if that chunk was added */
+  def chunkPointer(fileId: UUID, index: Int, reader: ObjectReader): Future[Option[DataObjectPointer]] =
+    tree(Keys.ChunksTree, reader).get(Keys.chunkKey(fileId, index)).map(_.map(vs => DataObjectPointer(vs.value.bytes)))
 
   def lookup(name: String, reader: ObjectReader): Future[Option[FileEntry]] =
     tree(Keys.FilesTree, reader).get(Keys.fileKey(name)).map(_.map(entryOf))
