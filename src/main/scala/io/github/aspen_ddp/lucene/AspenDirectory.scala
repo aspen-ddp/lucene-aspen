@@ -85,13 +85,18 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     if name == AspenDirectory.WriteLock then
       val mine = Some(holder)
       writerFence.set(mine)
-      val wrapped = new Lock:
+      lazy val self: Option[Lock] = Some(wrapped)
+      lazy val wrapped: Lock = new Lock:
         override def ensureValid(): Unit = lock.ensureValid()
         override def close(): Unit =
           writerFence.compareAndSet(mine, None)
-          heldLock.compareAndSet(Some(this), None)
+          heldLock.compareAndSet(self, None)
           lock.close()
-      heldLock.set(Some(wrapped))
+      heldLock.set(self)
+      if closed.get() then
+        // The directory closed while the lock was being obtained: close() may have missed it
+        try wrapped.close() catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name}: $e")
+        throw new AlreadyClosedException(s"AspenDirectory(${index.name}) is closed")
       wrapped
     else lock
 

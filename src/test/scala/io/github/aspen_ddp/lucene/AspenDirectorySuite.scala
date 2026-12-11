@@ -98,3 +98,31 @@ class AspenDirectorySuite extends LuceneAspenSuite:
         finally
           d1.close(); d2.close()
     yield succeed
+
+  atest("a second obtainLock(write.lock) on the same instance fails LockObtainFailedException"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val d = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          val l = d.obtainLock("write.lock")
+          intercept[LockObtainFailedException](d.obtainLock("write.lock"))
+          l.close()
+        finally d.close()
+    yield succeed
+
+  atest("closing the lock, then the directory, closes the lock once and leaves a later owner alone"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val d1 = AspenDirectory.open(index, opts)(using executionContext)
+        val d2 = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          d1.obtainLock("write.lock").close()
+          val l2 = d2.obtainLock("write.lock")
+          d1.close()
+          l2.ensureValid()
+          l2.close()
+        finally
+          d1.close(); d2.close()
+    yield succeed
