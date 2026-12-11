@@ -1,11 +1,11 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.{ObjectReader, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{ObjectReader, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, Value}
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
 
 import java.io.IOException
 import java.nio.ByteBuffer
@@ -37,6 +37,20 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
   /** Reads settled, so a retry sees an earlier attempt that committed whatever the stores have applied yet */
   private def settledReader(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
 
+  /** Runs one commit attempt. When it ends aborted and `fence` has moved on since the holder took it, the writer was
+    * taken over: the retrying ends with `WriterFenced` instead of repeating aborts until the timeout
+    */
+  private def guarded[T](fence: Option[FenceHolder])(attempt: => Future[T]): Future[T] =
+    attempt.recoverWith:
+      case aborted: TransactionAborted =>
+        fence match
+          case None => Future.failed(aborted)
+          case Some(h) =>
+            client.settledReaderBy(options.ioTimeout.fromNow).read(h.pointer).transformWith:
+              case scala.util.Success(st) if st.revision != h.revision =>
+                Future.failed(StopRetrying(new WriterFenced("The writer lock was taken over by another writer")))
+              case _ => Future.failed(aborted)
+
   /** Creates the file `name` in state `Writing`, with its own empty readers object. Fails `FileAlreadyExistsException`
     * if the name exists
     */
@@ -58,7 +72,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
         case Some(_) => Future.failed(StopRetrying(new FileAlreadyExistsException(name)))
         case None =>
           index.metadataAllocator.flatMap: alloc =>
-            client.transact: tx =>
+            guarded(fence)(client.transact: tx =>
               given Transaction = tx
               fence.foreach(_.guard(tx))
               tx.replaySafe("a replay after the entry exists aborts on its requireDoesNotExist")
@@ -67,7 +81,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
                 entry = FileEntry(fileId, FileState.Writing, 0L, index.config.chunkSize, 0, readers)
                 _ <- tree(Keys.FilesTree, timed).prepareUpdates(
                   List(TKVLInsert(key, Value(entry.toArray), requireDoesNotExist = true)), Nil)
-              yield entry
+              yield entry)
             .recoverWith:
               case _: KeyAlreadyExists => exists().transform(identity, StopRetrying(_))
 
@@ -108,12 +122,12 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
             if current.length == length then Future.unit
             else Future.failed(StopRetrying(new IOException(s"File $name is already complete with length ${current.length}")))
           else
-            client.transact: tx =>
+            guarded(fence)(client.transact: tx =>
               given Transaction = tx
               fence.foreach(_.guard(tx))
               val done = current.copy(state = FileState.Complete, length = length)
               tree(Keys.FilesTree, timed).prepareUpdates(
-                List(TKVLInsert(key, Value(done.toArray), requiredRevision = Some(vs.revision))), Nil)
+                List(TKVLInsert(key, Value(done.toArray), requiredRevision = Some(vs.revision))), Nil))
 
   def lookup(name: String, reader: ObjectReader): Future[Option[FileEntry]] =
     tree(Keys.FilesTree, reader).get(Keys.fileKey(name)).map(_.map(entryOf))
@@ -152,38 +166,35 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
     // File ids of the entries moved by the attempts sent so far: dest holding one, with src gone, is this call's move
     val sent = ConcurrentHashMap.newKeySet[UUID]()
 
-    def moved(): Future[Boolean] =
+    def state(): Future[(Option[ValueState], Option[ValueState])] =
       val files = tree(Keys.FilesTree, settled)
       for
         s <- files.get(srcKey)
         d <- files.get(destKey)
-      yield s.isEmpty && d.exists(vs => sent.contains(entryOf(vs).fileId))
+      yield (s, d)
+
+    def isMoved(s: Option[ValueState], d: Option[ValueState]): Boolean =
+      s.isEmpty && d.exists(vs => sent.contains(entryOf(vs).fileId))
 
     retrying: _ =>
-      moved().flatMap:
-        case true => Future.unit
-        case false =>
-          val files = tree(Keys.FilesTree, settled)
-          for
-            s <- files.get(srcKey)
-            d <- files.get(destKey)
-            _ <- (s, d) match
-              case (None, _) => Future.failed(new NoSuchFileException(src))
-              case (_, Some(_)) => Future.failed(new FileAlreadyExistsException(dest))
-              case (Some(sv), None) =>
-                sent.add(entryOf(sv).fileId)
-                client.transact: tx =>
-                  given Transaction = tx
-                  fence.foreach(_.guard(tx))
-                  tree(Keys.FilesTree, timed).prepareUpdates(
-                    List(TKVLInsert(destKey, sv.value, requireDoesNotExist = true)), Nil,
-                    deletesAtRevision = List(srcKey -> sv.revision))
-                .recoverWith:
-                  case _: KeyAlreadyExists =>
-                    moved().flatMap:
-                      case true => Future.unit
-                      case false => Future.failed(new FileAlreadyExistsException(dest))
-          yield ()
+      state().flatMap: (s, d) =>
+        if isMoved(s, d) then Future.unit
+        else (s, d) match
+          case (None, _) => Future.failed(new NoSuchFileException(src))
+          case (_, Some(_)) => Future.failed(new FileAlreadyExistsException(dest))
+          case (Some(sv), None) =>
+            sent.add(entryOf(sv).fileId)
+            guarded(fence)(client.transact: tx =>
+              given Transaction = tx
+              fence.foreach(_.guard(tx))
+              tree(Keys.FilesTree, timed).prepareUpdates(
+                List(TKVLInsert(destKey, sv.value, requireDoesNotExist = true)), Nil,
+                deletesAtRevision = List(srcKey -> sv.revision)))
+            .recoverWith:
+              case _: KeyAlreadyExists =>
+                state().flatMap: (s2, d2) =>
+                  if isMoved(s2, d2) then Future.unit
+                  else Future.failed(new FileAlreadyExistsException(dest))
 
   /** Removes the entry `name` and queues it in the pending tree, in phase `Pending`, for reclamation. Fails
     * `NoSuchFileException` if there is none
@@ -208,7 +219,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
         case Some(vs) =>
           val entry = entryOf(vs)
           sent.add(entry.fileId)
-          client.transact: tx =>
+          guarded(fence)(client.transact: tx =>
             given Transaction = tx
             fence.foreach(_.guard(tx))
             for
@@ -216,4 +227,4 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
                 List(TKVLInsert(Keys.pendingKey(deletedAt, entry.fileId),
                   Value(PendingEntry(entry, ReclaimPhase.Pending).toArray), requireDoesNotExist = true)), Nil)
               _ <- tree(Keys.FilesTree, timed).prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
-            yield ()
+            yield ())

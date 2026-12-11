@@ -3,7 +3,7 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.Transaction
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LuceneAspenSuite}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LuceneAspenSuite, WriterFenced}
 
 import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
 import scala.concurrent.Future
@@ -163,11 +163,19 @@ class FileTableSuite extends LuceneAspenSuite:
       _ <- new AspenLock(h, index, lm, opts) match
         case l => blockingly(l.close())
       _ <- Fence.obtain(index, "write.lock", lm2, opts)
-      failed <- new FileTable(index, opts.copy(ioTimeout = 2.seconds)).create("b", Some(h)).failed
+      start = System.nanoTime()
+      failed <- new FileTable(index, opts.copy(ioTimeout = 60.seconds)).create("b", Some(h)).failed
+      elapsed = (System.nanoTime() - start).nanos
+      failedDelete <- t.delete("a", Some(h)).failed
+      failedRename <- t.rename("a", "c", Some(h)).failed
+      failedComplete <- t.complete("a", 1, Some(h)).failed
       b <- t.lookup("b", client)
       _ <- lm.stop()
       _ <- lm2.stop()
     yield
-      failed.isInstanceOf[java.io.IOException] should be (true)
-      failed should not be a [FileAlreadyExistsException]
+      failed.isInstanceOf[WriterFenced] should be (true)
+      failedDelete.isInstanceOf[WriterFenced] should be (true)
+      failedRename.isInstanceOf[WriterFenced] should be (true)
+      failedComplete.isInstanceOf[WriterFenced] should be (true)
+      (elapsed < 10.seconds) should be (true)
       b should be (None)
