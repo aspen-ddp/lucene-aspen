@@ -142,3 +142,32 @@ class FenceSuite extends LuceneAspenSuite:
     yield
       f1.released should be (true)
       f2 should be (FenceState(1, a.instanceId, released = false))
+
+  atest("concurrent obtains from one LeaseManager give exactly one holder"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      results <- Future.sequence(List.fill(4)(Fence.obtain(index, "write.lock", a, opts))
+        .map(_.map(Right(_)).recover { case e => Left(e) }))
+      st <- fence(index, "write.lock")
+      _ <- a.stop()
+    yield
+      results.count(_.isRight) should be (1)
+      results.collect { case Left(e) => e }.forall(_.isInstanceOf[LockObtainFailedException]) should be (true)
+      st.released should be (false)
+
+  atest("releaseIfAt releases only a fence at one of the given revisions"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      h <- Fence.obtain(index, "write.lock", a, opts)
+      ptr = h.pointer
+      other = io.github.aspen_ddp.aspen.common.objects.ObjectRevision(io.github.aspen_ddp.aspen.common.transaction.TransactionId(java.util.UUID.randomUUID()))
+      _ <- Fence.releaseIfAt(client, ptr, Set(other), opts)
+      untouched <- fence(index, "write.lock")
+      _ <- Fence.releaseIfAt(client, ptr, Set(other, h.revision), opts)
+      released <- fence(index, "write.lock")
+      _ <- a.stop()
+    yield
+      untouched.released should be (false)
+      released.released should be (true)

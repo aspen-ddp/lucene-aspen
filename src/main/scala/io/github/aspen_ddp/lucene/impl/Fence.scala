@@ -1,13 +1,17 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
 import org.apache.lucene.store.{AlreadyClosedException, Lock, LockObtainFailedException}
 
+import scribe.Logging
+
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
+import scala.jdk.CollectionConverters.*
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
@@ -21,7 +25,7 @@ final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevisio
   * transaction of the previous holder that shared-locks the fence revision it took aborts. See "Writing and
   * committing" in docs/Design.md
   */
-object Fence:
+object Fence extends Logging:
   /** Takes the lock `lockName` of `index`, creating its fence and locks-tree entry on first use. Allowed when the fence
     * is `released` or the owner's lease is absent or expired; otherwise fails `LockObtainFailedException`. Every read
     * is settled and the whole call is bounded by `options.ioTimeout`
@@ -35,9 +39,9 @@ object Fence:
       new KVObjectRootManager(client, Keys.LocksTree, index.root, readWith = Some(client.withReadTimeout(options.ioTimeout))))
     val key = Keys.lockKey(lockName)
 
-    // Whether a takeover has been sent, and the epoch it writes. A fence then owned by this instance at that epoch is
-    // this call's own takeover that committed after reporting an unknown outcome
-    @volatile var sentEpoch: Option[Long] = None
+    // The revision each takeover sent by this call leaves the fence at if it commits. A fence at one of them is this
+    // call's own takeover, which committed after reporting an unknown outcome
+    val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
 
     def locate(): Future[DataObjectPointer] =
       LeaseManager.retrying(client, options.ioTimeout): _ =>
@@ -52,12 +56,18 @@ object Fence:
                 alloc.allocateDataObject(DataBuffer(FenceState.Initial.toArray)).flatMap: ptr =>
                   locks.prepareUpdates(List(TKVLInsert(key, Value(ptr.toArray), requireDoesNotExist = true)), Nil)
                     .map(_ => ptr)
+              .recoverWith:
+                // The entry became visible between the read above and the insert's own read of the node: use it
+                case _: KeyAlreadyExists =>
+                  locks.get(key).flatMap:
+                    case Some(vs) => Future.successful(DataObjectPointer(vs.value.bytes))
+                    case None => Future.failed(new IOException(s"Lock entry $lockName exists but cannot be read"))
 
     def takeover(ptr: DataObjectPointer): Future[FenceHolder] =
       LeaseManager.retrying(client, options.ioTimeout): _ =>
         settled.read(ptr).flatMap: state =>
           val current = FenceState.fromArray(state.data.getByteArray)
-          if sentEpoch.contains(current.epoch) && current.owner == leases.instanceId && !current.released then
+          if sent.contains(state.revision) then
             Future.successful(FenceHolder(ptr, state.revision))
           else
             canTake(current).flatMap: allowed =>
@@ -67,8 +77,8 @@ object Fence:
               else
                 client.transact: tx =>
                   val next = FenceState(current.epoch + 1, leases.instanceId, released = false)
-                  sentEpoch = Some(next.epoch)
                   tx.overwrite(ptr, state.revision, DataBuffer(next.toArray))
+                  sent.add(tx.revision)
                   Future.successful(FenceHolder(ptr, tx.revision))
 
     def canTake(current: FenceState): Future[Boolean] =
@@ -79,7 +89,33 @@ object Fence:
           all.get(current.owner).forall(l =>
             LeaseManager.isExpired(l, io.github.aspen_ddp.aspen.common.HLCTimestamp.now, options.leaseExpiry))
 
-    locate().flatMap(takeover)
+    locate().flatMap: ptr =>
+      takeover(ptr).recoverWith:
+        case e =>
+          // A takeover that was sent may have committed: release it, or the fence stays owned by this instance, at a
+          // revision no holder knows, and nobody else can take it until this process stops
+          val revisions = sent.asScala.toSet
+          if revisions.isEmpty then Future.failed(e)
+          else releaseIfAt(client, ptr, revisions, options).transformWith(_ => Future.failed(e))
+
+
+  /** Marks the fence released if it is at one of `revisions`; a fence at any other revision is left alone. Failures are
+    * logged, not thrown: a fence left unreleased costs the next owner a wait for the lease to expire
+    */
+  private[impl] def releaseIfAt(client: AspenClient, ptr: DataObjectPointer, revisions: Set[ObjectRevision],
+                                options: DirectoryOptions)(using ExecutionContext): Future[Unit] =
+    val settled = client.settledReaderBy(options.ioTimeout.fromNow)
+    LeaseManager.retrying(client, options.ioTimeout): _ =>
+      settled.read(ptr).flatMap: state =>
+        if !revisions.contains(state.revision) then
+          Future.unit
+        else
+          val current = FenceState.fromArray(state.data.getByteArray)
+          client.transact: tx =>
+            tx.overwrite(ptr, state.revision, DataBuffer(current.copy(released = true).toArray))
+            Future.unit
+    .recover:
+      case e => logger.warn(s"Could not release a fence after a failed takeover, it expires with the lease: $e")
 
 /** The Lucene lock over a held fence. `ensureValid` is how a writer finds out that it was fenced; `close` releases */
 final class AspenLock(holder: FenceHolder, index: AspenIndex, leases: LeaseManager, options: DirectoryOptions)
