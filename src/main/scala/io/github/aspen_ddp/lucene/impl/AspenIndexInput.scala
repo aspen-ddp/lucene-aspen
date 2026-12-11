@@ -182,8 +182,9 @@ object AspenIndexInput extends Logging:
   private def readsAhead(context: IOContext): Boolean =
     context.context() == IOContext.Context.MERGE || context.hints().contains(DataAccessHint.SEQUENTIAL)
 
-  /** Opens `name`: looks up its entry, registers in its readers object, then reads its chunk pointers. A missing entry
-    * or a failed registration is `NoSuchFileException`. The input reads `[0, entry.length)` as looked up, so a file
+  /** Opens `name`: looks up its entry, registers in its readers object, then reads its chunk pointers. A missing entry,
+    * or a readers object that has been freed (the file was deleted and reclaimed), is `NoSuchFileException`; any other
+    * failure, a timeout included, is an `IOException`. The input reads `[0, entry.length)` as looked up, so a file
     * still being written is readable up to the length committed then
     */
   def open(name: String, index: AspenIndex, table: FileTable, leases: LeaseManager, options: DirectoryOptions,
@@ -195,19 +196,20 @@ object AspenIndexInput extends Logging:
     val registration =
       try Blocking.await(leases.register(entry), timeout, what)
       catch
-        case e: NoSuchFileException => throw e
-        case NonFatal(e) =>
-          val n = new NoSuchFileException(name, null, s"registration failed: ${e.getMessage}")
+        case e: NoSuchFileException => // only a freed readers object: LeaseManager reports nothing else this way
+          val n = new NoSuchFileException(name, null, "the file was deleted")
           n.initCause(e)
           throw n
-    val pointers =
-      try Blocking.await(table.chunkPointers(entry, reader), timeout, what)
+    // Anything that fails after the registration releases it before the failure is thrown
+    val chunks =
+      try
+        val pointers = Blocking.await(table.chunkPointers(entry, reader), timeout, what)
+        new ChunkReader(entry, pointers, reader, options.blockCache, options.blockSize)
       catch
         case NonFatal(e) =>
           try Blocking.await(leases.unregister(registration), timeout, s"unregistering ${index.name}/$name")
           catch case NonFatal(u) => logger.warn(s"Unregistration of $name after a failed open failed: $u")
           throw e
-    val chunks = new ChunkReader(entry, pointers, reader, options.blockCache, options.blockSize)
     val file = new OpenFile(name, chunks, leases, registration, options)
     new AspenIndexInput(s"AspenIndexInput(${index.name}/$name)", file, 0L, entry.length, isMaster = true,
       readsAhead(context))

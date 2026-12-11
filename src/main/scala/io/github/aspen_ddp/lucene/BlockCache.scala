@@ -11,8 +11,11 @@ import scala.jdk.FutureConverters.*
 import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
-/** Block `block` of chunk `chunk` of file `fileId`. Blocks never span chunks; a chunk's last block may be short */
-final case class BlockKey(fileId: UUID, chunk: Int, block: Int)
+/** Block `block` of chunk `chunk` of file `fileId`, `length` bytes long. Blocks never span chunks; a chunk's last block
+  * may be short. The length is part of the key because a file still being written grows: an input opened earlier
+  * reads a shorter last block than one opened later, and each must get the bytes it asked for
+  */
+final case class BlockKey(fileId: UUID, chunk: Int, block: Int, length: Int)
 
 /** Blocks of file content, shared by every input given it, bounded by their total bytes. Files never change once
   * written, so blocks are never invalidated, only evicted. Concurrent misses of one block share one load, and a failed

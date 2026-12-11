@@ -93,9 +93,10 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 
 - `AspenIndexInput.open` looks up the entry (reads bounded by `ioTimeout`), registers in the file's readers object
   (`LeaseManager.register`), then reads the chunk pointers of chunks `0 until chunkCount` of the entry it looked up.
-  From then on the input reads only those chunks, so a later delete or rename does not affect it. A missing entry or a
-  failed registration is `NoSuchFileException`; if reading the chunk pointers fails, the registration is released
-  before the failure is thrown. The input's length is the entry's length as looked up, so a file still `Writing` is
+  From then on the input reads only those chunks, so a later delete or rename does not affect it. A missing entry, or a
+  readers object already freed (the file was deleted and reclaimed), is `NoSuchFileException`; any other failure,
+  a timeout or an unavailable cluster included, is an `IOException`, so an outage never looks like a missing file. If
+  anything fails after the registration, it is released before the failure is thrown. The input's length is the entry's length as looked up, so a file still `Writing` is
   readable up to the length its entry had committed then (appends to the current chunk do not update the entry, so
   that may be less than the bytes appended).
 - Files are read in blocks of `blockSize` (default 64 KiB) of one chunk: block `b` of chunk `c` is the chunk's bytes
@@ -103,10 +104,11 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   is read with `readRange`; when one read needs several blocks of a chunk, those not cached are read with one
   `readRanges`. A block shorter than the entry says is an `IOException`.
 - **Block cache:** `BlockCache.shared`, one per JVM (256 MiB, `BlockCache.DefaultMaxBytes`), unless
-  `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, block), weighted by
-  block bytes. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the
-  failure, so the next read retries. Files never change once written and file ids are never reused, so blocks are
-  never invalidated, only evicted.
+  `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, block, block length),
+  weighted by block bytes. The length is in the key because a `Writing` file grows: an input opened early reads a
+  short last block that an input opened later must not be given. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the
+  failure, so the next read retries. Written bytes never change and file ids are never reused, so blocks are never
+  invalidated, only evicted.
 - An input holds the bytes of its current block, so `readByte` and short reads copy from it without a cache lookup.
   A read of more than a block reads all its blocks at once through the cache. Reads block the caller, bounded by
   `ioTimeout`; every failure is an `IOException`.

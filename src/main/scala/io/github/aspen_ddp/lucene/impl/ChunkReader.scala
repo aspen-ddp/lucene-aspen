@@ -37,8 +37,10 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
     val i = chunks.indexWhere(_.id == pointer.id)
     if i < 0 then None else Some(i)
 
+  private def key(c: Int, b: Int): BlockKey = BlockKey(entry.fileId, c, b, blockLength(c, b))
+
   def block(chunk: Int, block: Int): Future[Array[Byte]] =
-    cache.get(BlockKey(entry.fileId, chunk, block), loadOne(chunk, block))
+    cache.get(key(chunk, block), loadOne(chunk, block))
 
   /** Copies the file's bytes `[pos, pos + len)` into `dst` from `off` */
   def read(pos: Long, dst: Array[Byte], off: Int, len: Int): Future[Unit] =
@@ -84,14 +86,14 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
     val (c1, b1) = locate(pos + len - 1)
     (c0 to c1).toVector.flatMap: c =>
       val blocks = (if c == c0 then b0 else 0) to (if c == c1 then b1 else blocksIn(c) - 1)
-      val missing = blocks.filterNot(b => cache.contains(BlockKey(entry.fileId, c, b))).toVector
+      val missing = blocks.filterNot(b => cache.contains(key(c, b))).toVector
       lazy val batch: Future[Vector[Array[Byte]]] =
         reader.readRanges(chunks(c), missing.toList.map(b => (b * blockSize, blockLength(c, b))))
           .map(_.toVector.map(_.data.getByteArray))
       val wanted = if onlyMissing then missing else blocks.toVector
       wanted.map: b =>
         val i = missing.indexOf(b)
-        val f = cache.get(BlockKey(entry.fileId, c, b),
+        val f = cache.get(key(c, b),
           if i >= 0 then batch.map(all => checked(c, b, all(i))) else loadOne(c, b))
         (c, b, f)
 

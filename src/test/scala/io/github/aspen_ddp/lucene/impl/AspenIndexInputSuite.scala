@@ -277,6 +277,79 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
       r._1 should be (bytes.take(entry.length.toInt))
       r._2 should be (true)
 
+  atest("a Writing file's short last block is not served to a later input of the grown file"):
+    val bytes = randomBytes(3000)
+    val cache = new BlockCache(1L << 24)
+    val writeOpts = opts.copy(writeBufferSize = 700) // the first flush commits length 700: block 1 is 188 bytes
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      e <- t.create("g", None)
+      out = new AspenIndexOutput("g", e, t, index, () => None, writeOpts)(using executionContext)
+      _ <- blockingly(out.writeBytes(bytes, 0, 1000))
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      early <- open(index, t, lm, "g", cache)
+      earlyBytes <- blockingly:
+        val b = new Array[Byte](early.length.toInt)
+        early.seek(0)
+        early.readBytes(b, 0, b.length)
+        b
+      _ <- blockingly:
+        out.writeBytes(bytes, 1000, 2000)
+        out.close()
+      late <- open(index, t, lm, "g", cache)
+      lateBytes <- blockingly:
+        late.seek(600)
+        val single = (600 until 1100).map(_ => late.readByte()).toArray
+        val bulk = new Array[Byte](2400)
+        late.seek(600)
+        late.readBytes(bulk, 0, bulk.length)
+        (single, bulk)
+      _ <- blockingly { early.close(); late.close() }
+      _ <- lm.stop()
+    yield
+      early.length should be (700L)
+      earlyBytes should be (bytes.take(700))
+      late.length should be (3000L)
+      lateBytes._1 should be (bytes.slice(600, 1100))
+      lateBytes._2 should be (bytes.slice(600, 3000))
+
+  atest("open fails NoSuchFileException for a freed readers object, IOException for a registration timeout"):
+    for
+      (index, t, lm) <- setup(randomBytes(100))
+      _ <- write(index, t, "freed", randomBytes(100))
+      freedEntry <- t.lookup("freed", client).map(_.get)
+      st <- client.read(freedEntry.readers)
+      _ <- client.transact: tx =>
+        tx.setRefcount(freedEntry.readers, st.refcount, st.refcount.update(0))
+        Future.unit
+      freed <- open(index, t, lm, "freed").failed
+      entry <- t.lookup("f", client).map(_.get)
+      started = System.nanoTime()
+      timedOut <- net.withObjectReadsSilenced(Set(entry.readers.id)):
+        blockingly(AspenIndexInput.open("f", index, t, lm, opts.copy(ioTimeout = 300.millis), IOContext.DEFAULT)
+          (using executionContext)).failed
+      elapsed = (System.nanoTime() - started).nanos
+      _ <- lm.stop()
+    yield
+      freed shouldBe a [NoSuchFileException]
+      timedOut shouldBe an [IOException]
+      timedOut should not be a [NoSuchFileException]
+      elapsed should be < 5.seconds
+
+  atest("an open that fails after registering releases the registration"):
+    for
+      (index, t, lm) <- setup(randomBytes(100))
+      entry <- t.lookup("f", client).map(_.get)
+      failure <- blockingly(AspenIndexInput.open("f", index, t, lm, opts.copy(blockSize = 0), IOContext.DEFAULT)
+        (using executionContext)).failed
+      keys <- readerKeys(entry.readers)
+      _ <- lm.stop()
+    yield
+      failure shouldBe an [IllegalArgumentException]
+      keys should be (Set.empty[Key])
+
   atest("chunk pointers of an entry read before more chunks were added are that entry's chunks"):
     for
       index <- newIndex()
@@ -318,12 +391,12 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
 
   atest("block cache: concurrent misses share one load; a failed load is not kept"):
     val cache = new BlockCache(1L << 20)
-    val key = BlockKey(UUID.randomUUID(), 0, 0)
+    val key = BlockKey(UUID.randomUUID(), 0, 0, 3)
     val loads = new AtomicInteger(0)
     val p = Promise[Array[Byte]]()
     val gets = (0 until 10).map(_ => cache.get(key, { loads.incrementAndGet(); p.future }))
     p.success(Array[Byte](1, 2, 3))
-    val failKey = BlockKey(UUID.randomUUID(), 0, 0)
+    val failKey = BlockKey(UUID.randomUUID(), 0, 0, 3)
     for
       all <- Future.sequence(gets)
       failed <- cache.get(failKey, Future.failed(new IOException("boom"))).failed
