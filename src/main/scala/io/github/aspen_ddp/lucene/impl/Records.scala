@@ -39,11 +39,18 @@ private def unknownEnum(what: String, v: Any): Nothing =
 enum IndexState:
   case Active, Deleting
 
+  /** The stored form: the proto enum's number, as one byte */
+  def toArray: Array[Byte] = Array(toProto.value.toByte)
+
   private[impl] def toProto: codec.IndexState = this match
     case Active => codec.IndexState.INDEX_ACTIVE
     case Deleting => codec.IndexState.INDEX_DELETING
 
 object IndexState:
+  def fromArray(arr: Array[Byte]): IndexState =
+    if arr.length != 1 then throw new java.io.IOException(s"Malformed IndexState: ${arr.length} bytes")
+    fromProto(codec.IndexState.fromValue(arr(0).toInt))
+
   private[impl] def fromProto(p: codec.IndexState): IndexState = p match
     case codec.IndexState.INDEX_ACTIVE => Active
     case codec.IndexState.INDEX_DELETING => Deleting

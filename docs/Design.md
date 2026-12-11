@@ -5,8 +5,9 @@ deletions work, the trade-offs behind those choices, the workloads it suits, and
 date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** nothing is implemented yet. Every section below describes the approved design
-(`docs/superpowers/specs/2026-12-11-lucene-aspen-design.md`) and is marked *(planned)* until its part is built.
+**Status:** being built. A section or subsection describing the approved design
+(`docs/superpowers/specs/2026-12-11-lucene-aspen-design.md`) is marked *(planned)* until its part is built. Implemented
+so far: index creation and opening (Storage model, "Indexes").
 
 ## What it is
 
@@ -18,16 +19,28 @@ any hosts, seeing changes at each commit.
 Not included: sharding (one index per `Directory`; the application shards), a zero-code drop-in (Lucene has no
 `Directory` SPI), near-real-time visibility for remote readers (kept possible), multiple writers per index.
 
-## Storage model *(planned)*
+## Storage model
 
 ### Indexes
 
-Each index is named, registered in Aspen's registry, and has a root KeyValue object on the index's metadata allocator.
-Its configuration, fixed at creation, names a metadata allocator and a content allocator (RandomAccessReedSolomon or
-Replication) and a chunk size (default 8 MiB, never more than the content allocator's object size limit, about 10 MiB in Aspen). Separate
-allocators let file metadata and file content live on different hosts or media.
+Each index is named, registered in Aspen's registry (namespace `lucene-aspen`), and has a root KeyValue object on the
+index's metadata allocator. `AspenIndex.create` makes the name, the root and its registration in one transaction, so a
+taken name fails `IndexNameInUse` and no name resolves to nothing; `AspenIndex.open` fails `NoSuchIndex` for an unknown
+name and for an index whose state is `Deleting`.
 
-### Files and chunks
+The root holds `config` (the configuration below), `state` (`Active`, or `Deleting` while the index is being deleted)
+and one empty tiered key-value list (ordered by unsigned bytes, nodes on the metadata allocator) under each of the keys
+`files`, `chunks`, `pending`, `leases` and `locks`.
+
+The configuration, fixed at creation, names a metadata allocator and a content allocator and a chunk size. The default
+chunk size is 8 MiB; the stored chunk size is the requested one capped at the content allocator's `maxObjectSize` (about
+10 MiB in Aspen by default, less when the pool's slice size is limited). The content allocator must be able to append and
+read byte ranges: its IDA must be Replication or RandomAccessReedSolomon, else creation fails `UnsupportedContentIda`
+(as it does when no positive chunk size fits). For a pool, or an allocation group with an exact-match IDA, this is checked
+at creation; for a group without a fixed IDA it is only discovered by the first append. Separate allocators let file
+metadata and file content live on different hosts or media.
+
+### Files and chunks *(planned)*
 
 A file's content is a sequence of chunk DataObjects on the content allocator. Metadata, on the metadata allocator:
 

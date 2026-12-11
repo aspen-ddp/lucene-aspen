@@ -16,3 +16,7 @@ abstract class LuceneAspenSuite extends IntegrationTestSuite:
   def blockingly[T](fn: => T): Future[T] = Future(blocking(fn))(using ExecutionContext.global)
 
   def poolAllocatorId: ObjectAllocatorId = PoolObjectAllocatorId(radicle.poolId)
+
+  /** Creates an index on the test pool for both allocators */
+  def newIndex(name: String = testName, chunkSize: Int = 4096): Future[AspenIndex] =
+    AspenIndex.create(client, name, IndexConfig(poolAllocatorId, poolAllocatorId, chunkSize))(using executionContext)
