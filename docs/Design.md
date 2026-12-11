@@ -61,11 +61,20 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 - `createOutput` inserts a `Writing` entry (must not exist). Writes are buffered (1 MiB) and appended to the current
   chunk; a new chunk is allocated in the transaction that adds it to the chunk map. `close` marks the entry `Complete`,
   after which the file is durable and readable everywhere, so `sync` only waits and `syncMetaData` is a no-op.
-- Each lock is a fence object, as in amoeba-disk: taking it bumps the epoch, and a takeover is allowed once the
-  fence is released or the owner's instance lease has expired (the lease is the heartbeat). Only `write.lock`
-  fences transactions. Every metadata-changing writer
-  transaction takes a shared revision lock on the fence, so a writer that lost the lock can change nothing. Data
-  appends are not fenced; they are harmless since only a fenced `close` makes a file visible.
+- Each lock is a fence object, as in amoeba-disk (`Fence.obtain`, `AspenLock`). Its first use allocates the fence
+  DataObject (epoch 0, released) and inserts its pointer under the lock's name in the `locks` tree in one transaction
+  (`requireDoesNotExist`); a racing first use re-reads and uses the winner's. Taking the lock overwrites the fence with
+  `epoch + 1`, the instance id and `released = false`, requiring the revision read, so two racing takeovers cannot
+  both win. A takeover is allowed when the fence is released or the owner's instance lease is absent or expired
+  (`LeaseManager.isExpired`, the lease is the heartbeat), judged from settled reads; otherwise it fails
+  `LockObtainFailedException`. The holder keeps the revision its takeover committed at. An unknown outcome is
+  recognised by the fence being owned by this instance at the epoch written.
+- `ensureValid` settled-reads the fence: a revision other than the holder's, or a lost lease, is `WriterFenced`; a read
+  that fails or times out is an `IOException`. `close` overwrites the fence with `released = true` at the holder's
+  revision, so the next writer need not wait out the lease; if the fence has moved (taken over) it does nothing, and a
+  second `close` does nothing. Only `write.lock` fences transactions. Every metadata-changing writer
+  transaction takes a shared revision lock on the fence (`FenceHolder.guard`), so a writer that lost the lock can change
+  nothing. Data appends are not fenced; they are harmless since only a fenced `close` makes a file visible.
 - `rename` is one transaction, so a Lucene commit (`pending_segments_N` to `segments_N`) is one atomic Aspen
   transaction.
 

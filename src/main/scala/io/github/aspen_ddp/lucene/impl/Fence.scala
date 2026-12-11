@@ -1,0 +1,119 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.{StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.common.DataBuffer
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision, Value}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
+import org.apache.lucene.store.{AlreadyClosedException, Lock, LockObtainFailedException}
+
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.{ExecutionContext, Future}
+
+/** A held lock: the fence object and the revision the holder's takeover left it at */
+final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevision):
+  /** Makes `tx` commit only while the fence is still at the holder's revision: a holder that was taken over aborts */
+  def guard(tx: Transaction): Unit = tx.sharedLockRevision(pointer, revision)
+
+/** Writer locks, each a fence object as in amoeba-disk: a takeover overwrites it with the next epoch, so every
+  * transaction of the previous holder that shared-locks the fence revision it took aborts. See "Writing and
+  * committing" in docs/Design.md
+  */
+object Fence:
+  /** Takes the lock `lockName` of `index`, creating its fence and locks-tree entry on first use. Allowed when the fence
+    * is `released` or the owner's lease is absent or expired; otherwise fails `LockObtainFailedException`. Every read
+    * is settled and the whole call is bounded by `options.ioTimeout`
+    */
+  def obtain(index: AspenIndex, lockName: String, leases: LeaseManager, options: DirectoryOptions)
+            (using ExecutionContext): Future[FenceHolder] =
+    val client = index.client
+    val deadline = options.ioTimeout.fromNow
+    val settled = client.settledReaderBy(deadline)
+    val locks = new TieredKeyValueList(client,
+      new KVObjectRootManager(client, Keys.LocksTree, index.root, readWith = Some(client.withReadTimeout(options.ioTimeout))))
+    val key = Keys.lockKey(lockName)
+
+    // Whether a takeover has been sent, and the epoch it writes. A fence then owned by this instance at that epoch is
+    // this call's own takeover that committed after reporting an unknown outcome
+    @volatile var sentEpoch: Option[Long] = None
+
+    def locate(): Future[DataObjectPointer] =
+      LeaseManager.retrying(client, options.ioTimeout): _ =>
+        locks.get(key).flatMap:
+          case Some(vs) => Future.successful(DataObjectPointer(vs.value.bytes))
+          case None =>
+            // A racing first use makes the insert abort; the retry then reads the winner's entry
+            index.metadataAllocator.flatMap: alloc =>
+              client.transact: tx =>
+                given Transaction = tx
+                tx.replaySafe("a replay after the entry exists aborts on its requireDoesNotExist; locks are never removed")
+                alloc.allocateDataObject(DataBuffer(FenceState.Initial.toArray)).flatMap: ptr =>
+                  locks.prepareUpdates(List(TKVLInsert(key, Value(ptr.toArray), requireDoesNotExist = true)), Nil)
+                    .map(_ => ptr)
+
+    def takeover(ptr: DataObjectPointer): Future[FenceHolder] =
+      LeaseManager.retrying(client, options.ioTimeout): _ =>
+        settled.read(ptr).flatMap: state =>
+          val current = FenceState.fromArray(state.data.getByteArray)
+          if sentEpoch.contains(current.epoch) && current.owner == leases.instanceId && !current.released then
+            Future.successful(FenceHolder(ptr, state.revision))
+          else
+            canTake(current).flatMap: allowed =>
+              if !allowed then
+                Future.failed(StopRetrying(new LockObtainFailedException(
+                  s"Lock $lockName of index ${index.name} is held by ${current.owner} (epoch ${current.epoch})")))
+              else
+                client.transact: tx =>
+                  val next = FenceState(current.epoch + 1, leases.instanceId, released = false)
+                  sentEpoch = Some(next.epoch)
+                  tx.overwrite(ptr, state.revision, DataBuffer(next.toArray))
+                  Future.successful(FenceHolder(ptr, tx.revision))
+
+    def canTake(current: FenceState): Future[Boolean] =
+      if current.released then
+        Future.successful(true)
+      else
+        LeaseManager.readAll(index, settled).map: all =>
+          all.get(current.owner).forall(l =>
+            LeaseManager.isExpired(l, io.github.aspen_ddp.aspen.common.HLCTimestamp.now, options.leaseExpiry))
+
+    locate().flatMap(takeover)
+
+/** The Lucene lock over a held fence. `ensureValid` is how a writer finds out that it was fenced; `close` releases */
+final class AspenLock(holder: FenceHolder, index: AspenIndex, leases: LeaseManager, options: DirectoryOptions)
+                     (using ExecutionContext) extends Lock:
+  private val closed = new AtomicBoolean(false)
+  private val client = index.client
+
+  /** Throws `WriterFenced` once the fence moved on or this instance's lease may have been reclaimed, `IOException`
+    * when that cannot be told within `ioTimeout`
+    */
+  override def ensureValid(): Unit =
+    if closed.get() then throw new AlreadyClosedException("Lock instance already released")
+    if leases.isLost then throw new WriterFenced("The instance's lease is lost, so the writer lock may have been taken over")
+    val state = Blocking.await(client.settledReaderBy(options.ioTimeout.fromNow).read(holder.pointer),
+      options.ioTimeout + options.ioTimeout, "reading the writer lock's fence")
+    if state.revision != holder.revision then
+      throw new WriterFenced(s"The writer lock was taken over by another writer (epoch ${FenceState.fromArray(state.data.getByteArray).epoch})")
+
+  /** Marks the fence released if it is still as this holder left it, so the next writer need not wait out the lease. A
+    * fence that moved on already (taken over) is left alone. A second close does nothing
+    */
+  override def close(): Unit =
+    if closed.compareAndSet(false, true) then
+      Blocking.await(release(), options.ioTimeout + options.ioTimeout, "releasing the writer lock")
+
+  private def release(): Future[Unit] =
+    val settled = client.settledReaderBy(options.ioTimeout.fromNow)
+    LeaseManager.retrying(client, options.ioTimeout): _ =>
+      // After an aborted or unknown attempt the read says whether the fence moved: by this release or by a takeover
+      settled.read(holder.pointer).flatMap: state =>
+        if state.revision != holder.revision then
+          Future.unit
+        else
+          val current = FenceState.fromArray(state.data.getByteArray)
+          client.transact: tx =>
+            tx.overwrite(holder.pointer, holder.revision, DataBuffer(current.copy(released = true).toArray))
+            Future.unit

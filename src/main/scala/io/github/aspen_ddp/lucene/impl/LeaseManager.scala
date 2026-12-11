@@ -267,22 +267,27 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
     case io: java.io.IOException => io
     case other => new java.io.IOException(s"Lease operation failed: $other", other)
 
+  private def retrying[T]()(attempt: Int => Future[T]): Future[T] =
+    LeaseManager.retrying(client, options.ioTimeout)(attempt)
+
+object LeaseManager:
   /** Retries commits that collided or whose outcome is unknown, until `ioTimeout` has passed since the call (checked
     * before each attempt, each of which is itself bounded: reads by the read timeout, commits by Aspen's transaction
-    * horizon). Any other failure, or the timeout, ends it with that failure, so no abandoned call keeps retrying
+    * horizon). Any other failure, or the timeout, ends it with that failure, so no abandoned call keeps retrying.
+    * An attempt ends the retrying early by throwing or failing with `StopRetrying`
     */
-  private def retrying[T]()(attempt: Int => Future[T]): Future[T] =
-    val deadline = options.ioTimeout.fromNow
+  private[impl] def retrying[T](client: io.github.aspen_ddp.aspen.client.AspenClient, ioTimeout: FiniteDuration)
+                               (attempt: Int => Future[T])(using ExecutionContext): Future[T] =
+    val deadline = ioTimeout.fromNow
     var n = 0
     client.retryStrategy.retryUntilSuccessful(io.github.aspen_ddp.aspen.client.StopRetrying.unlessCollision):
       n += 1
       if n > 1 && deadline.isOverdue() then
-        throw StopRetrying(new java.io.IOException(s"Timed out after ${options.ioTimeout}"))
+        throw StopRetrying(new java.io.IOException(s"Timed out after $ioTimeout"))
       attempt(n)
     .recoverWith:
       case e: StopRetrying => Future.failed(e.reason)
 
-object LeaseManager:
   /** Whether a registration insert may exist, given how each of its sent commits failed: only a definite abort says it
     * does not. An unknown outcome, or any other failure of a commit that was sent, may have committed. A deadline that
     * stops further attempts adds no outcome, so it never turns a possible commit into an impossible one
