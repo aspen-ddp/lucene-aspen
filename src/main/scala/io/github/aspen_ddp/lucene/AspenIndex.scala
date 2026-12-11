@@ -67,12 +67,8 @@ object AspenIndex:
       createAll(record, metadata).map(ptr => new AspenIndex(client, name, ptr, record)).recoverWith:
         case _: KeyAlreadyExists => Future.failed(new IndexNameInUse(name))
         case _: TransactionAborted if n < CreateAttempts =>
-          Future(Thread.sleep(10L * n)).flatMap(_ => attempt(n + 1, record, metadata))
-        case err: TransactionOutcomeUnknown =>
-          client.getRegisteredId(RegistryNamespace, name).transformWith:
-            case Success(registered) if registered == uuid => load(client, name, uuid)
-            case Success(_) => Future.failed(new IndexNameInUse(name))
-            case Failure(_) => Future.failed(err)
+          attempt(n + 1, record, metadata)
+        case err: TransactionOutcomeUnknown => recognise(client, name, uuid, err)
 
     for
       content <- client.getAllocator(config.contentAllocator)
@@ -82,6 +78,16 @@ object AspenIndex:
       _ <- requireUsable(chunkSize, config.chunkSize, content)
       index <- attempt(1, IndexConfigRecord(config.metadataAllocator, config.contentAllocator, chunkSize), metadata)
     yield index
+
+  /** After an attempt of unknown outcome: the index if the registry holds `uuid` under `name` (the attempt committed),
+    * `IndexNameInUse` if it holds another id, else the original error
+    */
+  private[lucene] def recognise(client: AspenClient, name: String, uuid: UUID, err: Throwable)
+                               (using ExecutionContext): Future[AspenIndex] =
+    client.getRegisteredId(RegistryNamespace, name).transformWith:
+      case Success(registered) if registered == uuid => load(client, name, uuid)
+      case Success(_) => Future.failed(new IndexNameInUse(name))
+      case Failure(_) => Future.failed(err)
 
   private def requireUsable(chunkSize: Int, requested: Int, content: ObjectAllocator): Future[Unit] =
     if chunkSize > 0 then

@@ -1,5 +1,6 @@
 package io.github.aspen_ddp.lucene
 
+import scala.concurrent.Future
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.objects.Insert
@@ -57,3 +58,30 @@ class AspenIndexSuite extends LuceneAspenSuite:
       e <- AspenIndex.open(client, testName).failed
     yield
       e shouldBe a [NoSuchIndex]
+
+  atest("concurrent creates of one name: exactly one succeeds, the other fails IndexNameInUse"):
+    val cfg = IndexConfig(poolAllocatorId, poolAllocatorId, 4096)
+    val attempts = List.fill(4)(AspenIndex.create(client, testName, cfg)(using executionContext).transform(scala.util.Success(_)))
+    Future.sequence(attempts).map: results =>
+      results.count(_.isSuccess) should be (1)
+      all (results.collect { case scala.util.Failure(e) => e }) shouldBe an [IndexNameInUse]
+
+  atest("unknown-outcome recovery: registry holding our id returns the index"):
+    for
+      index <- newIndex()
+      uuid <- client.getRegisteredId(AspenIndex.RegistryNamespace, testName)
+      recovered <- AspenIndex.recognise(client, testName, uuid, new RuntimeException("unknown"))(using executionContext)
+    yield
+      recovered.root should be (index.root)
+
+  atest("unknown-outcome recovery: registry holding another id fails IndexNameInUse"):
+    for
+      _ <- newIndex()
+      e <- AspenIndex.recognise(client, testName, java.util.UUID.randomUUID(), new RuntimeException("unknown"))(using executionContext).failed
+    yield
+      e shouldBe an [IndexNameInUse]
+
+  atest("unknown-outcome recovery: unregistered name returns the original error"):
+    val orig = new RuntimeException("unknown")
+    AspenIndex.recognise(client, "absent", java.util.UUID.randomUUID(), orig)(using executionContext).failed.map: e =>
+      e should be theSameInstanceAs orig
