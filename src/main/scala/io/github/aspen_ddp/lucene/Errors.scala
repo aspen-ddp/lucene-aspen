@@ -1,0 +1,17 @@
+package io.github.aspen_ddp.lucene
+
+import java.io.IOException
+
+class IndexNameInUse(val name: String) extends IOException(s"Index name already in use: $name")
+
+class NoSuchIndex(val name: String) extends IOException(s"No such index: $name")
+
+class UnsupportedContentIda(val ida: String)
+  extends IOException(s"Content allocator IDA must be Replication or RandomAccessReedSolomon, found: $ida")
+
+class IndexInUse(val name: String, val liveLeases: Int)
+  extends IOException(s"Index $name is in use by $liveLeases live reader lease(s)")
+
+class WriterFenced(msg: String) extends IOException(msg)
+
+class LeaseLost(msg: String) extends IOException(msg)

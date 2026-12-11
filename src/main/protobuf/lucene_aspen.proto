@@ -1,3 +1,59 @@
 syntax = "proto3";
 
 package io.github.aspen_ddp.lucene.codec;
+
+// Aspen values (allocator ids, object pointers) are bytes in the encodings Aspen defines.
+// Every record carries format_version = 1.
+
+message IndexConfigRecord {
+  uint32 format_version = 1;
+  bytes metadata_allocator = 2;   // ObjectAllocatorId encoding
+  bytes content_allocator = 3;    // ObjectAllocatorId encoding
+  uint32 chunk_size = 4;
+}
+
+enum IndexState {
+  INDEX_ACTIVE = 0;
+  INDEX_DELETING = 1;
+}
+
+enum FileState {
+  FILE_WRITING = 0;
+  FILE_COMPLETE = 1;
+}
+
+enum ReclaimPhase {
+  RECLAIM_PENDING = 0;
+  RECLAIM_FREEING = 1;
+}
+
+message FileEntry {
+  uint32 format_version = 1;
+  bytes file_id = 2;              // 16 bytes, big-endian UUID
+  FileState state = 3;
+  uint64 length = 4;
+  uint32 chunk_size = 5;
+  uint32 chunk_count = 6;
+  bytes readers = 7;              // KeyValueObjectPointer encoding
+}
+
+message PendingEntry {
+  uint32 format_version = 1;
+  FileEntry entry = 2;
+  ReclaimPhase phase = 3;
+}
+
+message FenceState {
+  uint32 format_version = 1;
+  uint64 epoch = 2;
+  bytes owner = 3;                // 16 bytes, big-endian UUID
+  bool released = 4;
+}
+
+message LeaseState {
+  uint32 format_version = 1;
+  bytes instance_id = 2;          // 16 bytes, big-endian UUID
+  string holder = 3;
+  sfixed64 renewed_at = 4;        // HLCTimestamp.asLong
+  uint64 open_floor = 5;
+}
