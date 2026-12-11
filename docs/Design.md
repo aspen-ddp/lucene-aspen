@@ -33,20 +33,24 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 
 | Structure | Key | Value |
 |---|---|---|
-| root `fence` | | pointer to the fence DataObject (epoch, owner, released) |
-| root `writer-heartbeat` | | owner id, last-renewed HLC |
-| file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count |
+| root `config`, `state` | | allocators, chunk size; `Active`/`Deleting` |
+| locks | lock name | pointer to the lock's fence DataObject (epoch, owner instance, released) |
+| file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count, readers object pointer |
 | chunk map | file id + chunk index | chunk pointer |
-| pending deletions | deletion HLC + file id | the deleted file entry |
-| leases | instance id | holder, last-renewed HLC, oldest-open stamp |
+| pending deletions | deletion HLC + file id | the deleted file entry, reclaim phase (`Pending`/`Freeing`) |
+| leases | instance id | holder, last-renewed HLC, open floor |
+
+Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
+chunk except a file's last is full, so the chunk for an offset is a division.
 
 ## Writing and committing *(planned)*
 
 - `createOutput` inserts a `Writing` entry (must not exist). Writes are buffered (1 MiB) and appended to the current
   chunk; a new chunk is allocated in the transaction that adds it to the chunk map. `close` marks the entry `Complete`,
   after which the file is durable and readable everywhere, so `sync` only waits and `syncMetaData` is a no-op.
-- The writer lock is a fence object, as in amoeba-disk: taking it bumps the epoch; a heartbeat key is renewed every
-  5 s, and a takeover is allowed once it is 30 s old or the fence is released. Every metadata-changing writer
+- Each lock is a fence object, as in amoeba-disk: taking it bumps the epoch, and a takeover is allowed once the
+  fence is released or the owner's instance lease has expired (the lease is the heartbeat). Only `write.lock`
+  fences transactions. Every metadata-changing writer
   transaction takes a shared revision lock on the fence, so a writer that lost the lock can change nothing. Data
   appends are not fenced; they are harmless since only a fenced `close` makes a file visible.
 - `rename` is one transaction, so a Lucene commit (`pending_segments_N` to `segments_N`) is one atomic Aspen
@@ -62,11 +66,18 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 
 ## Deletion and reader leases *(planned)*
 
-`deleteFile` removes the name at once and moves the entry to pending deletions. Every directory instance holds a lease
-(renewed every 5 s, expiring after 30 s) reporting the oldest open stamp of its open inputs (downloads included),
-taken before the entry is read with a settled read. The writer's reclaimer frees a deleted file's chunks once every
-lease has expired or has been renewed past the deletion time plus a 20 s margin with nothing open from before it. A
-reader whose lease expired reports reads of reclaimed chunks as errors, never as other data.
+`deleteFile` removes the name at once and moves the entry to pending deletions. A file's content is freed only
+when no instance has it open, decided by transactions colliding rather than by clocks:
+
+- Opening a file inserts the instance's key (instance id + open sequence) into the file's readers object; the
+  last close removes it. Nothing per file is renewed.
+- Each instance renews one lease key every 5 s (expiry 30 s), carrying its open floor: registrations below it are
+  closed, so a replayed registration cannot pin a file.
+- The writer's reclaimer removes registrations of expired leases or below their floor, then, if the readers object
+  is empty, frees it under a `FullContentLock` on its empty content. A reader that registered first makes that
+  fail; one that tries afterwards finds the object gone and gets `NoSuchFileException`, which Lucene retries.
+  The chunks are then freed in batches.
+- A reader whose lease expired reports reads of reclaimed chunks as errors, never as other data.
 
 ## Key trade-offs
 

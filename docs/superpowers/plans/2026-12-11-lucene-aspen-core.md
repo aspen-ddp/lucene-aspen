@@ -3,13 +3,16 @@
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A Lucene 10.6 `Directory` backed by Aspen: one fenced writer, any number of readers reading remotely
-through a block cache, safe deletion through reader leases, passing Lucene's `BaseDirectoryTestCase`.
+through a block cache, safe deletion through per-file reader registrations, passing Lucene's
+`BaseDirectoryTestCase`.
 
-**Architecture:** Each index is a registered root KeyValue object holding config and four TKVL trees (files,
-chunks, pending deletions, leases) plus a locks tree. Files are sequences of fixed-size chunk DataObjects written
-by appends. Every `AspenDirectory` instance holds a lease (a DataObject of its own, renewed by overwrite); the
-writer's lock is an amoeba-disk-style fence whose revision every writer metadata transaction shared-locks; a
-reclaimer in the writer frees deleted files once no lease can still reference them.
+**Architecture:** Each index is a registered root KeyValue object holding config and five TKVL trees (locks,
+files, chunks, pending deletions, leases). Files are sequences of fixed-size chunk DataObjects written by appends;
+each file also has a small readers KeyValue object in which every directory instance that has the file open holds
+a key. Every `AspenDirectory` instance renews one lease key; the writer's lock is an amoeba-disk-style fence whose
+revision every writer metadata transaction shared-locks; a reclaimer in the writer frees a deleted file by
+freeing its readers object under a `FullContentLock` on empty content, so deletion safety rests on transaction
+collisions, not clocks.
 
 **Tech Stack:** Scala 3.7.3, sbt 1.11.6, Aspen 0.6-SNAPSHOT (publishLocal), Lucene 10.6.1 (`lucene-core`,
 `lucene-test-framework`), ScalaTest 3.2.18, ScalaPB via sbt-protoc 1.0.7, Scaffeine (from Aspen), JDK 25.
@@ -22,18 +25,8 @@ this one has landed (it builds on the remote input, leases and file table here).
 
 ## Spec refinements made in this plan
 
-These keep the spec's behaviour but change how it is stored. Each task that implements one updates
-`docs/Design.md` accordingly.
-
-- **Leases are per-instance DataObjects.** The leases tree maps instance id → the pointer of that instance's
-  lease DataObject. Renewal overwrites only its own object, so many readers renewing never contend on a tree node.
-- **The writer's heartbeat is its lease.** There is no `writer-heartbeat` key: the fence names the owner's
-  instance id, and a takeover is allowed when the fence is `released` or the owner's lease has expired.
-- **Locks live in a locks tree** (lock name → fence DataObject pointer, created on first use), because Lucene
-  and its conformance tests obtain locks under arbitrary names. Only `IndexWriter.WRITE_LOCK_NAME`
-  (`write.lock`) fences metadata transactions.
-- **Chunks are fixed size:** every chunk except a file's last holds exactly the index's effective chunk size, so
-  offset → chunk is a division.
+None outstanding: the locks tree, the lease-as-heartbeat, fixed-size chunks and per-file readers objects are all
+in the spec (revised 2026-12-11).
 
 ## Global Constraints
 
@@ -46,7 +39,7 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 - Retried transactions recognise their own committed attempt after `TransactionOutcomeUnknown` (Aspen
   `client/CLAUDE.md`, "Transaction outcomes").
 - Defaults (exact): chunk size 8 MiB (`8 * 1024 * 1024`), capped at the content allocator's `maxObjectSize`;
-  write buffer 1 MiB; block size 64 KiB; lease renew 5 s; lease expiry 30 s; reclaim margin 20 s; lock takeover
+  write buffer 1 MiB; block size 64 KiB; lease renew 5 s; lease expiry 30 s; reclaim interval 10 s; reclaim batch 64 chunks; lock takeover
   when the owner's lease is expired (30 s); registry namespace `"lucene-aspen"`.
 - Content allocators must be `Replication` or `RandomAccessReedSolomon`; anything else fails creation with
   `UnsupportedContentIda`.
@@ -64,8 +57,9 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 
 ## Review Focus
 
-1. **Many readers renewing leases while the writer commits** — writer transactions must not abort from lease
-   traffic. Test in Task 4 (`renewals of 20 instances do not disturb file table writes`).
+1. **Many readers opening the same files and renewing leases while the writer commits** — neither readers nor
+   the writer may abort from each other's traffic. Tests in Task 4 (`renewals of 20 instances do not disturb file
+   table writes`) and Task 8 (`20 instances opening one file at once all register on the first attempt`).
 2. **Content allocator whose `maxObjectSize` is below 8 MiB** — chunk size must be capped and files still
    round-trip. Test in Task 3 (`chunk size is capped by the content allocator`) and Task 7.
 3. **Aspen slow or unavailable** — Lucene calls must fail with `IOException` within `ioTimeout`, never hang. Test
@@ -124,17 +118,19 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
   the protobuf messages of the same name):
   - `IndexConfigRecord(metadataAllocator: ObjectAllocatorId, contentAllocator: ObjectAllocatorId, chunkSize: Int)`
   - `IndexState` enum `Active | Deleting`
-  - `FileEntry(fileId: UUID, state: FileState, length: Long, chunkSize: Int, chunkCount: Int)`; `FileState` enum
-    `Writing | Complete`
+  - `FileEntry(fileId: UUID, state: FileState, length: Long, chunkSize: Int, chunkCount: Int, readers:
+    KeyValueObjectPointer)`; `FileState` enum `Writing | Complete`
+  - `PendingEntry(entry: FileEntry, phase: ReclaimPhase)`; `ReclaimPhase` enum `Pending | Freeing`
   - `FenceState(epoch: Long, owner: UUID, released: Boolean)`; `FenceState.Initial = FenceState(0, UUID(0,0), true)`
-  - `LeaseState(instanceId: UUID, holder: String, renewedAt: HLCTimestamp, oldestOpen: Option[HLCTimestamp])`
-    (HLC stored as `asLong`)
+  - `LeaseState(instanceId: UUID, holder: String, renewedAt: HLCTimestamp, openFloor: Long)` (HLC stored as
+    `asLong`)
 - `object Keys`: `RootConfig = Key("config")`, `RootState = Key("state")`, `FilesTree = Key("files")`,
   `ChunksTree = Key("chunks")`, `PendingTree = Key("pending")`, `LeasesTree = Key("leases")`,
   `LocksTree = Key("locks")`; `fileKey(name: String): Key` (UTF-8); `chunkKey(fileId: UUID, index: Int): Key`
   (16 bytes UUID big-endian + 4 bytes index big-endian); `chunkRange(fileId): (Key, Key)` (start inclusive, end
   exclusive); `pendingKey(deletedAt: HLCTimestamp, fileId: UUID): Key` (8 bytes `asLong` big-endian + UUID);
-  `leaseKey(id: UUID) = Key(id)`; `lockKey(name: String)`. All trees use `ByteArrayKeyOrdering`.
+  `leaseKey(id: UUID) = Key(id)`; `lockKey(name: String)`; `readerKey(instanceId: UUID, seq: Long): Key`
+  (16 + 8 bytes big-endian) with `parseReaderKey(k: Key): (UUID, Long)`. All trees use `ByteArrayKeyOrdering`.
 - `object Blocking`: `def await[T](f: Future[T], timeout: FiniteDuration, what: String): T` — throws
   `IOException` (message includes `what`) on `TimeoutException`, Aspen `ReadError`/`TransactionError`s and any
   other non-IOException; rethrows `IOException`s unchanged.
@@ -143,7 +139,7 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 
 - [ ] **Step 1: Write failing tests.** `RecordsSuite`: round-trip of each record; `chunkKey(id, 1) <
   chunkKey(id, 2) < chunkKey(id, 256)` under `ByteArrayKeyOrdering`; every `chunkKey(id, i)` lies in
-  `chunkRange(id)` and keys of another UUID do not; `pendingKey(t1, a) < pendingKey(t2, b)` when `t1 < t2`.
+  `chunkRange(id)` and keys of another UUID do not; `pendingKey(t1, a) < pendingKey(t2, b)` when `t1 < t2`; `parseReaderKey(readerKey(id, n)) == (id, n)`.
   `BlockingSuite` (`await maps timeouts and Aspen errors to IOException`): a never-completing future with 50 ms
   timeout throws `IOException`; a failed future with `TransactionAborted`-like error throws `IOException`; a
   failed `NoSuchFileException` is rethrown as itself.
@@ -194,7 +190,7 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 - [ ] **Step 4:** Same command — PASS.
 - [ ] **Step 5:** Update `docs/Design.md` "Indexes" (implemented). **Commit** `feat: create and open named indexes`.
 
-### Task 4: Leases
+### Task 4: Leases and file registrations
 
 **Files:**
 - Create: `src/main/scala/io/github/aspen_ddp/lucene/DirectoryOptions.scala`,
@@ -204,44 +200,52 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 **Interfaces:**
 - Produces:
   - `final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds, leaseExpiry: FiniteDuration
-    = 30.seconds, reclaimMargin: FiniteDuration = 20.seconds, reclaimInterval: FiniteDuration = 10.seconds,
+    = 30.seconds, reclaimInterval: FiniteDuration = 10.seconds, reclaimBatch: Int = 64,
     writeBufferSize: Int = 1024 * 1024, blockSize: Int = 64 * 1024, readAheadBlocks: Int = 8,
     ioTimeout: FiniteDuration = 60.seconds, holder: String = <local host name>, blockCache: BlockCache =
     BlockCache.shared)` (BlockCache arrives in Task 8; until then omit that field and add it there).
   - `final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonicNanos: () => Long =
     System.nanoTime)(using ExecutionContext)`:
-    `val instanceId: UUID`; `def start(): Future[Unit]` (registers: allocate lease DataObject + insert
-    `leaseKey(instanceId)` → pointer in one transaction, then schedules renewals on its own daemon
-    `ScheduledExecutorService`); `def renewNow(): Future[Unit]`; `def openStamp(): OpenToken` and
-    `def closeStamp(t: OpenToken): Unit` where `final case class OpenToken(id: Long, stamp: HLCTimestamp,
-    generation: Long)`; `def generation: Long` (incremented on re-registration); `def isLost: Boolean`;
-    `def stop(): Future[Unit]` (stops renewing, removes its tree entry and frees its object, best effort).
-  - `object LeaseManager`: `def readAll(index: AspenIndex, reader: ObjectReader): Future[List[LeaseState]]` and
-    `def isExpired(l: LeaseState, now: HLCTimestamp, expiry: FiniteDuration): Boolean`
+    - `val instanceId: UUID`; `def start(): Future[Unit]` (inserts `leaseKey(instanceId)` → `LeaseState` into the
+      leases tree, then schedules renewals on its own daemon `ScheduledExecutorService`);
+      `def renewNow(): Future[Unit]`; `def generation: Long` (incremented on re-registration);
+      `def isLost: Boolean`; `def stop(): Future[Unit]` (stops renewing, deletes its lease key, best effort).
+    - `def register(entry: FileEntry): Future[Registration]` and `def unregister(r: Registration): Future[Unit]`,
+      with `final case class Registration(fileId: UUID, readers: KeyValueObjectPointer, seq: Long, generation:
+      Long)`. Per file id the instance keeps a local count: the first `register` takes the next sequence number,
+      adds it to the open set, and inserts `readerKey(instanceId, seq)` into `entry.readers` (`DoesNotExist`);
+      later ones reuse it; the last `unregister` deletes the key (requiring its revision) and only then removes
+      the sequence from the open set. If the insert fails because the readers object no longer exists, the
+      sequence is dropped and `register` fails `NoSuchFileException`.
+  - `object LeaseManager`: `def readAll(index: AspenIndex, reader: ObjectReader): Future[Map[UUID, LeaseState]]`
+    and `def isExpired(l: LeaseState, now: HLCTimestamp, expiry: FiniteDuration): Boolean`
     (`now - l.renewedAt > expiry`).
-- Rules (spec, "Deletion and reader leases"): `openStamp` takes `HLCTimestamp.now` and adds the token to the open
-  set **under one lock**; a renewal takes `renewedAt = HLCTimestamp.now` and snapshots `oldestOpen` under the same
-  lock, then overwrites the lease object at its last revision. Lost = no successful renewal began within
-  `leaseExpiry` (monotonic clock). If the lease object is gone (renewal fails with an InvalidObject that proves
-  deletion), re-register (new object, same instance id) and increment `generation`.
+- Rules (spec, "Deletion and reader leases"): sequence numbers are per instance, start at 0 and are never reused.
+  A renewal writes `renewedAt = HLCTimestamp.now` and `openFloor` = the lowest sequence in the open set, or the
+  next unused sequence if the set is empty (so every key below it is closed). Renewal updates only the instance's
+  own key (requiring its revision, which is the pin). Lost = no successful renewal began within `leaseExpiry`
+  (monotonic clock). If the lease key is gone (the reclaimer removed it as expired), re-insert it and increment
+  `generation`; registrations from an older generation are tainted (Task 8 reports their read failures as
+  `LeaseLost`).
 
-- [ ] **Step 1: Write failing tests** in `LeaseManagerSuite` (options with 100 ms renew, 1 s expiry):
-  - `start registers a lease visible to readAll`
-  - `oldestOpen is the earliest open stamp and None when nothing is open` (open two, close the first, `renewNow`,
-    check)
-  - `a stamp taken during a renewal is either in the snapshot or later than renewedAt` (open from 8 threads while
-    renewing 50 times; every renewal satisfies the invariant)
+- [ ] **Step 1: Write failing tests** in `LeaseManagerSuite` (options with 100 ms renew, 1 s expiry; readers
+  objects for test files allocated directly):
+  - `start inserts a lease visible to readAll`
+  - `register inserts one key per file however often it is opened; the last unregister deletes it`
+  - `openFloor is the lowest open sequence, or the next sequence when nothing is open`
+  - `register on a freed readers object fails NoSuchFileException and leaves the open set unchanged`
   - `lost after leaseExpiry without a successful renewal` (injected monotonic clock advanced past 1 s)
-  - `re-registers when its lease object was freed` (free the object directly, `renewNow`, generation is 1,
-    readAll still has the instance)
+  - `re-inserts its lease after it was removed and increments generation`
   - `stop removes the lease`
   - `renewals of 20 instances do not disturb file table writes` (Review Focus 1: 20 managers renewing every
     100 ms while 50 sequential inserts into `index.files` all commit on their first attempt)
 - [ ] **Step 2:** `sbt 'testOnly *LeaseManagerSuite'` — FAIL.
-- [ ] **Step 3:** Implement. The registration transaction's insert uses `requireDoesNotExist`; mark it
-  `replaySafe("a replay finds the lease key present and aborts")` if it has no other pin.
+- [ ] **Step 3:** Implement. Inserts guarded only by `DoesNotExist` have no pin: mark them `replaySafe` with the
+  true reason (a lease insert replayed after `stop` leaves a lease that expires; a registration replayed after its
+  close is below the instance's open floor and is removed by the reclaimer).
 - [ ] **Step 4:** Same command — PASS.
-- [ ] **Step 5:** Update `docs/Design.md` (leases as per-instance objects). **Commit** `feat: per-instance leases`.
+- [ ] **Step 5:** Update `docs/Design.md` (leases and registrations). **Commit** `feat: leases and file
+  registrations`.
 
 ### Task 5: Locks and writer fence
 
@@ -286,7 +290,8 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 - Consumes: `AspenIndex` trees, `FenceHolder.guard`, `Keys`, `FileEntry`.
 - Produces `final class FileTable(index: AspenIndex)(using ExecutionContext)`; every mutating method takes
   `fence: Option[FenceHolder]` and runs its own transaction unless stated:
-  - `create(name: String, fence): Future[FileEntry]` — inserts a `Writing` entry with a fresh file id,
+  - `create(name: String, fence): Future[FileEntry]` — one transaction allocates the file's empty readers
+    KeyValue object on the metadata allocator and inserts a `Writing` entry (fresh file id, pointing to it),
     `requireDoesNotExist`; existing name → `FileAlreadyExistsException`.
   - `prepareAddChunk(name: String, entry: FileEntry, chunk: DataObjectPointer, fence)(using Transaction):
     Future[FileEntry]` — inside the caller's transaction: insert `chunkKey(fileId, entry.chunkCount)` and update
@@ -298,16 +303,15 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
   - `list(): Future[Vector[(String, FileEntry)]]`
   - `rename(src: String, dest: String, fence): Future[Unit]` — one transaction; missing src →
     `NoSuchFileException`; existing dest → `FileAlreadyExistsException`.
-  - `delete(name: String, fence): Future[HLCTimestamp]` — one transaction: remove the entry, insert
-    `pendingKey(D, fileId)` → entry, where D is the transaction's timestamp (use `HLCTimestamp.now` taken while
-    preparing and `tx.ensureHappensAfter` it so the commit is not earlier); missing → `NoSuchFileException`.
-    Returns D.
+  - `delete(name: String, fence): Future[Unit]` — one transaction: remove the entry, insert
+    `pendingKey(HLCTimestamp.now, fileId)` → `PendingEntry(entry, Pending)` (the timestamp only orders
+    reclamation); missing → `NoSuchFileException`.
 
 - [ ] **Step 1: Write failing tests** in `FileTableSuite`: create/lookup; create of existing name fails
   `FileAlreadyExistsException`; addChunk three times then `chunkPointers` returns them in order; complete sets
   state and length; list returns all entries; rename moves the entry and keeps its file id; rename onto an existing
   name fails `FileAlreadyExistsException`; rename/delete of missing names fail `NoSuchFileException`; delete moves
-  the entry into the pending tree under `pendingKey(D, fileId)`.
+  the entry into the pending tree as `Pending`; created entries each have their own readers object.
 - [ ] **Step 2:** `sbt 'testOnly *FileTableSuite'` — FAIL.
 - [ ] **Step 3:** Implement with `TieredKeyValueList.prepareUpdates` / `TKVLInsert`.
 - [ ] **Step 4:** Same command — PASS.
@@ -367,12 +371,12 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
     chunk).
   - `final class AspenIndexInput(...) extends IndexInput(desc) with RandomAccessInput` created by
     `object AspenIndexInput { def open(name: String, index: AspenIndex, table: FileTable, leases: LeaseManager,
-    options: DirectoryOptions, context: IOContext): AspenIndexInput }` — takes `leases.openStamp()` first, then
-    `table.lookup` and `chunkPointers` with `client.settledReaderBy(deadline)`; missing → `NoSuchFileException`
-    (closing the stamp). `close()` of the master releases the stamp; clones and slices share state and are not
+    options: DirectoryOptions, context: IOContext): AspenIndexInput }` — `table.lookup`, then
+    `leases.register(entry)`, then `chunkPointers`; a missing entry or failed registration →
+    `NoSuchFileException`. `close()` of the master calls `leases.unregister`; clones and slices share state and are not
     closed. `prefetch(offset, length)` starts block loads without waiting. A `DataAccessHint.SEQUENTIAL` context
     (or merge context) reads `readAheadBlocks` ahead. A read whose chunk is gone (InvalidObject) throws `LeaseLost`
-    if `leases.isLost` or the token's generation is stale, otherwise `IOException`. A `Writing` file is readable up
+    if `leases.isLost` or the registration's generation is stale, otherwise `IOException`. A `Writing` file is readable up
     to its entry's committed length.
 
 - [ ] **Step 1: Write failing tests** (written with `AspenIndexOutput`, chunk 4096, block 512):
@@ -382,8 +386,9 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
   - `reading past EOF throws EOFException`
   - `RandomAccessInput readLong/readInt at arbitrary offsets`
   - `prefetch loads blocks so later reads hit the cache` (cache stats)
-  - `open of a missing file throws NoSuchFileException and leaves no open stamp`
-  - `closing the master releases its open stamp`
+  - `open of a missing file throws NoSuchFileException and registers nothing`
+  - `closing the master unregisters; closing a clone does not`
+  - `20 instances opening one file at once all register on the first attempt` (Review Focus 1)
 - [ ] **Step 2:** `sbt 'testOnly *AspenIndexInputSuite'` — FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Same command — PASS.
@@ -428,36 +433,44 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 - Create: `src/main/scala/io/github/aspen_ddp/lucene/impl/Reclaimer.scala`
 - Modify: `AspenDirectory.scala` (start the reclaimer when `write.lock` is obtained, and run it once then; stop on
   lock close and directory close)
-- Test: `src/test/scala/io/github/aspen_ddp/lucene/impl/ReclaimRuleSuite.scala`,
-  `src/test/scala/io/github/aspen_ddp/lucene/impl/ReclaimerSuite.scala`
+- Test: `src/test/scala/io/github/aspen_ddp/lucene/impl/ReclaimerSuite.scala`
 
 **Interfaces:**
+- Consumes: `LeaseManager.readAll / isExpired`, `Keys.parseReaderKey`, `PendingEntry`, `FenceHolder.guard`.
 - Produces:
-  - `object ReclaimRule { def reclaimable(deletedAt: HLCTimestamp, leases: List[LeaseState], now: HLCTimestamp,
-    margin: FiniteDuration, expiry: FiniteDuration): Boolean }` — with `threshold = deletedAt + margin` (add
-    `margin.toMillis << 16` to `asLong`): true iff every lease is expired (`LeaseManager.isExpired`) or has
-    `renewedAt > threshold` and `oldestOpen.forall(_ > threshold)`.
+  - `object Reclaimer { def staleRegistration(key: Key, leases: Map[UUID, LeaseState], now: HLCTimestamp,
+    expiry: FiniteDuration): Boolean }` — true iff the key's instance has no lease, its lease is expired, or the
+    key's sequence is below that lease's `openFloor`.
   - `final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryOptions)(using ExecutionContext)`
-    with `def runOnce(): Future[ReclaimReport]` (`ReclaimReport(filesFreed: Int, leasesRemoved: Int)`),
-    `def start(): Unit` (every `reclaimInterval`), `def stop(): Unit`. `runOnce` reads all leases settled, walks
-    pending deletions oldest first and stops at the first non-reclaimable one; for each reclaimable file, in
-    fenced batches of at most 64 chunks per transaction: set every chunk's refcount to 0, delete its chunk keys,
-    then delete the pending key in the batch that frees the last chunks. Then removes expired leases (tree entry
-    plus refcount 0 on the lease object, fenced).
+    with `def runOnce(): Future[ReclaimReport]` (`ReclaimReport(filesFreed: Int, filesPinned: Int,
+    leasesRemoved: Int)`), `def start(): Unit` (every `reclaimInterval`), `def stop(): Unit`.
+- `runOnce`, every transaction fenced: read all leases (settled); for each pending entry, oldest first:
+  - phase `Pending`: read its readers object; delete stale registrations (each requiring its key revision). If
+    keys remain, count it pinned and go on to the next file. If empty, one transaction takes a `FullContentLock`
+    on the empty content, sets the readers object's refcount to 0 and updates the pending entry to `Freeing`.
+    A collision with a concurrent registration aborts it; leave the file for the next pass. If Aspen refuses the
+    lock and refcount change on one object in one transaction, add a public "free if empty" operation to Aspen
+    (Global Constraints: publish and re-test the other projects) rather than weakening the check.
+  - phase `Freeing`: free chunks in batches of `reclaimBatch` (refcount 0, delete their chunk keys); the batch
+    that frees the last chunks deletes the pending entry.
+  - Finally delete expired lease keys (requiring their revisions).
 
-- [ ] **Step 1: Write failing tests.** `ReclaimRuleSuite` (pure): no leases → true; one expired lease → true;
-  renewed before threshold → false; renewed after threshold with nothing open → true; renewed after threshold with
-  `oldestOpen` ≤ threshold → false; with `oldestOpen` > threshold → true. `ReclaimerSuite` (options: renew 100 ms,
-  expiry 1 s, margin 200 ms):
-  - `a deleted file with no readers is freed` (chunk reads then fail)
-  - `an input open in another instance pins the file until it closes`
-  - `an expired lease does not pin and is removed`
+- [ ] **Step 1: Write failing tests** in `ReclaimerSuite` (options: renew 100 ms, expiry 1 s):
+  - `staleRegistration: no lease, expired lease and below-floor keys are stale; a live open key is not` (pure)
+  - `a deleted file with no readers is freed` (its chunks and readers object then fail to read)
+  - `an input open in another instance pins the file until it closes, then it is freed`
+  - `a registration racing the free either pins the file or fails NoSuchFileException` (run `runOnce` and
+    `openInput` concurrently 50 times; never a freed file with a successful open)
+  - `an expired lease's registrations do not pin and the lease is removed`
+  - `a replayed registration below the open floor does not pin` (insert a key below the instance's floor
+    directly)
   - `a reader reading a reclaimed chunk after losing its lease gets LeaseLost`
-  - `files are freed in deletion order and a multi-batch file is freed completely` (file of 150 chunks)
-- [ ] **Step 2:** `sbt 'testOnly *ReclaimRuleSuite *ReclaimerSuite'` — FAIL.
+  - `a crash in Freeing resumes: a 150-chunk file is freed completely` (stop after the first batch through a
+    package-private step, then `runOnce`)
+- [ ] **Step 2:** `sbt 'testOnly *ReclaimerSuite'` — FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Same command — PASS.
-- [ ] **Step 5:** Update `docs/Design.md` "Deletion and reader leases". **Commit** `feat: lease-based reclaimer`.
+- [ ] **Step 5:** Update `docs/Design.md` "Deletion and reader leases". **Commit** `feat: reclaimer`.
 
 ### Task 11: Lucene conformance suite
 
@@ -522,7 +535,7 @@ These keep the spec's behaviour but change how it is stored. Each task that impl
 **Interfaces:**
 - Produces: `object AspenIndex { def delete(client: AspenClient, name: String, force: Boolean = false)(using
   ExecutionContext): Future[Unit] }` — fails `IndexInUse` while unexpired leases exist unless `force`; sets
-  `state = Deleting` (then `open` fails `NoSuchIndex`), frees every chunk, lease object, fence object and tree in
+  `state = Deleting` (then `open` fails `NoSuchIndex`), frees every chunk, readers object, fence object and tree in
   batched transactions, unregisters the name last; calling it again after a crash resumes.
 
 - [ ] **Step 1: Write failing tests:** `delete refuses while a directory is open`; `delete after close frees

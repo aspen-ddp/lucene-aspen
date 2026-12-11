@@ -107,18 +107,22 @@ validates the content allocator's IDA when it can be determined and fails fast o
 
 ### Metadata layout (all on the metadata allocator)
 
-The index root holds small singleton keys and pointers to four trees (Aspen TKVLs, KeyValue-object based so
+The index root holds small singleton keys and pointers to five trees (Aspen TKVLs, KeyValue-object based so
 per-key revisions and requirements are available):
 
 | Structure | Key | Value |
 |---|---|---|
 | root: `config` | | allocators, chunk size, format version |
-| root: `fence` | | pointer to the **fence** DataObject (below) |
-| root: `writer-heartbeat` | | owner id, last-renewed HLC |
-| **file table** | file name | `FileEntry`: file id (UUID), state (`Writing` / `Complete`), length, chunk size, chunk count |
+| root: `state` | | `Active` / `Deleting` |
+| **locks** | lock name | pointer to that lock's **fence** DataObject (below), created on first use |
+| **file table** | file name | `FileEntry`: file id (UUID), state (`Writing` / `Complete`), length, chunk size, chunk count, pointer to the file's **readers object** |
 | **chunk map** | file id + chunk index | chunk `DataObjectPointer` |
-| **pending deletions** | deletion HLC + file id | the deleted `FileEntry` (its chunks stay in the chunk map until reclaimed) |
-| **leases** | instance id | holder description, last-renewed HLC, oldest-open HLC (see Deletion) |
+| **pending deletions** | deletion HLC + file id (for ordering only) | the deleted `FileEntry` and a reclaim phase (`Pending` / `Freeing`) |
+| **leases** | instance id | holder description, last-renewed HLC, open floor (see Deletion) |
+
+Each file also has a **readers object**: a small KeyValue object on the metadata allocator listing the directory
+instances that have the file open (see Deletion). Updates to different keys of a KeyValue object do not conflict
+in Aspen, so readers opening the same file at once never collide.
 
 Persisted formats use protobuf in the library's own `.proto` (not Aspen's `codec.proto`), with Aspen values
 embedded as bytes in Aspen's encodings, as AmoebaFS does. The format carries a version number.
@@ -127,13 +131,16 @@ Chunk pointers live in their own tree rather than inside the `FileEntry`, so fil
 size of one KV value (a 5 GB merged segment already has about 640 chunks). An open input reads a file's chunk
 pointers as a key range and caches them; the list never changes once the file is `Complete`.
 
-The writer is the only frequent updater of the file table, chunk map and pending-deletions tree; each reader instance
-updates only its own lease key. Collisions are therefore rare.
+Every chunk except a file's last holds exactly the index's chunk size, so finding the chunk for an offset is a
+division.
+
+The writer is the only frequent updater of the file table, chunk map and pending-deletions tree; each reader
+instance updates only its own lease key and its own keys in readers objects. Collisions are therefore rare.
 
 ### Writing files (`createOutput`, `IndexOutput`)
 
-- `createOutput(name)`: one transaction inserts a `Writing` entry with `MustNotExist`, giving Lucene's required
-  `FileAlreadyExistsException`. `createTempOutput` generates unique names the same way.
+- `createOutput(name)`: one transaction allocates the file's (empty) readers object and inserts a `Writing`
+  entry pointing to it with `MustNotExist`, giving Lucene's required `FileAlreadyExistsException`. `createTempOutput` generates unique names the same way.
 - The output buffers writes (default 1 MiB) and flushes each buffer as an Aspen append to the current chunk.
   When a chunk is full, the next buffer goes to a new chunk object, allocated **in the same transaction that
   inserts its pointer into the chunk map** and bumps the entry's chunk count (store-every-pointer rule). This also means a writer crash leaves no
@@ -152,17 +159,18 @@ updates only its own lease key. Collisions are therefore rare.
 
 ### Commit, rename and the writer lock
 
-- The writer lock follows amoeba-disk's proven pattern (`Fence.scala`, `OwnerLease.scala` in
-  `../amoeba-disk`): a small **fence** DataObject holding an epoch, the owner id and a `released` flag.
-- `obtainLock(IndexWriter.WRITE_LOCK_NAME)`: one transaction overwrites the fence with epoch + 1 and the new
-  owner id, and writes `writer-heartbeat`, allowed only if the fence is `released` or the heartbeat is older
-  than the lock timeout (default 30 s, by HLC; heartbeat read with `settledReader`). The holder renews
-  `writer-heartbeat` periodically (default every 5 s). `Lock.ensureValid()` fails once renewal has failed past
-  the timeout. `Lock.close()` marks the fence `released`.
+- Locks follow amoeba-disk's proven pattern (`Fence.scala`, `OwnerLease.scala` in `../amoeba-disk`): each lock
+  name has a small **fence** DataObject holding an epoch, the owner's instance id and a `released` flag. Lucene
+  and its conformance tests take locks under arbitrary names, so fences live in the locks tree; only
+  `IndexWriter.WRITE_LOCK_NAME` (`write.lock`) fences the writer's transactions.
+- `obtainLock(name)`: one transaction overwrites the fence with epoch + 1 and the new owner's instance id,
+  allowed only if the fence is `released` or the owner's lease is absent or expired (settled reads). **The
+  owner's ordinary instance lease is its heartbeat**; there is no separate heartbeat key. `Lock.ensureValid()`
+  fails once the fence has changed or the instance's lease is lost. `Lock.close()` marks the fence `released`.
 - **Fencing:** every writer transaction (create, chunk allocation, close, rename, delete, reclaim) carries a
   a shared revision lock on the fence (`tx.sharedLockRevision`) at the revision the writer took it at, as
   amoeba-disk's `BlockCommitter` does.
-  Renewals touch only `writer-heartbeat`, so they do not invalidate in-flight work; a takeover rewrites the
+  Lease renewals do not touch the fence, so they do not invalidate in-flight work; a takeover rewrites the
   fence, so every later transaction of the old writer aborts. Split brain is impossible regardless of clocks
   or pauses.
 - `rename(src, dest)`: one transaction deletes `src` and inserts `dest` (`MustNotExist`). Lucene commits by
@@ -175,8 +183,8 @@ updates only its own lease key. Collisions are therefore rare.
   in-progress files on a local file system too), sorted. `fileLength` returns the entry length (for a
   `Writing` file, the length committed so far is acceptable; the builder confirms against the conformance
   suite).
-- `openInput(name)` resolves the entry once; the input then works only on the entry's chunk pointers, so a
-  later delete does not affect it. Reads map file offsets to (chunk, range) and use Aspen range reads
+- `openInput(name)` resolves the entry, registers in the file's readers object (see Deletion), then reads the
+  chunk pointers; the input then works only on those, so a later delete does not affect it. Reads map file offsets to (chunk, range) and use Aspen range reads
   (`readRanges` when a read spans chunks).
 - **Block cache:** one per JVM, shared by all `AspenDirectory` instances, keyed by (file id, block index),
   default block 64 KiB, bounded by total bytes (configurable). Since files are immutable, entries never need
@@ -190,34 +198,40 @@ updates only its own lease key. Collisions are therefore rare.
 ### Deletion and reader leases
 
 Lucene's `IndexFileDeleter` deletes a commit's files as soon as the writer's deletion policy releases it, while
-readers on other hosts may still be using them. Content must outlive every reader that might read it, without
-letting a dead reader pin storage.
+readers on other hosts may still be using them. Content must outlive every reader that has it open, without
+letting a dead reader pin storage. The design makes that a matter of transactions colliding, not of clocks.
 
-- `deleteFile(name)`: one transaction removes the file-table entry and inserts it into pending deletions,
-  keyed by the transaction's HLC time D. The name is gone immediately (`getPendingDeletions()` is empty), which
-  is what Lucene expects.
-- Every `AspenDirectory` instance (readers and the writer alike) holds a **lease**: it registers before it
-  first reads the file table, and renews every few seconds (default 5 s; expiry 30 s). Each renewal records the
-  HLC time it was written and the **oldest-open time**: the earliest open stamp of any currently open
-  `IndexInput` of that instance (or "none open").
-- **Open stamp:** `openInput` records the input as open with stamp T = the client's HLC time taken *before*
-  it reads the entry, and only then reads the entry and its chunk map with `client.settledReader` (never from a
-  cache), so the read reflects every transaction already committed at T. Taking T first keeps the stamp
-  conservative: it can only be earlier than the read, never later.
-- A deleted file with deletion time D may be **reclaimed** when every lease either has expired, or was renewed
-  after D + M and has no input stamped at or before D + M, where the margin M (default: Aspen's transaction
-  horizon, 20 s) absorbs the gap between a delete's HLC time and when its result becomes visible to settled
-  reads. The builder verifies against Aspen's settled-read guarantees that M is sufficient; if a needed
-  guarantee or timestamp is not available through Aspen's public API, it is added to Aspen. The reasoning: an input opened after D cannot reference the
-  file (its name was already gone), so only inputs opened before D matter, and a renewal after D reports them.
-- **Reclaimer:** runs in the writer's directory instance (the only writer), periodically and when the writer
-  opens. It scans pending deletions oldest first, checks the rule against the leases, and frees chunks
-  (refcount to zero) and removes the pending entry in batched transactions. It also removes expired leases. If
-  no writer runs, nothing new is deleted, so nothing needs reclaiming.
-- A reader that cannot renew past expiry (long pause, partition) has lost its guarantee. It marks itself
-  **lease-lost**: subsequent reads that fail because a chunk is gone (Aspen `InvalidObject`) are reported as an
-  `IOException` naming the lost lease, never as other data. On recovering connectivity it registers a new
-  lease; the application reopens its `DirectoryReader`.
+- **Per-file registration.** Each file's readers object lists who has it open: key = instance id + open sequence
+  number (a per-instance counter, never reused), empty value. The first open of a file in an instance inserts
+  its key (`DoesNotExist`); the last close deletes it. Clones and slices share their master's registration.
+  Nothing per file is ever renewed.
+- **Per-instance lease.** Every `AspenDirectory` instance (readers and the writer alike) has one key in the leases
+  tree, renewed every 5 s (expiry 30 s). Besides its renewal time it carries the instance's **open floor**: the
+  lowest open sequence number still registered (or the next number, if none). A registration key below its
+  instance's floor is provably closed, so a registration replayed by Aspen after its close (the reason a
+  `DoesNotExist` insert is not a pin) cannot pin a file: the reclaimer removes it.
+- `deleteFile(name)`: one transaction removes the file-table entry and inserts it into pending deletions
+  (phase `Pending`). The name is gone immediately (`getPendingDeletions()` is empty), as Lucene expects.
+- **Reclaimer:** runs in the writer's instance (the only writer), periodically and when the writer opens. For
+  each pending file, oldest first:
+  1. Read the readers object. Remove keys whose instance's lease has expired or whose sequence is below that
+     instance's open floor (fenced; each removal requires the key's revision).
+  2. If it is now empty, one fenced transaction takes a `FullContentLock` on its empty content, frees it
+     (refcount 0) and sets the pending entry's phase to `Freeing`. From then on, a registration attempt fails
+     because the object is gone, so `openInput` reports `NoSuchFileException`, which Lucene's commit loading
+     already retries. If a reader registered first, the lock fails and the file waits for the next pass.
+     Locking and freeing one object in one transaction may count as two updates to it; if Aspen refuses that,
+     a public "free only if empty" operation is added to Aspen.
+  3. In `Freeing`, free the chunks in fenced batches (refcount 0, delete their chunk-map keys); the batch that
+     frees the last ones deletes the pending entry. A crash resumes at the recorded phase.
+  It also removes expired leases. If no writer runs, nothing new is deleted, so nothing needs reclaiming.
+- **Safety needs no clock.** A reader that registered before the free blocks it; one that tries after fails.
+  Time is used only to decide that a crashed instance's lease has expired.
+- A reader that cannot renew past expiry (long pause, partition) may have had its lease and registrations
+  removed. It marks itself **lease-lost**: reads that fail because a chunk is gone (Aspen `InvalidObject`) are
+  reported as an `IOException` naming the lost lease, never as other data. On recovering connectivity it
+  registers a new lease; inputs opened under the old one stay tainted, and the application reopens its
+  `DirectoryReader`.
 
 ### Local mirror mode (built second)
 
@@ -232,8 +246,8 @@ An `AspenDirectory` option: a local cache path.
 - Local files are keyed by file id (not name), written to a temp name and renamed when complete, so a crashed
   download is never mistaken for a complete one. A local file is removed once its name is gone from the file
   table and no local input has it open. Local disk is otherwise unbounded (about the size of the live index).
-- Lease rules are unchanged: a mirrored reader still holds a lease covering its open inputs. **A download in
-  progress counts as an open input**, stamped the same way. If a commit's download fails because a file was
+- Lease rules are unchanged. **A download in progress registers in the file's readers object** like an open
+  input. If a commit's download fails because a file was
   deleted meanwhile, that commit is abandoned (never exposed) and the reader waits for a newer one.
 
 ### Closing and deleting
@@ -241,14 +255,15 @@ An `AspenDirectory` option: a local cache path.
 - `Directory.close()` releases its lease and, for a writer, the lock, explicitly and best-effort. Being
   crash-only, nothing depends on it: an unreleased lease or lock simply expires.
 - `AspenIndex.delete(name)` refuses while live leases exist (unless forced). It marks the index root
-  `deleting` (opens then fail), frees all chunks, chunk map, trees and leases in batched transactions, and
+  `Deleting` (opens then fail), frees all chunks, readers objects, fences, chunk map, trees and leases in batched
+  transactions, and
   unregisters the name last. A crash midway leaves the name registered and `deleting`; calling `delete` again
   resumes. No separate sweeper is needed.
 
 ### Keeping NRT possible
 
 Nothing here is commit-specific except Lucene's own `segments_N` lookup: files are readable from any host as
-soon as they are closed, and the lease rule is about open files, not commits. A future NRT option would have
+soon as they are closed, and registrations are about open files, not commits. A future NRT option would have
 the writer publish a flushed `SegmentInfos` (bytes plus file list) under a new index-root key, with a reader-side
 `ReferenceManager` opening it via `DirectoryReader.open(directory, segmentInfos, ...)`, as Lucene's
 `replicator` module does. No storage or lease change is needed.
@@ -279,12 +294,15 @@ decided; where they differ, `Design.md` and the code are current.
 - Index named through Aspen's registry, with create/open/delete helpers.
 - Chunked file layout with 8 MiB default chunks (under Aspen's ~10 MiB object limit) and 1 MiB append buffers.
 - Lease-based deletion instead of a fixed grace period (a fixed period breaks long-lived readers silently).
-- Writer fencing via amoeba-disk's fence object and `tx.sharedLockRevision`, with a separate heartbeat key.
+- Per-file readers objects (the user's proposal) with one renewed lease per instance, replacing an earlier
+  timestamp-and-margin rule: deletion safety comes from transaction collisions, not clocks.
+- Writer fencing via amoeba-disk's fence object and `tx.sharedLockRevision`; the writer's instance lease is its
+  heartbeat; fences for all lock names live in a locks tree.
 - Reclaimer runs in the writer instance.
 - Chunk pointers in a separate chunk-map tree, so file size has no metadata cap.
 - Data appends unfenced; everything that makes a file visible is fenced.
-- Lease open stamps taken before a settled read, with a margin of the transaction horizon.
-- Mirror downloads count as open inputs; a commit whose files vanish mid-download is skipped.
+- Fixed-size chunks (every chunk but the last is full).
+- Mirror downloads register like open inputs; a commit whose files vanish mid-download is skipped.
 - Explicit best-effort release on close; resumable index delete with no sweeper.
 - Mirror mode hides commits whose files are not yet local.
 - All timings (lease renew/expiry, lock timeout, block size, cache size) are configurable with the defaults
@@ -294,7 +312,7 @@ decided; where they differ, `Design.md` and the code are current.
 
 - Exact protobuf schemas, class structure, and how futures are awaited.
 - Whether `IndexOutput` pipelines appends; block cache internals (on-heap first).
-- Reclaimer batch sizes and scheduling; how lease and heartbeat renewal threads are run.
+- Reclaimer batch sizes and scheduling; how lease renewal threads are run.
 - Which Aspen public API additions are needed, if any.
 - Whether Aspen type registrations are needed (e.g. TKVL root managers), following AmoebaFS's
   `StaticTypeRegistry` if so.
