@@ -224,3 +224,14 @@ class LeaseManagerSuite extends LuceneAspenSuite:
     yield
       results.size should be (50)
       results.forall(identity) should be (true)
+
+class LeaseManagerDecisionSuite extends org.scalatest.funsuite.AnyFunSuite with org.scalatest.matchers.should.Matchers:
+  import io.github.aspen_ddp.aspen.client.{TransactionAborted, TransactionOutcomeUnknown}
+
+  test("a registration sequence may be dropped only when every sent commit definitely aborted"):
+    LeaseManager.mayHaveCommitted(Nil) should be (false)
+    LeaseManager.mayHaveCommitted(List.fill(3)(TransactionAborted(null))) should be (false)
+    LeaseManager.mayHaveCommitted(List(TransactionOutcomeUnknown(null))) should be (true)
+    // An unknown outcome followed by a deadline stop (no further outcome recorded) stays possibly committed
+    LeaseManager.mayHaveCommitted(List(TransactionOutcomeUnknown(null), TransactionAborted(null))) should be (true)
+    LeaseManager.mayHaveCommitted(List(new RuntimeException("timeout after send"))) should be (true)

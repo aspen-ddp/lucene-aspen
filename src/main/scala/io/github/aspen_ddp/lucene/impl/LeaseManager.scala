@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
@@ -13,6 +13,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.collection.mutable
+import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
@@ -49,6 +50,8 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
 
   /** Guarded by `lock`, so a registration reads it consistently with the re-insert that bumps it */
   private var generationValue = 0L
+  /** Set when a renewal found the lease key gone; the next successful renewal then bumps the generation. Under `lock` */
+  private var bumpDue = false
   @volatile private var lastRenewalStartNanos = 0L
   @volatile private var stopped = false
   private val renewing = new AtomicBoolean(false)
@@ -134,7 +137,6 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
 
   private def renew(): Future[Unit] =
     val started = monotonicNanos()
-    var sawNone = false
     retrying(): _ =>
       if stopped then throw StopRetrying(new IllegalStateException("stopped"))
       leases.get(leaseKey).flatMap:
@@ -145,11 +147,15 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
             leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requiredRevision = Some(vs.revision))), Nil)
         case None =>
           // The reclaimer removed the lease as expired: registrations of earlier generations are tainted
-          sawNone = true
+          lock.synchronized { bumpDue = true }
           insertLeaseKey(leases)
     .map: _ =>
-      // Only now does the new lease exist, so only now may a registration be made under the new generation
-      if sawNone then lock.synchronized(generationValue += 1)
+      // A successful renewal with the flag set means the re-inserted lease exists (this call's insert committed, or an
+      // earlier one did). Only now may a registration be made under the new generation
+      lock.synchronized:
+        if bumpDue then
+          bumpDue = false
+          generationValue += 1
       lastRenewalStartNanos = started
 
   // ---- Registrations ----
@@ -177,9 +183,9 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   /** Inserts `readerKey(instanceId, seq)`. On failure the sequence leaves the open set only if its key cannot exist */
   private def insertKey(readers: KeyValueObjectPointer, seq: Long, fileId: UUID): Future[Unit] =
     val key = Keys.readerKey(instanceId, seq)
-    var mayHaveCommitted = false
-    retrying(): attemptNo =>
-      mayHaveCommitted = mayHaveCommitted || attemptNo > 1
+    // How each commit that was sent ended, when it failed. Failed reads sent nothing and are not recorded
+    val sendFailures = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]
+    retrying(): _ =>
       reader.read(readers).flatMap: state =>
         if state.contents.contains(key) then
           Future.unit // an earlier attempt of unknown outcome committed
@@ -188,8 +194,14 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
             tx.replaySafe("a registration replayed after its close is below the instance's open floor, and the reclaimer removes it")
             tx.update(readers, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array.emptyByteArray)))
             Future.unit
+          .transform:
+            case Failure(e) =>
+              sendFailures.add(e)
+              Failure(e)
+            case ok => ok
     .recoverWith:
       case e =>
+        val mayHaveCommitted = LeaseManager.mayHaveCommitted(sendFailures.asScala.toList)
         val gone = freed(e, readers, fileId)
         if gone.isDefined || !mayHaveCommitted then
           lock.synchronized(open -= seq)
@@ -271,6 +283,13 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
       case e: StopRetrying => Future.failed(e.reason)
 
 object LeaseManager:
+  /** Whether a registration insert may exist, given how each of its sent commits failed: only a definite abort says it
+    * does not. An unknown outcome, or any other failure of a commit that was sent, may have committed. A deadline that
+    * stops further attempts adds no outcome, so it never turns a possible commit into an impossible one
+    */
+  private[impl] def mayHaveCommitted(sendFailures: Seq[Throwable]): Boolean =
+    sendFailures.exists(!_.isInstanceOf[TransactionAborted])
+
   /** Every lease of the index by instance id */
   def readAll(index: AspenIndex, reader: ObjectReader)(using ExecutionContext): Future[Map[UUID, LeaseState]] =
     val tree = new TieredKeyValueList(index.client,
