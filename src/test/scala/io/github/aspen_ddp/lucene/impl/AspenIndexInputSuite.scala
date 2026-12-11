@@ -338,6 +338,30 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
       timedOut should not be a [NoSuchFileException]
       elapsed should be < 5.seconds
 
+  atest("inputs of one file with different block sizes sharing one cache read the right bytes"):
+    // The last chunk is 1536 bytes: its block 1 is 512 bytes long at block size 512 ([512, 1024)) and at 1024 ([1024, 1536))
+    val bytes = randomBytes(2 * 4096 + 1536)
+    val cache = new BlockCache(1L << 24)
+    def openWith(index: AspenIndex, t: FileTable, lm: LeaseManager, blockSize: Int) =
+      blockingly(AspenIndexInput.open("f", index, t, lm, opts.copy(blockCache = cache, blockSize = blockSize),
+        IOContext.DEFAULT)(using executionContext))
+    def readAll(in: AspenIndexInput): Future[(Array[Byte], Array[Byte])] = blockingly:
+      val single = (0 until bytes.length).map(_ => in.readByte()).toArray
+      val bulk = new Array[Byte](bytes.length)
+      in.seek(0)
+      in.readBytes(bulk, 0, bulk.length)
+      (single, bulk)
+    for
+      (index, t, lm) <- setup(bytes)
+      small <- openWith(index, t, lm, 512)
+      fromSmall <- readAll(small)
+      large <- openWith(index, t, lm, 1024)
+      fromLarge <- readAll(large)
+      _ <- blockingly { small.close(); large.close() }
+      _ <- lm.stop()
+    yield
+      List(fromSmall._1, fromSmall._2, fromLarge._1, fromLarge._2).map(_.sameElements(bytes)) should be (List.fill(4)(true))
+
   atest("an open that fails after registering releases the registration"):
     for
       (index, t, lm) <- setup(randomBytes(100))

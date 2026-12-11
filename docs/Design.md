@@ -104,9 +104,10 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   is read with `readRange`; when one read needs several blocks of a chunk, those not cached are read with one
   `readRanges`. A block shorter than the entry says is an `IOException`.
 - **Block cache:** `BlockCache.shared`, one per JVM (256 MiB, `BlockCache.DefaultMaxBytes`), unless
-  `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, block, block length),
-  weighted by block bytes. The length is in the key because a `Writing` file grows: an input opened early reads a
-  short last block that an input opened later must not be given. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the
+  `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, offset in the chunk,
+  length), weighted by block bytes. A key names exact bytes, so directories with different block sizes can share the
+  cache, and the short last block an input of a `Writing` file read is never given to an input opened after the file
+  grew. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the
   failure, so the next read retries. Written bytes never change and file ids are never reused, so blocks are never
   invalidated, only evicted.
 - An input holds the bytes of its current block, so `readByte` and short reads copy from it without a cache lookup.

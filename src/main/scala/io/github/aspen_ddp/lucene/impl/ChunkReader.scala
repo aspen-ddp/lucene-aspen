@@ -37,7 +37,7 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
     val i = chunks.indexWhere(_.id == pointer.id)
     if i < 0 then None else Some(i)
 
-  private def key(c: Int, b: Int): BlockKey = BlockKey(entry.fileId, c, b, blockLength(c, b))
+  private def key(c: Int, b: Int): BlockKey = BlockKey(entry.fileId, c, b * blockSize, blockLength(c, b))
 
   def block(chunk: Int, block: Int): Future[Array[Byte]] =
     cache.get(key(chunk, block), loadOne(chunk, block))
