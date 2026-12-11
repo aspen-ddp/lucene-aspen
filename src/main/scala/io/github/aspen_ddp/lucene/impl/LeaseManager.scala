@@ -1,0 +1,273 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions}
+import scribe.Logging
+
+import java.nio.file.NoSuchFileException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.{Failure, Success}
+
+/** One open of a file, held until `unregister`. `generation` is the lease generation it was made under */
+final case class Registration(fileId: UUID, readers: KeyValueObjectPointer, seq: Long, generation: Long)
+
+/** The lease of one directory instance, and its registrations in files' readers objects. See "Deletion and reader
+  * leases" in docs/Design.md.
+  *
+  * Invariant: a sequence number is in `open` before its key insert is sent and leaves it only after its key delete
+  * has committed (or the insert is known never to have committed), and every renewal computes the open floor from
+  * `open` under `lock`. So the floor never rises above a key that may exist.
+  */
+final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonicNanos: () => Long = System.nanoTime)
+                        (using ec: ExecutionContext) extends Logging:
+
+  val instanceId: UUID = UUID.randomUUID()
+
+  private val client = index.client
+  private val leaseKey = Keys.leaseKey(instanceId)
+
+  /** Guards every field below it */
+  private val lock = new Object
+  private val open = mutable.TreeSet.empty[Long]
+  private var nextSeq = 0L
+  private val perFile = mutable.Map.empty[UUID, FileRegistration]
+  /** Tail of each file id's queue of register/unregister operations, which run one at a time per file */
+  private val queues = mutable.Map.empty[UUID, Future[Unit]]
+
+  @volatile private var generationValue = 0L
+  @volatile private var lastRenewalStartNanos = 0L
+  @volatile private var stopped = false
+  private val renewing = new AtomicBoolean(false)
+  /** Serialises renewals, so a renewal's floor cannot be overtaken by an older one */
+  private var renewalTail: Future[Unit] = Future.unit
+  private var scheduler: Option[ScheduledExecutorService] = None
+
+  private case class FileRegistration(seq: Long, count: Int, generation: Long)
+
+  def generation: Long = generationValue
+
+  /** True when no renewal began successfully within `leaseExpiry`: the reclaimer may have removed the lease */
+  def isLost: Boolean = monotonicNanos() - lastRenewalStartNanos > options.leaseExpiry.toNanos
+
+  /** Inserts the lease key, then renews it every `leaseRenewInterval` on a daemon thread */
+  def start(): Future[Unit] =
+    val started = monotonicNanos()
+    insertLease().map: _ =>
+      lastRenewalStartNanos = started
+      lock.synchronized:
+        val s = Executors.newSingleThreadScheduledExecutor: r =>
+          val t = new Thread(r, s"lease-renewal-$instanceId")
+          t.setDaemon(true)
+          t
+        scheduler = Some(s)
+        val ms = options.leaseRenewInterval.toMillis
+        s.scheduleWithFixedDelay(() => scheduledRenewal(), ms, ms, TimeUnit.MILLISECONDS)
+
+  private def scheduledRenewal(): Unit =
+    // A renewal still in flight (slow cluster) is not queued behind: its successor is the next tick
+    if !stopped && renewing.compareAndSet(false, true) then
+      try
+        renewNow().onComplete: r =>
+          renewing.set(false)
+          r.failed.foreach(e => logger.warn(s"Lease renewal of $instanceId failed, retrying next interval: $e"))
+      catch
+        case e: Throwable =>
+          renewing.set(false)
+          logger.warn(s"Lease renewal of $instanceId failed, retrying next interval: $e")
+
+  /** Stops renewing and deletes the lease key. Best effort: the lease expires on its own if the delete fails */
+  def stop(): Future[Unit] =
+    stopped = true
+    lock.synchronized:
+      scheduler.foreach(_.shutdownNow())
+      scheduler = None
+    val leases = index.leases
+    val deleteLease = retrying: _ =>
+      leases.get(leaseKey).flatMap:
+        case None => Future.unit
+        case Some(vs) =>
+          client.transact: tx =>
+            given Transaction = tx
+            leases.prepareUpdates(Nil, Nil, deletesAtRevision = List(leaseKey -> vs.revision))
+    deleteLease.recover:
+      case e => logger.warn(s"Lease of $instanceId was not removed on stop, it will expire: $e")
+
+  // ---- Leases ----
+
+  private def leaseValue(): Value =
+    val floor = lock.synchronized(open.headOption.getOrElse(nextSeq))
+    Value(LeaseState(instanceId, options.holder, HLCTimestamp.now, floor).toArray)
+
+  private def insertLease(): Future[Unit] =
+    val leases = index.leases
+    retrying: _ =>
+      leases.get(leaseKey).flatMap:
+        case Some(_) => Future.unit // an earlier attempt of unknown outcome committed
+        case None => insertLeaseKey(leases)
+
+  private def insertLeaseKey(leases: TieredKeyValueList): Future[Unit] =
+    client.transact: tx =>
+      given Transaction = tx
+      // A lease insert replayed after `stop` leaves a lease that nothing renews, which expires
+      tx.replaySafe("a lease replayed after stop is never renewed and expires")
+      leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requireDoesNotExist = true)), Nil)
+
+  /** Renews the lease key now. A renewal that follows another waits for it */
+  def renewNow(): Future[Unit] =
+    val run = lock.synchronized:
+      val r = renewalTail.transformWith(_ => renew())
+      renewalTail = r.transform(_ => Success(()))
+      r
+    run
+
+  private def renew(): Future[Unit] =
+    val started = monotonicNanos()
+    val leases = index.leases
+    var bumped = false
+    retrying: _ =>
+      if stopped then throw StopRetrying(new IllegalStateException("stopped"))
+      leases.get(leaseKey).flatMap:
+        case Some(vs) =>
+          client.transact: tx =>
+            given Transaction = tx
+            // The key's revision is the pin; the floor is read after it, so it covers every sequence taken so far
+            leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requiredRevision = Some(vs.revision))), Nil)
+        case None =>
+          // The reclaimer removed the lease as expired: registrations of earlier generations are tainted
+          if !bumped then
+            bumped = true
+            generationValue += 1
+          insertLeaseKey(leases)
+    .map(_ => lastRenewalStartNanos = started)
+
+  // ---- Registrations ----
+
+  def register(entry: FileEntry): Future[Registration] =
+    serialised(entry.fileId):
+      val existing = lock.synchronized:
+        perFile.get(entry.fileId).map: r =>
+          perFile(entry.fileId) = r.copy(count = r.count + 1)
+          r
+      existing match
+        case Some(r) => Future.successful(Registration(entry.fileId, entry.readers, r.seq, r.generation))
+        case None =>
+          val (seq, gen) = lock.synchronized:
+            val s = nextSeq
+            nextSeq += 1
+            open += s // before the insert is sent
+            (s, generationValue)
+          insertKey(entry.readers, seq, entry.fileId).transform:
+            case Success(_) =>
+              lock.synchronized(perFile(entry.fileId) = FileRegistration(seq, 1, gen))
+              Success(Registration(entry.fileId, entry.readers, seq, gen))
+            case Failure(e) => Failure(e)
+
+  /** Inserts `readerKey(instanceId, seq)`. On failure the sequence leaves the open set only if its key cannot exist */
+  private def insertKey(readers: KeyValueObjectPointer, seq: Long, fileId: UUID): Future[Unit] =
+    val key = Keys.readerKey(instanceId, seq)
+    var mayHaveCommitted = false
+    retrying: attemptNo =>
+      mayHaveCommitted = mayHaveCommitted || attemptNo > 1
+      client.read(readers).flatMap: state =>
+        if state.contents.contains(key) then
+          Future.unit // an earlier attempt of unknown outcome committed
+        else
+          client.transact: tx =>
+            tx.replaySafe("a registration replayed after its close is below the instance's open floor, and the reclaimer removes it")
+            tx.update(readers, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array.emptyByteArray)))
+            Future.unit
+    .recoverWith:
+      case e =>
+        val gone = freed(e, readers, fileId)
+        if gone.isDefined || !mayHaveCommitted then
+          lock.synchronized(open -= seq)
+        else
+          // The key may exist: keep the sequence open, so the floor stays below it
+          logger.warn(s"Registration $seq of $instanceId in $fileId failed with its outcome unknown: $e")
+        Future.failed(gone.getOrElse(e))
+
+  private def freed(e: Throwable, readers: KeyValueObjectPointer, fileId: UUID): Option[Throwable] = e match
+    case i: InvalidObject if i.provesDeletion => Some(new NoSuchFileException(fileId.toString, null, "file was deleted"))
+    case s: StopRetrying => freed(s.reason, readers, fileId)
+    case _ => None
+
+  def unregister(r: Registration): Future[Unit] =
+    serialised(r.fileId):
+      val last = lock.synchronized:
+        perFile.get(r.fileId) match
+          case Some(f) if f.count > 1 =>
+            perFile(r.fileId) = f.copy(count = f.count - 1)
+            false
+          case Some(_) =>
+            perFile -= r.fileId
+            true
+          case None => false
+      if !last then
+        Future.unit
+      else
+        deleteKey(r.readers, r.seq).map: _ =>
+          lock.synchronized { open -= r.seq; () } // only after the delete committed
+        .recoverWith:
+          case e =>
+            // The key may still exist: the sequence stays open, so the floor stays below it
+            logger.warn(s"Unregistration of ${r.seq} of $instanceId in ${r.fileId} failed, it stays held: $e")
+            Future.failed(e)
+
+  private def deleteKey(readers: KeyValueObjectPointer, seq: Long): Future[Unit] =
+    val key = Keys.readerKey(instanceId, seq)
+    retrying: _ =>
+      client.read(readers).flatMap: state =>
+        state.contents.get(key) match
+          case None => Future.unit
+          case Some(vs) =>
+            client.transact: tx =>
+              tx.update(readers, None, None, List(KeyValueUpdate.KeyRevision(key, vs.revision)), List(Delete(key)))
+              Future.unit
+    .recoverWith:
+      case e: InvalidObject if e.provesDeletion => Future.unit // the readers object is gone, and the key with it
+
+  /** Runs `body` after every earlier operation on `fileId` has finished */
+  private def serialised[T](fileId: UUID)(body: => Future[T]): Future[T] =
+    val result = lock.synchronized:
+      val tail = queues.getOrElse(fileId, Future.unit)
+      val r = tail.transformWith(_ => body)
+      val next = r.transform(_ => Success(()))
+      queues(fileId) = next
+      next.onComplete: _ =>
+        lock.synchronized:
+          if queues.get(fileId).contains(next) then queues -= fileId
+      r
+    result
+
+  /** Retries commits that collided or whose outcome is unknown; any other failure ends it with that failure */
+  private def retrying[T](attempt: Int => Future[T]): Future[T] =
+    var n = 0
+    client.retryStrategy.retryUntilSuccessful(io.github.aspen_ddp.aspen.client.StopRetrying.unlessCollision):
+      n += 1
+      attempt(n)
+    .recoverWith:
+      case e: StopRetrying => Future.failed(e.reason)
+
+object LeaseManager:
+  /** Every lease of the index by instance id */
+  def readAll(index: AspenIndex, reader: ObjectReader)(using ExecutionContext): Future[Map[UUID, LeaseState]] =
+    val tree = new TieredKeyValueList(index.client,
+      new KVObjectRootManager(index.client, Keys.LeasesTree, index.root, readWith = Some(reader)))
+    val found = mutable.Map.empty[UUID, LeaseState]
+    tree.foreach: (_, _, vs) =>
+      val l = LeaseState.fromArray(vs.value.bytes)
+      found.synchronized(found(l.instanceId) = l)
+      Future.unit
+    .map(_ => found.synchronized(found.toMap))
+
+  /** True when the lease was last renewed more than `expiry` before `now` */
+  def isExpired(l: LeaseState, now: HLCTimestamp, expiry: FiniteDuration): Boolean = (now - l.renewedAt) > expiry

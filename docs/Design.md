@@ -79,6 +79,28 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 
 ## Deletion and reader leases *(planned)*
 
+*Built so far: instance leases and per-file registrations (`LeaseManager`). The reclaimer, `deleteFile` and the
+`LeaseLost` reporting of reads are still planned, so this section stays planned until the reclaimer lands.*
+
+**Implemented.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt,
+openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval`;
+renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision (the
+pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as expired) it is
+re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is
+*lost* when no renewal began within `leaseExpiry` on the monotonic clock. `stop` deletes the key, best effort.
+
+A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence numbers are per
+instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local count, with
+`register` and `unregister` of a file id run one at a time): the first open inserts it (`DoesNotExist`, marked
+replay-safe because a replay after the close is below the open floor), the last close deletes it under its key
+revision. The sequence is in the in-memory open set before its insert is sent and leaves it only after its delete
+committed; the renewal computes `openFloor` (lowest open sequence, else the next unused one) from that set under the
+same lock, so the floor never rises above a key that may exist. If an insert fails with an unknown outcome or a delete
+fails, the sequence stays in the open set (the floor stays low) rather than risk that. Registering in a readers
+object that has been freed fails `NoSuchFileException`.
+
+**Planned.** The rest, as described below.
+
 `deleteFile` removes the name at once and moves the entry to pending deletions. A file's content is freed only
 when no instance has it open, decided by transactions colliding rather than by clocks:
 

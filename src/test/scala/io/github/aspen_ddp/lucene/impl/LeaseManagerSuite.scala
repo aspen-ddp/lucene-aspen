@@ -1,0 +1,211 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.aspen.client.Transaction
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LuceneAspenSuite}
+
+import java.nio.file.NoSuchFileException
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
+import scala.concurrent.Future
+import scala.concurrent.duration.*
+
+class LeaseManagerSuite extends LuceneAspenSuite:
+  private val opts = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 1.second, holder = "test")
+
+  private def entry(readers: KeyValueObjectPointer): FileEntry =
+    FileEntry(UUID.randomUUID(), FileState.Complete, 0L, 4096, 0, readers)
+
+  private def newReaders(index: AspenIndex): Future[KeyValueObjectPointer] =
+    for
+      alloc <- index.metadataAllocator
+      ptr <- client.transact: tx =>
+        given Transaction = tx
+        tx.replaySafe("test fixture: a replayed allocation is an unreferenced object in a throwaway system")
+        alloc.allocateKeyValueObject(Map(Key("x") -> Value(Array[Byte](1))))
+    yield ptr
+
+  private def readerKeys(ptr: KeyValueObjectPointer): Future[Set[Key]] =
+    client.read(ptr).map(_.contents.keySet - Key("x"))
+
+  private def lease(index: AspenIndex, lm: LeaseManager): Future[Option[LeaseState]] =
+    LeaseManager.readAll(index, client).map(_.get(lm.instanceId))
+
+  private def free(ptr: KeyValueObjectPointer): Future[Unit] =
+    for
+      st <- client.read(ptr)
+      _ <- client.transact: tx =>
+        tx.setRefcount(ptr, st.refcount, st.refcount.update(0))
+        Future.unit
+    yield ()
+
+  atest("start inserts a lease visible to readAll"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      all <- LeaseManager.readAll(index, client)
+      _ <- lm.stop()
+    yield
+      all.keySet should be (Set(lm.instanceId))
+      all(lm.instanceId).holder should be ("test")
+      all(lm.instanceId).openFloor should be (0L)
+      LeaseManager.isExpired(all(lm.instanceId), HLCTimestamp.now, 30.seconds) should be (false)
+      LeaseManager.isExpired(all(lm.instanceId), HLCTimestamp(HLCTimestamp.now.asLong + (3600000L << 16)), 30.seconds) should be (true)
+
+  atest("register inserts one key per file however often it is opened; the last unregister deletes it"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      ptr <- newReaders(index)
+      e = entry(ptr)
+      r1 <- lm.register(e)
+      r2 <- lm.register(e)
+      afterOpen <- readerKeys(ptr)
+      _ <- lm.unregister(r1)
+      afterFirstClose <- readerKeys(ptr)
+      _ <- lm.unregister(r2)
+      afterLastClose <- readerKeys(ptr)
+      _ <- lm.stop()
+    yield
+      r1.seq should be (r2.seq)
+      afterOpen should be (Set(Keys.readerKey(lm.instanceId, r1.seq)))
+      afterFirstClose should be (afterOpen)
+      afterLastClose should be (Set.empty[Key])
+
+  atest("concurrent registers and unregisters of one file leave it consistent"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      ptr <- newReaders(index)
+      e = entry(ptr)
+      regs <- Future.sequence(List.fill(8)(lm.register(e)))
+      _ <- Future.sequence(regs.map(lm.unregister))
+      closed <- readerKeys(ptr)
+      again <- lm.register(e)
+      reopened <- readerKeys(ptr)
+      _ <- lm.stop()
+    yield
+      regs.map(_.seq).toSet.size should be (1)
+      closed should be (Set.empty[Key])
+      reopened should be (Set(Keys.readerKey(lm.instanceId, again.seq)))
+
+  atest("openFloor is the lowest open sequence, or the next sequence when nothing is open"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      p1 <- newReaders(index)
+      p2 <- newReaders(index)
+      r1 <- lm.register(entry(p1))
+      r2 <- lm.register(entry(p2))
+      _ <- lm.renewNow()
+      both <- lease(index, lm)
+      _ <- lm.unregister(r1)
+      _ <- lm.renewNow()
+      second <- lease(index, lm)
+      _ <- lm.unregister(r2)
+      _ <- lm.renewNow()
+      none <- lease(index, lm)
+      _ <- lm.stop()
+    yield
+      (r1.seq, r2.seq) should be ((0L, 1L))
+      both.get.openFloor should be (0L)
+      second.get.openFloor should be (1L)
+      none.get.openFloor should be (2L)
+
+  atest("register on a freed readers object fails NoSuchFileException and leaves the open set unchanged"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      ptr <- newReaders(index)
+      _ <- free(ptr)
+      failure <- lm.register(entry(ptr)).failed
+      _ <- lm.renewNow()
+      l <- lease(index, lm)
+      _ <- lm.stop()
+    yield
+      failure shouldBe a [NoSuchFileException]
+      l.get.openFloor should be (1L) // the dropped sequence 0 is not open; the next unused one is 1
+
+  atest("lost after leaseExpiry without a successful renewal"):
+    val now = new AtomicLong(0L)
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts, () => now.get)
+      _ <- lm.start()
+      fresh = lm.isLost
+      _ = now.addAndGet(2.seconds.toNanos)
+      stale = lm.isLost
+      _ <- lm.renewNow()
+      renewed = lm.isLost
+      _ <- lm.stop()
+    yield
+      (fresh, stale, renewed) should be ((false, true, false))
+
+  atest("re-inserts its lease after it was removed and increments generation"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      before = lm.generation
+      leases = index.leases
+      vs <- leases.get(Keys.leaseKey(lm.instanceId))
+      _ <- client.transact: tx =>
+        given Transaction = tx
+        leases.prepareUpdates(Nil, Nil, deletesAtRevision = List(Keys.leaseKey(lm.instanceId) -> vs.get.revision))
+      _ <- lm.renewNow()
+      back <- lease(index, lm)
+      _ <- lm.stop()
+    yield
+      before should be (0L)
+      lm.generation should be (1L)
+      back should not be empty
+
+  atest("stop removes the lease"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      _ <- lm.stop()
+      all <- LeaseManager.readAll(index, client)
+    yield
+      all should be (Map.empty)
+
+  atest("background renewals advance renewedAt"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      first <- lease(index, lm)
+      _ <- Future(Thread.sleep(600))(using scala.concurrent.ExecutionContext.global)
+      later <- lease(index, lm)
+      _ <- lm.stop()
+    yield
+      later.get.renewedAt.asLong should be > first.get.renewedAt.asLong
+
+  atest("renewals of 20 instances do not disturb file table writes"):
+    for
+      index <- newIndex()
+      managers = List.fill(20)(new LeaseManager(index, opts))
+      _ <- Future.sequence(managers.map(_.start()))
+      files = index.files
+      results <- (0 until 50).foldLeft(Future.successful(List.empty[Boolean])): (acc, i) =>
+        acc.flatMap: done =>
+          var attempts = 0
+          client.transact: tx =>
+            attempts += 1
+            given Transaction = tx
+            tx.replaySafe("test load: a replayed insert of a unique key is rejected by DoesNotExist")
+            files.prepareUpdates(List(TKVLInsert(Key(f"file-$i%03d"), Value(Array[Byte](1)), requireDoesNotExist = true)), Nil)
+          .flatMap(_ => Future(Thread.sleep(20))(using scala.concurrent.ExecutionContext.global))
+          .map(_ => (attempts == 1) :: done)
+      _ <- Future.sequence(managers.map(_.stop()))
+    yield
+      results.size should be (50)
+      results.forall(identity) should be (true)
