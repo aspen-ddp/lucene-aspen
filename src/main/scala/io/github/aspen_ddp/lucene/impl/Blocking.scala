@@ -2,6 +2,7 @@ package io.github.aspen_ddp.lucene.impl
 
 import java.io.IOException
 import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
 import scala.concurrent.{Await, Future, TimeoutException}
 
 object Blocking:
@@ -15,4 +16,4 @@ object Blocking:
       case e: InterruptedException =>
         Thread.currentThread().interrupt()
         throw new IOException(s"Interrupted: $what", e)
-      case e: Throwable => throw new IOException(s"Failed: $what: $e", e)
+      case NonFatal(e) => throw new IOException(s"Failed: $what: $e", e)

@@ -33,22 +33,53 @@ object IndexConfigRecord:
     IndexConfigRecord(ObjectAllocatorId(m.metadataAllocator.toByteArray), ObjectAllocatorId(m.contentAllocator.toByteArray),
       m.chunkSize)
 
+private def unknownEnum(what: String, v: Any): Nothing =
+  throw new java.io.IOException(s"Unrecognised $what value: $v")
+
 enum IndexState:
   case Active, Deleting
+
+  private[impl] def toProto: codec.IndexState = this match
+    case Active => codec.IndexState.INDEX_ACTIVE
+    case Deleting => codec.IndexState.INDEX_DELETING
+
+object IndexState:
+  private[impl] def fromProto(p: codec.IndexState): IndexState = p match
+    case codec.IndexState.INDEX_ACTIVE => Active
+    case codec.IndexState.INDEX_DELETING => Deleting
+    case other => unknownEnum("IndexState", other)
 
 enum FileState:
   case Writing, Complete
 
+  private[impl] def toProto: codec.FileState = this match
+    case Writing => codec.FileState.FILE_WRITING
+    case Complete => codec.FileState.FILE_COMPLETE
+
+object FileState:
+  private[impl] def fromProto(p: codec.FileState): FileState = p match
+    case codec.FileState.FILE_WRITING => Writing
+    case codec.FileState.FILE_COMPLETE => Complete
+    case other => unknownEnum("FileState", other)
+
 enum ReclaimPhase:
   case Pending, Freeing
+
+  private[impl] def toProto: codec.ReclaimPhase = this match
+    case Pending => codec.ReclaimPhase.RECLAIM_PENDING
+    case Freeing => codec.ReclaimPhase.RECLAIM_FREEING
+
+object ReclaimPhase:
+  private[impl] def fromProto(p: codec.ReclaimPhase): ReclaimPhase = p match
+    case codec.ReclaimPhase.RECLAIM_PENDING => Pending
+    case codec.ReclaimPhase.RECLAIM_FREEING => Freeing
+    case other => unknownEnum("ReclaimPhase", other)
 
 case class FileEntry(fileId: UUID, state: FileState, length: Long, chunkSize: Int, chunkCount: Int,
                      readers: KeyValueObjectPointer):
   private[impl] def toMessage: codec.FileEntry =
     codec.FileEntry(FormatVersion, uuidBytes(fileId),
-      state match
-        case FileState.Writing => codec.FileState.FILE_WRITING
-        case FileState.Complete => codec.FileState.FILE_COMPLETE,
+      state.toProto,
       length, chunkSize, chunkCount, ByteString.copyFrom(readers.toArray))
 
   def toArray: Array[Byte] = toMessage.toByteArray
@@ -56,28 +87,20 @@ case class FileEntry(fileId: UUID, state: FileState, length: Long, chunkSize: In
 object FileEntry:
   private[impl] def fromMessage(m: codec.FileEntry): FileEntry =
     checkVersion(m.formatVersion, "FileEntry")
-    val state = m.state match
-      case codec.FileState.FILE_COMPLETE => FileState.Complete
-      case _ => FileState.Writing
-    FileEntry(uuidFrom(m.fileId), state, m.length, m.chunkSize, m.chunkCount, KeyValueObjectPointer(m.readers.toByteArray))
+    FileEntry(uuidFrom(m.fileId), FileState.fromProto(m.state), m.length, m.chunkSize, m.chunkCount, KeyValueObjectPointer(m.readers.toByteArray))
 
   def fromArray(arr: Array[Byte]): FileEntry = fromMessage(codec.FileEntry.parseFrom(arr))
 
 case class PendingEntry(entry: FileEntry, phase: ReclaimPhase):
   def toArray: Array[Byte] =
     codec.PendingEntry(FormatVersion, Some(entry.toMessage),
-      phase match
-        case ReclaimPhase.Pending => codec.ReclaimPhase.RECLAIM_PENDING
-        case ReclaimPhase.Freeing => codec.ReclaimPhase.RECLAIM_FREEING).toByteArray
+      phase.toProto).toByteArray
 
 object PendingEntry:
   def fromArray(arr: Array[Byte]): PendingEntry =
     val m = codec.PendingEntry.parseFrom(arr)
     checkVersion(m.formatVersion, "PendingEntry")
-    val phase = m.phase match
-      case codec.ReclaimPhase.RECLAIM_FREEING => ReclaimPhase.Freeing
-      case _ => ReclaimPhase.Pending
-    PendingEntry(FileEntry.fromMessage(m.getEntry), phase)
+    PendingEntry(FileEntry.fromMessage(m.getEntry), ReclaimPhase.fromProto(m.phase))
 
 case class FenceState(epoch: Long, owner: UUID, released: Boolean):
   def toArray: Array[Byte] = codec.FenceState(FormatVersion, epoch, uuidBytes(owner), released).toByteArray

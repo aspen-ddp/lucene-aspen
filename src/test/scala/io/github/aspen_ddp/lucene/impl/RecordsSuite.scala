@@ -7,6 +7,10 @@ import io.github.aspen_ddp.aspen.common.pool.PoolId
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.should.Matchers
 
+import io.github.aspen_ddp.lucene.codec
+import com.google.protobuf.ByteString
+
+import java.io.IOException
 import java.util.UUID
 
 class RecordsSuite extends AnyFunSuite with Matchers:
@@ -58,3 +62,19 @@ class RecordsSuite extends AnyFunSuite with Matchers:
   test("reader keys parse"):
     val id = UUID.randomUUID()
     Keys.parseReaderKey(Keys.readerKey(id, 99L)) shouldBe (id, 99L)
+
+  test("IndexState maps to and from its proto enum"):
+    for s <- IndexState.values do IndexState.fromProto(s.toProto) shouldBe s
+
+  test("a record with a different format_version is rejected"):
+    val bad = codec.FenceState(2, 1, ByteString.copyFrom(new Array[Byte](16)), false).toByteArray
+    an [IOException] should be thrownBy FenceState.fromArray(bad)
+
+  test("an unknown enum value is rejected"):
+    val bad = FileEntry(UUID.randomUUID(), FileState.Complete, 1, 1, 1, kvp).toMessage
+      .withState(codec.FileState.Unrecognized(99))
+    an [IOException] should be thrownBy FileEntry.fromArray(bad.toByteArray)
+    an [IOException] should be thrownBy PendingEntry.fromArray(
+      codec.PendingEntry(1, Some(FileEntry(UUID.randomUUID(), FileState.Complete, 1, 1, 1, kvp).toMessage),
+        codec.ReclaimPhase.Unrecognized(99)).toByteArray)
+    an [IOException] should be thrownBy IndexState.fromProto(codec.IndexState.Unrecognized(99))
