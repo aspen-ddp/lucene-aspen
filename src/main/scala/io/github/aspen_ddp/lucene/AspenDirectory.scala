@@ -1,0 +1,120 @@
+package io.github.aspen_ddp.lucene
+
+import io.github.aspen_ddp.lucene.impl.*
+import org.apache.lucene.index.IndexFileNames
+import org.apache.lucene.store.{AlreadyClosedException, Directory, IOContext, IndexInput, IndexOutput, Lock}
+import scribe.Logging
+
+import java.io.IOException
+import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
+import java.util.{Collections, Set as JSet}
+import scala.concurrent.ExecutionContext
+import scala.concurrent.duration.FiniteDuration
+import scala.util.control.NonFatal
+
+/** A Lucene `Directory` over an `AspenIndex`. Every call blocks the calling thread, each bounded by
+  * `options.ioTimeout` (scaled for operations of several steps). While this instance holds the `write.lock`, its
+  * metadata transactions are guarded by the lock's fence, so a writer that was taken over fails `WriterFenced`.
+  * See docs/Design.md
+  */
+final class AspenDirectory private (val index: AspenIndex, val options: DirectoryOptions)
+                                   (using ExecutionContext) extends Directory with Logging:
+
+  private val leases = new LeaseManager(index, options)
+  private val table = new FileTable(index, options)
+  private val closed = new AtomicBoolean(false)
+  /** The fence of the `write.lock` while this instance holds it: set on obtain, cleared when that lock is closed */
+  private val writerFence = new AtomicReference[Option[FenceHolder]](None)
+  private val heldLock = new AtomicReference[Option[Lock]](None)
+  private val tempCounter = new AtomicLong(java.util.concurrent.ThreadLocalRandom.current().nextLong())
+
+  private def fence: Option[FenceHolder] = writerFence.get()
+
+  private def await[T](f: scala.concurrent.Future[T], what: String, scale: Int = 1): T =
+    Blocking.await(f, options.ioTimeout * scale, s"$what in ${index.name}")
+
+  private[lucene] def start(): Unit = await(leases.start(), "starting the lease", 2)
+
+  override protected def ensureOpen(): Unit =
+    if closed.get() then throw new AlreadyClosedException(s"AspenDirectory(${index.name}) is closed")
+
+  override def listAll(): Array[String] =
+    ensureOpen()
+    await(table.list(), "listing files", 2).map(_._1).sorted(using Ordering.fromLessThan[String](_.compareTo(_) < 0)).toArray
+
+  override def deleteFile(name: String): Unit =
+    ensureOpen()
+    await(table.delete(name, fence), s"deleting $name", 2)
+
+  override def fileLength(name: String): Long =
+    ensureOpen()
+    await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)), s"looking up $name")
+      .getOrElse(throw new NoSuchFileException(name)).length
+
+  override def createOutput(name: String, context: IOContext): IndexOutput =
+    ensureOpen()
+    val entry = await(table.create(name, fence), s"creating $name", 2)
+    new AspenIndexOutput(name, entry, table, index, () => fence, options)
+
+  override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
+    ensureOpen()
+    var result: IndexOutput = null
+    while result == null do
+      val name = IndexFileNames.segmentFileName(prefix, suffix + "_" + java.lang.Long.toString(tempCounter.getAndIncrement(), Character.MAX_RADIX), "tmp")
+      try result = createOutput(name, context)
+      catch case _: FileAlreadyExistsException => ()
+    result
+
+  override def sync(names: java.util.Collection[String]): Unit = ensureOpen()
+
+  override def syncMetaData(): Unit = ensureOpen()
+
+  override def rename(source: String, dest: String): Unit =
+    ensureOpen()
+    await(table.rename(source, dest, fence), s"renaming $source to $dest", 2)
+
+  override def openInput(name: String, context: IOContext): IndexInput =
+    ensureOpen()
+    AspenIndexInput.open(name, index, table, leases, options, context)
+
+  override def obtainLock(name: String): Lock =
+    ensureOpen()
+    val holder = await(Fence.obtain(index, name, leases, options), s"obtaining lock $name", 3)
+    val lock = new AspenLock(holder, index, leases, options)
+    if name == AspenDirectory.WriteLock then
+      val mine = Some(holder)
+      writerFence.set(mine)
+      val wrapped = new Lock:
+        override def ensureValid(): Unit = lock.ensureValid()
+        override def close(): Unit =
+          writerFence.compareAndSet(mine, None)
+          heldLock.compareAndSet(Some(this), None)
+          lock.close()
+      heldLock.set(Some(wrapped))
+      wrapped
+    else lock
+
+  override def getPendingDeletions(): JSet[String] =
+    ensureOpen()
+    Collections.emptySet()
+
+  /** Idempotent. Releasing the writer lock and the lease is best effort: failures are logged, not thrown */
+  override def close(): Unit =
+    if closed.compareAndSet(false, true) then
+      heldLock.get().foreach: lock =>
+        try lock.close()
+        catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name} on close: $e")
+      try Blocking.await(leases.stop(), options.ioTimeout * 2, "stopping the lease")
+      catch case NonFatal(e) => logger.warn(s"Could not stop the lease of ${index.name} on close: $e")
+
+  override def toString: String = s"AspenDirectory(${index.name})"
+
+object AspenDirectory:
+  val WriteLock = "write.lock"
+
+  /** Opens a directory on `index` and starts its lease; blocks until the lease is in place */
+  def open(index: AspenIndex, options: DirectoryOptions = DirectoryOptions())(using ExecutionContext): AspenDirectory =
+    val d = new AspenDirectory(index, options)
+    d.start()
+    d

@@ -20,7 +20,7 @@ import scala.concurrent.{ExecutionContext, Future}
 final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable, index: AspenIndex,
                              fence: () => Option[FenceHolder], options: DirectoryOptions)
                             (using ExecutionContext)
-  extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", s"${index.name}/$name"):
+  extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", name):
 
   private val client = index.client
   private val chunkSize = initial.chunkSize
