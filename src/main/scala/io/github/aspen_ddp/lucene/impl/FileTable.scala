@@ -1,0 +1,219 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
+import io.github.aspen_ddp.aspen.client.{ObjectReader, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.common.HLCTimestamp
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, Value}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions}
+
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
+
+/** The files, chunks and pending trees of an index: the operations on file entries. Every mutating method runs its own
+  * transaction (retried while it collides or its outcome is unknown, bounded by `ioTimeout`) and, given a fence, aborts
+  * if the fence has moved on. After an unknown outcome each method recognises its own committed attempt, so a retry
+  * never reports its own effect as a conflict. See "Files" in docs/Design.md
+  */
+final class FileTable(index: AspenIndex, options: DirectoryOptions)(using ExecutionContext):
+  private val client = index.client
+
+  private def tree(key: Key, reader: ObjectReader): TieredKeyValueList =
+    new TieredKeyValueList(client, new KVObjectRootManager(client, key, index.root, readWith = Some(reader)))
+
+  private def timed: ObjectReader = client.withReadTimeout(options.ioTimeout)
+
+  private def entryOf(vs: ValueState): FileEntry = FileEntry.fromArray(vs.value.bytes)
+
+  private def retrying[T](attempt: Int => Future[T]): Future[T] =
+    LeaseManager.retrying(client, options.ioTimeout)(attempt)
+
+  /** Reads settled, so a retry sees an earlier attempt that committed whatever the stores have applied yet */
+  private def settledReader(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
+
+  /** Creates the file `name` in state `Writing`, with its own empty readers object. Fails `FileAlreadyExistsException`
+    * if the name exists
+    */
+  def create(name: String, fence: Option[FenceHolder]): Future[FileEntry] =
+    val fileId = UUID.randomUUID()
+    val key = Keys.fileKey(name)
+    val settled = settledReader()
+
+    def existing(): Future[Option[FileEntry]] = tree(Keys.FilesTree, settled).get(key).map(_.map(entryOf))
+
+    def exists(): Future[FileEntry] = existing().flatMap:
+      case Some(e) if e.fileId == fileId => Future.successful(e)
+      case _ => Future.failed(new FileAlreadyExistsException(name))
+
+    retrying: n =>
+      val first = if n > 1 then existing() else Future.successful(None)
+      first.flatMap:
+        case Some(e) if e.fileId == fileId => Future.successful(e)
+        case Some(_) => Future.failed(StopRetrying(new FileAlreadyExistsException(name)))
+        case None =>
+          index.metadataAllocator.flatMap: alloc =>
+            client.transact: tx =>
+              given Transaction = tx
+              fence.foreach(_.guard(tx))
+              tx.replaySafe("a replay after the entry exists aborts on its requireDoesNotExist")
+              for
+                readers <- alloc.allocateKeyValueObject(Map.empty)
+                entry = FileEntry(fileId, FileState.Writing, 0L, index.config.chunkSize, 0, readers)
+                _ <- tree(Keys.FilesTree, timed).prepareUpdates(
+                  List(TKVLInsert(key, Value(entry.toArray), requireDoesNotExist = true)), Nil)
+              yield entry
+            .recoverWith:
+              case _: KeyAlreadyExists => exists().transform(identity, StopRetrying(_))
+
+  /** Within the caller's transaction: adds `chunk` as chunk number `entry.chunkCount` of the file and updates the entry
+    * to `chunkCount + 1` and `entry.length`. The entry is read and updated at the revision read, so a concurrent change
+    * of it aborts the transaction; `entry` must be the file's current entry apart from `length`, the new total. Returns
+    * the updated entry
+    */
+  def prepareAddChunk(name: String, entry: FileEntry, chunk: DataObjectPointer, fence: Option[FenceHolder])
+                     (using tx: Transaction): Future[FileEntry] =
+    fence.foreach(_.guard(tx))
+    val key = Keys.fileKey(name)
+    val files = tree(Keys.FilesTree, timed)
+    files.get(key).flatMap:
+      case None => Future.failed(new NoSuchFileException(name))
+      case Some(vs) =>
+        val current = entryOf(vs)
+        if current.fileId != entry.fileId || current.chunkCount != entry.chunkCount then
+          Future.failed(new IOException(s"File $name changed: expected chunk count ${entry.chunkCount} of ${entry.fileId}, " +
+            s"found ${current.chunkCount} of ${current.fileId}"))
+        else
+          val updated = current.copy(chunkCount = current.chunkCount + 1, length = entry.length)
+          for
+            _ <- tree(Keys.ChunksTree, timed).prepareUpdates(
+              List(TKVLInsert(Keys.chunkKey(entry.fileId, current.chunkCount), Value(chunk.toArray), requireDoesNotExist = true)), Nil)
+            _ <- files.prepareUpdates(List(TKVLInsert(key, Value(updated.toArray), requiredRevision = Some(vs.revision))), Nil)
+          yield updated
+
+  /** Sets the file's state to `Complete` and its length. Completing a file already complete at `length` succeeds */
+  def complete(name: String, length: Long, fence: Option[FenceHolder]): Future[Unit] =
+    val key = Keys.fileKey(name)
+    retrying: _ =>
+      tree(Keys.FilesTree, settledReader()).get(key).flatMap:
+        case None => Future.failed(new NoSuchFileException(name))
+        case Some(vs) =>
+          val current = entryOf(vs)
+          if current.state == FileState.Complete then
+            if current.length == length then Future.unit
+            else Future.failed(StopRetrying(new IOException(s"File $name is already complete with length ${current.length}")))
+          else
+            client.transact: tx =>
+              given Transaction = tx
+              fence.foreach(_.guard(tx))
+              val done = current.copy(state = FileState.Complete, length = length)
+              tree(Keys.FilesTree, timed).prepareUpdates(
+                List(TKVLInsert(key, Value(done.toArray), requiredRevision = Some(vs.revision))), Nil)
+
+  def lookup(name: String, reader: ObjectReader): Future[Option[FileEntry]] =
+    tree(Keys.FilesTree, reader).get(Keys.fileKey(name)).map(_.map(entryOf))
+
+  /** The file's chunk pointers in chunk order. Fails `IOException` if the chunks tree holds other than `chunkCount` */
+  def chunkPointers(entry: FileEntry, reader: ObjectReader): Future[Vector[DataObjectPointer]] =
+    val found = ArrayBuffer.empty[(Int, DataObjectPointer)]
+    val (lo, hi) = Keys.chunkRange(entry.fileId)
+    tree(Keys.ChunksTree, reader).foreachInRange(lo, hi, (_, k, vs) =>
+      val ix = ByteBuffer.wrap(k.bytes).getInt(16)
+      found.synchronized(found += ix -> DataObjectPointer(vs.value.bytes))
+      Future.unit
+    ).flatMap: _ =>
+      val pointers = found.synchronized(found.toVector).sortBy(_._1)
+      if pointers.length != entry.chunkCount || pointers.map(_._1) != Vector.range(0, entry.chunkCount) then
+        Future.failed(new IOException(s"File ${entry.fileId} has ${pointers.length} chunks, expected ${entry.chunkCount}"))
+      else
+        Future.successful(pointers.map(_._2))
+
+  /** Every file's name and entry, in no particular order */
+  def list(): Future[Vector[(String, FileEntry)]] =
+    val found = ArrayBuffer.empty[(String, FileEntry)]
+    tree(Keys.FilesTree, timed).foreach: (_, k, vs) =>
+      val e = entryOf(vs)
+      found.synchronized(found += new String(k.bytes, "UTF-8") -> e)
+      Future.unit
+    .map(_ => found.synchronized(found.toVector))
+
+  /** Moves the entry `src` to `dest`, keeping its file id. Fails `NoSuchFileException` if `src` is missing and
+    * `FileAlreadyExistsException` if `dest` exists
+    */
+  def rename(src: String, dest: String, fence: Option[FenceHolder]): Future[Unit] =
+    val srcKey = Keys.fileKey(src)
+    val destKey = Keys.fileKey(dest)
+    val settled = settledReader()
+    // File ids of the entries moved by the attempts sent so far: dest holding one, with src gone, is this call's move
+    val sent = ConcurrentHashMap.newKeySet[UUID]()
+
+    def moved(): Future[Boolean] =
+      val files = tree(Keys.FilesTree, settled)
+      for
+        s <- files.get(srcKey)
+        d <- files.get(destKey)
+      yield s.isEmpty && d.exists(vs => sent.contains(entryOf(vs).fileId))
+
+    retrying: _ =>
+      moved().flatMap:
+        case true => Future.unit
+        case false =>
+          val files = tree(Keys.FilesTree, settled)
+          for
+            s <- files.get(srcKey)
+            d <- files.get(destKey)
+            _ <- (s, d) match
+              case (None, _) => Future.failed(new NoSuchFileException(src))
+              case (_, Some(_)) => Future.failed(new FileAlreadyExistsException(dest))
+              case (Some(sv), None) =>
+                sent.add(entryOf(sv).fileId)
+                client.transact: tx =>
+                  given Transaction = tx
+                  fence.foreach(_.guard(tx))
+                  tree(Keys.FilesTree, timed).prepareUpdates(
+                    List(TKVLInsert(destKey, sv.value, requireDoesNotExist = true)), Nil,
+                    deletesAtRevision = List(srcKey -> sv.revision))
+                .recoverWith:
+                  case _: KeyAlreadyExists =>
+                    moved().flatMap:
+                      case true => Future.unit
+                      case false => Future.failed(new FileAlreadyExistsException(dest))
+          yield ()
+
+  /** Removes the entry `name` and queues it in the pending tree, in phase `Pending`, for reclamation. Fails
+    * `NoSuchFileException` if there is none
+    */
+  def delete(name: String, fence: Option[FenceHolder]): Future[Unit] =
+    val key = Keys.fileKey(name)
+    val settled = settledReader()
+    // The timestamp only orders reclamation; chosen once so that a retry finds its own pending entry by key
+    val deletedAt = HLCTimestamp.now
+    val sent = ConcurrentHashMap.newKeySet[UUID]()
+
+    def queued(): Future[Boolean] =
+      val pending = tree(Keys.PendingTree, settled)
+      Future.sequence(sent.asScala.toList.map(id => pending.get(Keys.pendingKey(deletedAt, id)))).map(_.exists(_.isDefined))
+
+    retrying: _ =>
+      tree(Keys.FilesTree, settled).get(key).flatMap:
+        case None =>
+          queued().flatMap:
+            case true => Future.unit
+            case false => Future.failed(new NoSuchFileException(name))
+        case Some(vs) =>
+          val entry = entryOf(vs)
+          sent.add(entry.fileId)
+          client.transact: tx =>
+            given Transaction = tx
+            fence.foreach(_.guard(tx))
+            for
+              _ <- tree(Keys.PendingTree, timed).prepareUpdates(
+                List(TKVLInsert(Keys.pendingKey(deletedAt, entry.fileId),
+                  Value(PendingEntry(entry, ReclaimPhase.Pending).toArray), requireDoesNotExist = true)), Nil)
+              _ <- tree(Keys.FilesTree, timed).prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
+            yield ()
