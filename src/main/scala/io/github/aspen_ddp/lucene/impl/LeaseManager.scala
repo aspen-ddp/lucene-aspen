@@ -61,6 +61,10 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
 
   private case class FileRegistration(seq: Long, count: Int, generation: Long)
 
+  private val registrationCommitsSent = new java.util.concurrent.atomic.AtomicLong
+  /** Registration commits sent so far, retries included: lets tests see that registrations did not collide */
+  private[impl] def registrationCommits: Long = registrationCommitsSent.get
+
   def generation: Long = lock.synchronized(generationValue)
 
   /** True when no renewal began successfully within `leaseExpiry`: the reclaimer may have removed the lease */
@@ -190,6 +194,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
         if state.contents.contains(key) then
           Future.unit // an earlier attempt of unknown outcome committed
         else
+          registrationCommitsSent.incrementAndGet()
           client.transact: tx =>
             tx.replaySafe("a registration replayed after its close is below the instance's open floor, and the reclaimer removes it")
             tx.update(readers, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array.emptyByteArray)))

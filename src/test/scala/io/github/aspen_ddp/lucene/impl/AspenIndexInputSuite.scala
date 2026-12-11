@@ -1,0 +1,336 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
+import io.github.aspen_ddp.lucene.{AspenIndex, BlockCache, BlockKey, DirectoryOptions, LeaseLost, LuceneAspenSuite}
+import org.apache.lucene.store.{AlreadyClosedException, DataAccessHint, IOContext}
+
+import java.io.{EOFException, IOException}
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.file.NoSuchFileException
+import java.util.UUID
+import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
+import scala.concurrent.{Future, Promise}
+import scala.concurrent.duration.*
+import scala.util.Random
+
+class AspenIndexInputSuite extends LuceneAspenSuite:
+  private val opts = DirectoryOptions(ioTimeout = 10.seconds, writeBufferSize = 1024, blockSize = 512,
+    readAheadBlocks = 2, holder = "test")
+
+  private def randomBytes(n: Int, seed: Int = 1): Array[Byte] =
+    val b = new Array[Byte](n)
+    new Random(seed).nextBytes(b)
+    b
+
+  /** Writes `bytes` as file `name` (chunk 4096) and completes it */
+  private def write(index: AspenIndex, t: FileTable, name: String, bytes: Array[Byte], close: Boolean = true): Future[Unit] =
+    t.create(name, None).flatMap: e =>
+      blockingly:
+        val out = new AspenIndexOutput(name, e, t, index, () => None, opts)(using executionContext)
+        out.writeBytes(bytes, 0, bytes.length)
+        if close then out.close()
+
+  private def open(index: AspenIndex, t: FileTable, lm: LeaseManager, name: String, cache: BlockCache = new BlockCache(1L << 24),
+                   context: IOContext = IOContext.DEFAULT): Future[AspenIndexInput] =
+    blockingly(AspenIndexInput.open(name, index, t, lm, opts.copy(blockCache = cache), context)(using executionContext))
+
+  private def readerKeys(ptr: KeyValueObjectPointer): Future[Set[Key]] = client.read(ptr).map(_.contents.keySet)
+
+  private def setup(bytes: Array[Byte], name: String = "f"): Future[(AspenIndex, FileTable, LeaseManager)] =
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      _ <- write(index, t, name, bytes)
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+    yield (index, t, lm)
+
+  atest("random reads match the written bytes across chunk and block boundaries"):
+    val bytes = randomBytes(20000)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      ok <- blockingly:
+        val rnd = new Random(7)
+        (0 until 1000).forall: _ =>
+          val pos = rnd.nextInt(bytes.length)
+          val len = rnd.nextInt(math.min(3000, bytes.length - pos) + 1)
+          val buf = new Array[Byte](len)
+          in.seek(pos)
+          in.readBytes(buf, 0, len)
+          val single = if pos + len < bytes.length then in.readByte() == bytes(pos + len) else true
+          java.util.Arrays.equals(buf, java.util.Arrays.copyOfRange(bytes, pos, pos + len)) && single &&
+            in.getFilePointer == pos + len + (if pos + len < bytes.length then 1 else 0)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      in.length should be (20000L)
+      ok should be (true)
+
+  atest("slice and slice-of-slice read the right ranges; out-of-bounds slice throws IllegalArgumentException"):
+    val bytes = randomBytes(10000)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      r <- blockingly:
+        val s1 = in.slice("s1", 3000, 5000)
+        val s2 = s1.slice("s2", 1100, 2000)
+        val b1 = new Array[Byte](5000)
+        s1.readBytes(b1, 0, 5000)
+        val b2 = new Array[Byte](2000)
+        s2.readBytes(b2, 0, 2000)
+        s2.seek(10)
+        val one = s2.readByte()
+        val outOfBounds = List(
+          () => in.slice("x", 0, 10001), () => in.slice("x", -1, 10), () => s1.slice("x", 4000, 1001)
+        ).map(f => try { f(); false } catch case _: IllegalArgumentException => true)
+        val pastEnd = try { s2.seek(2000); s2.readByte(); false } catch case _: EOFException => true
+        (b1, b2, one, s1.length, s2.length, outOfBounds, pastEnd)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      r._1 should be (bytes.slice(3000, 8000))
+      r._2 should be (bytes.slice(4100, 6100))
+      r._3 should be (bytes(4110))
+      (r._4, r._5) should be ((5000L, 2000L))
+      r._6 should be (List(true, true, true))
+      r._7 should be (true)
+
+  atest("clones read independently"):
+    val bytes = randomBytes(9000)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      r <- blockingly:
+        in.seek(100)
+        val c = in.clone()
+        val clonePos = c.getFilePointer
+        c.seek(6000)
+        val fromClone = c.readByte()
+        val fromMaster = in.readByte()
+        (clonePos, fromClone, fromMaster, in.getFilePointer, c.getFilePointer)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      r should be ((100L, bytes(6000), bytes(100), 101L, 6001L))
+
+  atest("reading past EOF throws EOFException"):
+    val bytes = randomBytes(5000)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      r <- blockingly:
+        def eof(f: => Unit): Boolean = try { f; false } catch case _: EOFException => true
+        val seekPast = eof(in.seek(5001))
+        in.seek(5000)
+        val byte = eof(in.readByte())
+        in.seek(4990)
+        val bytesPast = eof(in.readBytes(new Array[Byte](11), 0, 11))
+        val randomPast = eof(in.readLong(4993L))
+        (seekPast, byte, bytesPast, randomPast)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield r should be ((true, true, true, true))
+
+  atest("RandomAccessInput readLong/readInt at arbitrary offsets"):
+    val bytes = randomBytes(10000)
+    val le = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      ok <- blockingly:
+        val rnd = new Random(3)
+        val slice = in.slice("s", 777, 8000)
+        (0 until 500).forall: _ =>
+          val p = rnd.nextInt(bytes.length - 8)
+          val q = rnd.nextInt(8000 - 8)
+          in.readLong(p) == le.getLong(p) && in.readInt(p) == le.getInt(p) && in.readShort(p) == le.getShort(p) &&
+            in.readByte(p.toLong) == bytes(p) && slice.asInstanceOf[AspenIndexInput].readLong(q) == le.getLong(777 + q)
+        && in.getFilePointer == 0
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield ok should be (true)
+
+  atest("prefetch loads blocks so later reads hit the cache"):
+    val bytes = randomBytes(6000)
+    val cache = new BlockCache(1L << 24)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f", cache)
+      r <- blockingly:
+        val before = cache.stats
+        in.prefetch(1000, 2000) // blocks 1 to 5 of chunk 0
+        val afterPrefetch = cache.stats
+        in.seek(1024)
+        val buf = new Array[Byte](1976)
+        in.readBytes(buf, 0, buf.length)
+        (before, afterPrefetch, cache.stats, java.util.Arrays.equals(buf, bytes.slice(1024, 3000)))
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      val (before, afterPrefetch, afterRead, same) = r
+      before should be ((hits = 0L, misses = 0L))
+      afterPrefetch.misses should be (5L)
+      afterRead.misses should be (5L)
+      afterRead.hits should be >= 4L
+      same should be (true)
+
+  atest("a SEQUENTIAL context reads readAheadBlocks ahead; the default context does not"):
+    val bytes = randomBytes(6000)
+    val seqCache = new BlockCache(1L << 24)
+    val defCache = new BlockCache(1L << 24)
+    for
+      (index, t, lm) <- setup(bytes)
+      seq <- open(index, t, lm, "f", seqCache, IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL))
+      dflt <- open(index, t, lm, "f", defCache)
+      r <- blockingly:
+        seq.readByte()
+        dflt.readByte()
+        val s1 = seqCache.stats
+        seq.seek(1024) // block 2: loaded ahead
+        seq.readByte()
+        (s1, seqCache.stats, defCache.stats)
+      _ <- blockingly { seq.close(); dflt.close() }
+      _ <- lm.stop()
+    yield
+      r._1.misses should be (3L)
+      r._2.misses should be (5L) // block 2 was read ahead; reading it reads blocks 3 and 4 ahead
+      r._2.hits should be (1L)
+      r._3 should be ((hits = 0L, misses = 1L))
+
+  atest("open of a missing file throws NoSuchFileException and registers nothing"):
+    for
+      (index, t, lm) <- setup(randomBytes(100))
+      missing <- open(index, t, lm, "nope").failed
+      in <- open(index, t, lm, "f")
+      entry <- t.lookup("f", client).map(_.get)
+      keys <- readerKeys(entry.readers)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      missing shouldBe a [NoSuchFileException]
+      keys should be (Set(Keys.readerKey(lm.instanceId, 0))) // the failed open took no sequence
+
+  atest("closing the master unregisters; closing a clone does not"):
+    for
+      (index, t, lm) <- setup(randomBytes(5000))
+      entry <- t.lookup("f", client).map(_.get)
+      in <- open(index, t, lm, "f")
+      c = in.clone()
+      s = in.slice("s", 10, 4000)
+      _ <- blockingly { c.close(); s.close() }
+      afterClones <- readerKeys(entry.readers)
+      _ <- blockingly { in.close(); in.close() }
+      afterMaster <- readerKeys(entry.readers)
+      useAfter <- blockingly:
+        c.seek(4500)
+        try { c.readByte(); None } catch case e: AlreadyClosedException => Some(e)
+      _ <- lm.stop()
+    yield
+      afterClones should be (Set(Keys.readerKey(lm.instanceId, 0)))
+      afterMaster should be (Set.empty[Key])
+      useAfter.isDefined should be (true)
+
+  atest("20 instances opening one file at once all register on the first attempt"):
+    val bytes = randomBytes(5000)
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      _ <- write(index, t, "f", bytes)
+      entry <- t.lookup("f", client).map(_.get)
+      managers = List.fill(20)(new LeaseManager(index, opts.copy(leaseRenewInterval = 100.millis)))
+      _ <- Future.sequence(managers.map(_.start()))
+      inputs <- Future.sequence(managers.map(lm => open(index, t, lm, "f")))
+      keys <- readerKeys(entry.readers)
+      firstBytes <- blockingly(inputs.map(_.readByte()))
+      _ <- blockingly(inputs.foreach(_.close()))
+      afterClose <- readerKeys(entry.readers)
+      _ <- Future.sequence(managers.map(_.stop()))
+    yield
+      keys should be (managers.map(lm => Keys.readerKey(lm.instanceId, 0)).toSet)
+      managers.map(_.registrationCommits) should be (List.fill(20)(1L))
+      firstBytes.forall(_ == bytes(0)) should be (true)
+      afterClose should be (Set.empty[Key])
+
+  atest("a Writing file reads up to its entry's committed length"):
+    val bytes = randomBytes(5000)
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      _ <- write(index, t, "w", bytes, close = false)
+      entry <- t.lookup("w", client).map(_.get)
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      in <- open(index, t, lm, "w")
+      r <- blockingly:
+        val buf = new Array[Byte](in.length.toInt)
+        in.readBytes(buf, 0, buf.length)
+        val past = try { in.readByte(); false } catch case _: EOFException => true
+        (buf, past)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      entry.state should be (FileState.Writing)
+      in.length should be (entry.length)
+      (entry.length > 0) should be (true)
+      r._1 should be (bytes.take(entry.length.toInt))
+      r._2 should be (true)
+
+  atest("chunk pointers of an entry read before more chunks were added are that entry's chunks"):
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      _ <- write(index, t, "f", randomBytes(10000))
+      entry <- t.lookup("f", client).map(_.get)
+      all <- t.chunkPointers(entry, client)
+      earlier <- t.chunkPointers(entry.copy(state = FileState.Writing, chunkCount = 2, length = 8192), client)
+    yield
+      all.length should be (3)
+      earlier should be (all.take(2))
+
+  atest("a read of a freed chunk throws IOException, and LeaseLost once the lease is lost"):
+    val bytes = randomBytes(9000)
+    val clock = new AtomicLong(0)
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      _ <- write(index, t, "f", bytes)
+      lm = new LeaseManager(index, opts, () => clock.get) // never started: lost only when the clock moves on
+      in <- open(index, t, lm, "f")
+      entry <- t.lookup("f", client).map(_.get)
+      ptrs <- t.chunkPointers(entry, client)
+      st <- client.read(ptrs(1))
+      _ <- client.transact: tx =>
+        tx.setRefcount(ptrs(1), st.refcount, st.refcount.update(0))
+        Future.unit
+      r <- blockingly:
+        def failure(): Throwable =
+          try { in.seek(5000); in.readByte(); fail("read of a freed chunk succeeded") } catch case e: IOException => e
+        val first = failure()
+        clock.set(opts.leaseExpiry.toNanos + 1)
+        (first, failure())
+      _ <- blockingly(in.close())
+    yield
+      r._1 should not be a [LeaseLost]
+      r._1.getMessage should include ("chunk 1")
+      r._2 shouldBe a [LeaseLost]
+
+  atest("block cache: concurrent misses share one load; a failed load is not kept"):
+    val cache = new BlockCache(1L << 20)
+    val key = BlockKey(UUID.randomUUID(), 0, 0)
+    val loads = new AtomicInteger(0)
+    val p = Promise[Array[Byte]]()
+    val gets = (0 until 10).map(_ => cache.get(key, { loads.incrementAndGet(); p.future }))
+    p.success(Array[Byte](1, 2, 3))
+    val failKey = BlockKey(UUID.randomUUID(), 0, 0)
+    for
+      all <- Future.sequence(gets)
+      failed <- cache.get(failKey, Future.failed(new IOException("boom"))).failed
+      retried <- cache.get(failKey, Future.successful(Array[Byte](9)))
+    yield
+      loads.get should be (1)
+      all.forall(_.sameElements(Array[Byte](1, 2, 3))) should be (true)
+      failed.getMessage should be ("boom")
+      retried.toList should be (List[Byte](9))
+      cache.stats should be ((hits = 9L, misses = 3L))

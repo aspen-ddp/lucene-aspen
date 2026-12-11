@@ -87,18 +87,50 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 - `rename` is one transaction, so a Lucene commit (`pending_segments_N` to `segments_N`) is one atomic Aspen
   transaction.
 
-## Reading *(planned)*
+## Reading
 
-- **Remote mode:** inputs read byte ranges from Aspen through a per-JVM block cache (64 KiB blocks, bounded by bytes),
-  honouring `prefetch` and `ReadAdvice`. Files never change, so cached blocks never need invalidation.
-- **Local mirror mode:** a reader downloads a commit's files to local disk before `listAll` reveals that commit, then
-  reads them through `MMapDirectory`. The writer writes through to its local copy.
-- Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
+**Remote mode (implemented: `AspenIndexInput`, `ChunkReader`, `BlockCache`).**
+
+- `AspenIndexInput.open` looks up the entry (reads bounded by `ioTimeout`), registers in the file's readers object
+  (`LeaseManager.register`), then reads the chunk pointers of chunks `0 until chunkCount` of the entry it looked up.
+  From then on the input reads only those chunks, so a later delete or rename does not affect it. A missing entry or a
+  failed registration is `NoSuchFileException`; if reading the chunk pointers fails, the registration is released
+  before the failure is thrown. The input's length is the entry's length as looked up, so a file still `Writing` is
+  readable up to the length its entry had committed then (appends to the current chunk do not update the entry, so
+  that may be less than the bytes appended).
+- Files are read in blocks of `blockSize` (default 64 KiB) of one chunk: block `b` of chunk `c` is the chunk's bytes
+  `[b * blockSize, (b + 1) * blockSize)`, the last block of a chunk short where it ends; no block spans chunks. A block
+  is read with `readRange`; when one read needs several blocks of a chunk, those not cached are read with one
+  `readRanges`. A block shorter than the entry says is an `IOException`.
+- **Block cache:** `BlockCache.shared`, one per JVM (256 MiB, `BlockCache.DefaultMaxBytes`), unless
+  `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, block), weighted by
+  block bytes. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the
+  failure, so the next read retries. Files never change once written and file ids are never reused, so blocks are
+  never invalidated, only evicted.
+- An input holds the bytes of its current block, so `readByte` and short reads copy from it without a cache lookup.
+  A read of more than a block reads all its blocks at once through the cache. Reads block the caller, bounded by
+  `ioTimeout`; every failure is an `IOException`.
+- **Read-ahead:** an input opened with `DataAccessHint.SEQUENTIAL` or a merge context (`updateIOContext` changes it)
+  starts loading the `readAheadBlocks` (default 8) blocks after each block it loads, without waiting.
+  `prefetch(offset, length)` starts loading the blocks covering the range that are not cached. `isLoaded` is unknown.
+- `clone()` and `slice()` share the master's file state and registration. Only the master's `close` unregisters (best
+  effort: a failure is logged, never thrown; a registration whose removal failed stays held, keeping the file, until
+  the instance's lease ends). A clone or slice that needs a block after the master closed throws `AlreadyClosedException`.
+  The input implements `RandomAccessInput` (little-endian, positions relative to the input).
+- A read of a chunk that Aspen proves deleted (`InvalidObject`) is `LeaseLost` when the instance's lease may have
+  been reclaimed (`LeaseManager.isLost`, or the registration was made under an earlier lease generation), otherwise an
+  `IOException` naming the file and chunk. It is never other data.
+
+**Local mirror mode *(planned)*:** a reader downloads a commit's files to local disk before `listAll` reveals that
+commit, then reads them through `MMapDirectory`. The writer writes through to its local copy.
+
+Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
 
 ## Deletion and reader leases *(planned)*
 
-*Built so far: instance leases and per-file registrations (`LeaseManager`). The reclaimer, `deleteFile` and the
-`LeaseLost` reporting of reads are still planned, so this section stays planned until the reclaimer lands.*
+*Built so far: instance leases, per-file registrations (`LeaseManager`) and the `LeaseLost` reporting of reads
+(`AspenIndexInput`, see "Reading"). The reclaimer and `deleteFile` are still planned, so this section stays planned
+until the reclaimer lands.*
 
 **Implemented.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt,
 openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval`;

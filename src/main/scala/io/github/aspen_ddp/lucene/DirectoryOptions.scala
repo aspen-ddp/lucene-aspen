@@ -12,6 +12,7 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
                                   writeBufferSize: Int = 1024 * 1024,
                                   blockSize: Int = 64 * 1024,
                                   readAheadBlocks: Int = 8,
+                                  blockCache: BlockCache = BlockCache.shared,
                                   ioTimeout: FiniteDuration = 60.seconds,
                                   holder: String = DirectoryOptions.localHostName)
 

@@ -136,10 +136,12 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
   def lookup(name: String, reader: ObjectReader): Future[Option[FileEntry]] =
     tree(Keys.FilesTree, reader).get(Keys.fileKey(name)).map(_.map(entryOf))
 
-  /** The file's chunk pointers in chunk order. Fails `IOException` if the chunks tree holds other than `chunkCount` */
+  /** The pointers of chunks `0 until entry.chunkCount` of the file, in chunk order. Chunks a writer added after `entry`
+    * was read are left out. Fails `IOException` if any of them is missing
+    */
   def chunkPointers(entry: FileEntry, reader: ObjectReader): Future[Vector[DataObjectPointer]] =
     val found = ArrayBuffer.empty[(Int, DataObjectPointer)]
-    val (lo, hi) = Keys.chunkRange(entry.fileId)
+    val (lo, hi) = (Keys.chunkKey(entry.fileId, 0), Keys.chunkKey(entry.fileId, entry.chunkCount))
     tree(Keys.ChunksTree, reader).foreachInRange(lo, hi, (_, k, vs) =>
       val ix = ByteBuffer.wrap(k.bytes).getInt(16)
       found.synchronized(found += ix -> DataObjectPointer(vs.value.bytes))

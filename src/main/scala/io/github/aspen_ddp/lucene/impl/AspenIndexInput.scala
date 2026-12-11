@@ -1,0 +1,213 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.aspen.client.InvalidObject
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LeaseLost}
+import org.apache.lucene.store.{AlreadyClosedException, DataAccessHint, IOContext, IndexInput, RandomAccessInput}
+import scribe.Logging
+
+import java.io.{EOFException, IOException}
+import java.nio.file.NoSuchFileException
+import java.util.Optional
+import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
+
+/** What a master input shares with its clones and slices: the file's chunks and the master's registration */
+private[impl] final class OpenFile(val name: String, val chunks: ChunkReader, val leases: LeaseManager,
+                                   val registration: Registration, val options: DirectoryOptions):
+  @volatile var closed = false
+
+  /** Waits for a read, bounded by `ioTimeout` (each Aspen read is itself bounded by it). A chunk that is gone is
+    * `LeaseLost` when this instance's lease may have been reclaimed, else an `IOException` naming it
+    */
+  def await[T](f: Future[T])(using ExecutionContext): T =
+    Blocking.await(f.transform(identity, gone), options.ioTimeout * 2, s"reading $name")
+
+  private def gone(e: Throwable): Throwable = e match
+    case i: InvalidObject if i.provesDeletion =>
+      val chunk = chunks.chunkOf(i.pointer).fold("?")(_.toString)
+      if leases.isLost || registration.generation != leases.generation then
+        new LeaseLost(s"File $name: chunk $chunk was reclaimed after this instance's reader lease was lost; " +
+          "reopen the reader")
+      else new IOException(s"File $name: chunk $chunk no longer exists")
+    case other => other
+
+/** Reads a file of an index from Aspen through the block cache (remote mode). The bytes of the current block are held,
+  * so most reads copy from it. `pos` is relative to this input's `[base, base + len)` in the file. Only the master
+  * (the input `open` returns) unregisters, on `close`; clones and slices share its registration, and a read of theirs
+  * that needs a block after the master closed throws `AlreadyClosedException`. See "Reading" in docs/Design.md
+  */
+final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, len: Long, isMaster: Boolean,
+                                     private var readAhead: Boolean)(using ExecutionContext)
+  extends IndexInput(desc) with RandomAccessInput with Logging:
+
+  private val chunks = file.chunks
+  private var pos = 0L
+  /** The block held, starting at file position `blockStart`; null before the first read */
+  private var block: Array[Byte] = null
+  private var blockStart = 0L
+  private val scratch = new Array[Byte](8)
+
+  private[impl] def registration: Registration = file.registration
+
+  override def length(): Long = len
+
+  override def getFilePointer: Long = pos
+
+  override def seek(p: Long): Unit =
+    if p < 0 then throw new IllegalArgumentException(s"Negative seek position $p: $this")
+    if p > len then throw new EOFException(s"Seek to $p past the end ($len): $this")
+    pos = p
+
+  override def readByte(): Byte =
+    if pos >= len then throw new EOFException(s"Read past the end ($len): $this")
+    val b = byteAt(base + pos)
+    pos += 1
+    b
+
+  override def readBytes(dst: Array[Byte], off: Int, n: Int): Unit =
+    if n > len - pos then throw new EOFException(s"Read of $n bytes at $pos past the end ($len): $this")
+    copyAt(base + pos, dst, off, n)
+    pos += n
+
+  // ---- RandomAccessInput: positions relative to this input, the file pointer unchanged ----
+
+  override def readByte(p: Long): Byte =
+    checkRange(p, 1)
+    byteAt(base + p)
+
+  override def readBytes(p: Long, dst: Array[Byte], off: Int, n: Int): Unit =
+    checkRange(p, n)
+    copyAt(base + p, dst, off, n)
+
+  override def readShort(p: Long): Short = littleEndian(p, 2).toShort
+
+  override def readInt(p: Long): Int = littleEndian(p, 4).toInt
+
+  override def readLong(p: Long): Long = littleEndian(p, 8)
+
+  private def littleEndian(p: Long, n: Int): Long =
+    checkRange(p, n)
+    val abs = base + p
+    val (arr, at) =
+      if holds(abs) && holds(abs + n - 1) then (block, (abs - blockStart).toInt)
+      else
+        copyAt(abs, scratch, 0, n)
+        (scratch, 0)
+    var v = 0L
+    var i = n - 1
+    while i >= 0 do
+      v = (v << 8) | (arr(at + i) & 0xffL)
+      i -= 1
+    v
+
+  private def checkRange(p: Long, n: Int): Unit =
+    if p < 0 || n < 0 || p > len - n then throw new EOFException(s"Read of $n bytes at $p outside [0, $len): $this")
+
+  // ---- Blocks ----
+
+  private def holds(abs: Long): Boolean = block != null && abs >= blockStart && abs < blockStart + block.length
+
+  private def byteAt(abs: Long): Byte =
+    if !holds(abs) then load(abs)
+    block((abs - blockStart).toInt)
+
+  /** Makes the block holding file position `abs` the current one, then starts the read-ahead if enabled */
+  private def load(abs: Long): Unit =
+    ensureOpen()
+    val (c, b) = chunks.locate(abs)
+    block = file.await(chunks.block(c, b))
+    blockStart = chunks.blockStart(c, b)
+    if readAhead then chunks.prefetchAfter(abs, file.options.readAheadBlocks)
+
+  /** Copies the file's bytes `[abs, abs + n)`: from the current block, then a block at a time, or in one read of the
+    * rest when that is more than a block
+    */
+  private def copyAt(abs0: Long, dst: Array[Byte], off0: Int, n: Int): Unit =
+    var abs = abs0
+    var off = off0
+    var left = n
+    while left > 0 do
+      if holds(abs) then
+        val k = math.min(left.toLong, blockStart + block.length - abs).toInt
+        System.arraycopy(block, (abs - blockStart).toInt, dst, off, k)
+        abs += k
+        off += k
+        left -= k
+      else if left > file.options.blockSize then
+        ensureOpen()
+        file.await(chunks.read(abs, dst, off, left))
+        if readAhead then chunks.prefetchAfter(abs + left - 1, file.options.readAheadBlocks)
+        left = 0
+      else
+        load(abs)
+
+  private def ensureOpen(): Unit =
+    if file.closed then throw new AlreadyClosedException(s"Input is closed: $this")
+
+  // ---- Lifecycle ----
+
+  override def clone(): AspenIndexInput =
+    ensureOpen()
+    val c = new AspenIndexInput(desc, file, base, len, isMaster = false, readAhead)
+    c.pos = pos
+    c.block = block
+    c.blockStart = blockStart
+    c
+
+  override def slice(sliceDescription: String, offset: Long, length: Long): IndexInput =
+    if offset < 0 || length < 0 || offset > len - length then
+      throw new IllegalArgumentException(s"slice() $sliceDescription out of bounds: offset=$offset, length=$length, " +
+        s"fileLength=$len: $this")
+    ensureOpen()
+    new AspenIndexInput(getFullSliceDescription(sliceDescription), file, base + offset, length, isMaster = false, readAhead)
+
+  override def prefetch(offset: Long, length: Long): Unit =
+    ensureOpen()
+    if offset >= 0 && length > 0 && offset < len then
+      chunks.prefetch(base + offset, math.min(length, len - offset))
+
+  override def updateIOContext(context: IOContext): Unit = readAhead = AspenIndexInput.readsAhead(context)
+
+  override def isLoaded(): Optional[java.lang.Boolean] = Optional.empty()
+
+  /** The master unregisters, best effort: a registration left behind is removed once it is below the open floor */
+  override def close(): Unit =
+    if isMaster && !file.closed then
+      file.closed = true
+      try Blocking.await(file.leases.unregister(file.registration), file.options.ioTimeout * 2, s"closing ${file.name}")
+      catch case NonFatal(e) => logger.warn(s"Unregistration of ${file.name} on close failed: $e")
+
+object AspenIndexInput extends Logging:
+  /** Sequential reads (merges, checksums) read ahead; random ones do not */
+  private def readsAhead(context: IOContext): Boolean =
+    context.context() == IOContext.Context.MERGE || context.hints().contains(DataAccessHint.SEQUENTIAL)
+
+  /** Opens `name`: looks up its entry, registers in its readers object, then reads its chunk pointers. A missing entry
+    * or a failed registration is `NoSuchFileException`. The input reads `[0, entry.length)` as looked up, so a file
+    * still being written is readable up to the length committed then
+    */
+  def open(name: String, index: AspenIndex, table: FileTable, leases: LeaseManager, options: DirectoryOptions,
+           context: IOContext)(using ExecutionContext): AspenIndexInput =
+    val reader = index.client.withReadTimeout(options.ioTimeout)
+    val timeout = options.ioTimeout * 2
+    val what = s"opening ${index.name}/$name"
+    val entry = Blocking.await(table.lookup(name, reader), timeout, what).getOrElse(throw new NoSuchFileException(name))
+    val registration =
+      try Blocking.await(leases.register(entry), timeout, what)
+      catch
+        case e: NoSuchFileException => throw e
+        case NonFatal(e) =>
+          val n = new NoSuchFileException(name, null, s"registration failed: ${e.getMessage}")
+          n.initCause(e)
+          throw n
+    val pointers =
+      try Blocking.await(table.chunkPointers(entry, reader), timeout, what)
+      catch
+        case NonFatal(e) =>
+          try Blocking.await(leases.unregister(registration), timeout, s"unregistering ${index.name}/$name")
+          catch case NonFatal(u) => logger.warn(s"Unregistration of $name after a failed open failed: $u")
+          throw e
+    val chunks = new ChunkReader(entry, pointers, reader, options.blockCache, options.blockSize)
+    val file = new OpenFile(name, chunks, leases, registration, options)
+    new AspenIndexInput(s"AspenIndexInput(${index.name}/$name)", file, 0L, entry.length, isMaster = true,
+      readsAhead(context))
