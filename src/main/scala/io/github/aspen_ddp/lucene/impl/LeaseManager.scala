@@ -33,6 +33,10 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   val instanceId: UUID = UUID.randomUUID()
 
   private val client = index.client
+  /** Every read waits at most `ioTimeout` */
+  private val reader: ObjectReader = client.withReadTimeout(options.ioTimeout)
+  private val leases: TieredKeyValueList =
+    new TieredKeyValueList(client, new KVObjectRootManager(client, Keys.LeasesTree, index.root, readWith = Some(reader)))
   private val leaseKey = Keys.leaseKey(instanceId)
 
   /** Guards every field below it */
@@ -43,7 +47,8 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   /** Tail of each file id's queue of register/unregister operations, which run one at a time per file */
   private val queues = mutable.Map.empty[UUID, Future[Unit]]
 
-  @volatile private var generationValue = 0L
+  /** Guarded by `lock`, so a registration reads it consistently with the re-insert that bumps it */
+  private var generationValue = 0L
   @volatile private var lastRenewalStartNanos = 0L
   @volatile private var stopped = false
   private val renewing = new AtomicBoolean(false)
@@ -53,7 +58,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
 
   private case class FileRegistration(seq: Long, count: Int, generation: Long)
 
-  def generation: Long = generationValue
+  def generation: Long = lock.synchronized(generationValue)
 
   /** True when no renewal began successfully within `leaseExpiry`: the reclaimer may have removed the lease */
   def isLost: Boolean = monotonicNanos() - lastRenewalStartNanos > options.leaseExpiry.toNanos
@@ -90,8 +95,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
     lock.synchronized:
       scheduler.foreach(_.shutdownNow())
       scheduler = None
-    val leases = index.leases
-    val deleteLease = retrying: _ =>
+    val deleteLease = retrying(): _ =>
       leases.get(leaseKey).flatMap:
         case None => Future.unit
         case Some(vs) =>
@@ -108,8 +112,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
     Value(LeaseState(instanceId, options.holder, HLCTimestamp.now, floor).toArray)
 
   private def insertLease(): Future[Unit] =
-    val leases = index.leases
-    retrying: _ =>
+    retrying(): _ =>
       leases.get(leaseKey).flatMap:
         case Some(_) => Future.unit // an earlier attempt of unknown outcome committed
         case None => insertLeaseKey(leases)
@@ -131,9 +134,8 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
 
   private def renew(): Future[Unit] =
     val started = monotonicNanos()
-    val leases = index.leases
-    var bumped = false
-    retrying: _ =>
+    var sawNone = false
+    retrying(): _ =>
       if stopped then throw StopRetrying(new IllegalStateException("stopped"))
       leases.get(leaseKey).flatMap:
         case Some(vs) =>
@@ -143,11 +145,12 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
             leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requiredRevision = Some(vs.revision))), Nil)
         case None =>
           // The reclaimer removed the lease as expired: registrations of earlier generations are tainted
-          if !bumped then
-            bumped = true
-            generationValue += 1
+          sawNone = true
           insertLeaseKey(leases)
-    .map(_ => lastRenewalStartNanos = started)
+    .map: _ =>
+      // Only now does the new lease exist, so only now may a registration be made under the new generation
+      if sawNone then lock.synchronized(generationValue += 1)
+      lastRenewalStartNanos = started
 
   // ---- Registrations ----
 
@@ -169,15 +172,15 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
             case Success(_) =>
               lock.synchronized(perFile(entry.fileId) = FileRegistration(seq, 1, gen))
               Success(Registration(entry.fileId, entry.readers, seq, gen))
-            case Failure(e) => Failure(e)
+            case Failure(e) => Failure(asIOException(e))
 
   /** Inserts `readerKey(instanceId, seq)`. On failure the sequence leaves the open set only if its key cannot exist */
   private def insertKey(readers: KeyValueObjectPointer, seq: Long, fileId: UUID): Future[Unit] =
     val key = Keys.readerKey(instanceId, seq)
     var mayHaveCommitted = false
-    retrying: attemptNo =>
+    retrying(): attemptNo =>
       mayHaveCommitted = mayHaveCommitted || attemptNo > 1
-      client.read(readers).flatMap: state =>
+      reader.read(readers).flatMap: state =>
         if state.contents.contains(key) then
           Future.unit // an earlier attempt of unknown outcome committed
         else
@@ -220,12 +223,12 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
           case e =>
             // The key may still exist: the sequence stays open, so the floor stays below it
             logger.warn(s"Unregistration of ${r.seq} of $instanceId in ${r.fileId} failed, it stays held: $e")
-            Future.failed(e)
+            Future.failed(asIOException(e))
 
   private def deleteKey(readers: KeyValueObjectPointer, seq: Long): Future[Unit] =
     val key = Keys.readerKey(instanceId, seq)
-    retrying: _ =>
-      client.read(readers).flatMap: state =>
+    retrying(): _ =>
+      reader.read(readers).flatMap: state =>
         state.contents.get(key) match
           case None => Future.unit
           case Some(vs) =>
@@ -248,11 +251,21 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
       r
     result
 
-  /** Retries commits that collided or whose outcome is unknown; any other failure ends it with that failure */
-  private def retrying[T](attempt: Int => Future[T]): Future[T] =
+  private def asIOException(e: Throwable): Throwable = e match
+    case io: java.io.IOException => io
+    case other => new java.io.IOException(s"Lease operation failed: $other", other)
+
+  /** Retries commits that collided or whose outcome is unknown, until `ioTimeout` has passed since the call (checked
+    * before each attempt, each of which is itself bounded: reads by the read timeout, commits by Aspen's transaction
+    * horizon). Any other failure, or the timeout, ends it with that failure, so no abandoned call keeps retrying
+    */
+  private def retrying[T]()(attempt: Int => Future[T]): Future[T] =
+    val deadline = options.ioTimeout.fromNow
     var n = 0
     client.retryStrategy.retryUntilSuccessful(io.github.aspen_ddp.aspen.client.StopRetrying.unlessCollision):
       n += 1
+      if n > 1 && deadline.isOverdue() then
+        throw StopRetrying(new java.io.IOException(s"Timed out after ${options.ioTimeout}"))
       attempt(n)
     .recoverWith:
       case e: StopRetrying => Future.failed(e.reason)

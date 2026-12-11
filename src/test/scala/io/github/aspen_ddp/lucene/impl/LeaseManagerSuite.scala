@@ -167,6 +167,21 @@ class LeaseManagerSuite extends LuceneAspenSuite:
       lm.generation should be (1L)
       back should not be empty
 
+  atest("register whose read cannot complete within ioTimeout fails with an IOException and leaves no open sequence"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts.copy(ioTimeout = 200.millis))
+      ptr <- newReaders(index)
+      started = System.nanoTime()
+      failure <- net.withReadSilenced(net.stores.map(_.storeId).toSet)(lm.register(entry(ptr)).failed)
+      elapsed = (System.nanoTime() - started).nanos
+      keys <- readerKeys(ptr)
+    yield
+      failure shouldBe a [java.io.IOException]
+      failure should not be a [NoSuchFileException]
+      elapsed should be < 5.seconds
+      keys should be (Set.empty[Key])
+
   atest("stop removes the lease"):
     for
       index <- newIndex()
