@@ -33,7 +33,7 @@ class CheckpointsSuite extends LuceneAspenSuite:
       KeyValueObjectPointer(ObjectId(UUID.randomUUID()), radicle.poolId, Array[Byte](1, 2, 3)))
 
   private def record(epoch: Long, version: Long, nFiles: Int = 2): NrtCheckpoint =
-    NrtCheckpoint(epoch, version, -1L, Array.fill[Byte](20)(version.toByte),
+    NrtCheckpoint(epoch, version, -1L, -1L, Array.fill[Byte](20)(version.toByte),
       Vector.tabulate(nFiles)(i => s"_$i.cfs" -> entry()))
 
   /** The pointer under the root's `nrt` key, if any */

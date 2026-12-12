@@ -49,10 +49,10 @@ class NrtPublisherSuite extends LuceneAspenSuite:
   private def record(dir: AspenDirectory): NrtCheckpoint =
     dir.readCheckpoint().getOrElse(fail("no checkpoint was published"))
 
-  /** The point a record holds; its generation is the record's base generation */
+  /** The point a record holds */
   private def infosOf(dir: Directory, r: NrtCheckpoint): SegmentInfos =
     val in = new ByteBuffersIndexInput(new ByteBuffersDataInput(java.util.List.of(ByteBuffer.wrap(r.segmentInfos))), "nrt")
-    SegmentInfos.readCommit(dir, new BufferedChecksumIndexInput(in), r.baseGeneration)
+    SegmentInfos.readCommit(dir, new BufferedChecksumIndexInput(in), r.generation)
 
   /** The revision of the checkpoint object */
   private def checkpointRevision(index: AspenIndex): Any =
@@ -113,6 +113,24 @@ class NrtPublisherSuite extends LuceneAspenSuite:
           try (r.files.exists(_._1.endsWith(".liv")), reader.numDocs())
           finally reader.close()
     yield res should be ((true, 7))
+
+  atest("the record's bytes parse with SegmentInfos.readCommit using its generation"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          writer.addDocument(doc("a"))
+          writer.commit()
+          // A pending commit advances the writer's generation (2) past its last committed one (1)
+          writer.addDocument(doc("b"))
+          writer.prepareCommit()
+          publisher.publish()
+          val r = record(dir)
+          val infos = infosOf(dir, r)
+          val result = (r.baseGeneration, r.generation, infos.getVersion == r.version, infos.totalMaxDoc())
+          writer.rollback()
+          result
+    yield res should be ((1L, 2L, true, 2))
 
   atest("an unchanged point is not published again"):
     for

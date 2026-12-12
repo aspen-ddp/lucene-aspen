@@ -143,25 +143,27 @@ object MirrorManifest:
     MirrorManifest(uuidFrom(m.indexId))
 
 /** A writer's latest near-real-time point: the `SegmentInfos` bytes and the entry of every file they name, so a reader
-  * opens the files by id. Equality compares `segmentInfos` by content
+  * opens the files by id. `generation` is the one in the bytes' header, to pass to `SegmentInfos.readCommit`; it is
+  * not `baseGeneration` while a commit is pending. Equality compares `segmentInfos` by content
   */
-case class NrtCheckpoint(epoch: Long, version: Long, baseGeneration: Long, segmentInfos: Array[Byte],
+case class NrtCheckpoint(epoch: Long, version: Long, baseGeneration: Long, generation: Long, segmentInfos: Array[Byte],
                          files: Vector[(String, FileEntry)]):
   def toArray: Array[Byte] =
-    codec.NrtCheckpoint(FormatVersion, epoch, version, baseGeneration, ByteString.copyFrom(segmentInfos),
-      files.map((n, e) => codec.NamedFile(n, Some(e.toMessage)))).toByteArray
+    codec.NrtCheckpoint(formatVersion = FormatVersion, epoch = epoch, version = version,
+      baseGeneration = baseGeneration, segmentInfos = ByteString.copyFrom(segmentInfos),
+      files = files.map((n, e) => codec.NamedFile(n, Some(e.toMessage))), generation = generation).toByteArray
 
   override def equals(other: Any): Boolean = other match
     case o: NrtCheckpoint =>
-      epoch == o.epoch && version == o.version && baseGeneration == o.baseGeneration &&
+      epoch == o.epoch && version == o.version && baseGeneration == o.baseGeneration && generation == o.generation &&
         java.util.Arrays.equals(segmentInfos, o.segmentInfos) && files == o.files
     case _ => false
 
-  override def hashCode: Int = (epoch, version, baseGeneration, java.util.Arrays.hashCode(segmentInfos), files).hashCode
+  override def hashCode: Int = (epoch, version, baseGeneration, generation, java.util.Arrays.hashCode(segmentInfos), files).hashCode
 
 object NrtCheckpoint:
   def fromArray(arr: Array[Byte]): NrtCheckpoint =
     val m = codec.NrtCheckpoint.parseFrom(arr)
     checkVersion(m.formatVersion, "NrtCheckpoint")
-    NrtCheckpoint(m.epoch, m.version, m.baseGeneration, m.segmentInfos.toByteArray,
+    NrtCheckpoint(m.epoch, m.version, m.baseGeneration, m.generation, m.segmentInfos.toByteArray,
       m.files.map(f => f.name -> FileEntry.fromMessage(f.getEntry)).toVector)

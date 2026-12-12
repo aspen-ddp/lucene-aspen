@@ -93,6 +93,8 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
   private def recordOf(infos: SegmentInfos): NrtCheckpoint =
     val buffer = new ByteBuffersDataOutput()
     val out = new ByteBuffersIndexOutput(buffer, "NRT checkpoint", "NRT checkpoint")
+    // The generation the header carries, read with the write: readers pass it to SegmentInfos.readCommit
+    val generation = infos.getGeneration
     try infos.write(out)
     finally out.close()
     val names = infos.files(false).asScala.toVector.sorted
@@ -102,7 +104,8 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
       if entry.state != FileState.Complete then
         throw new IOException(s"File $name of NRT point version ${infos.getVersion} is ${entry.state}, not Complete")
       name -> entry
-    NrtCheckpoint(directory.writerEpoch, infos.getVersion, infos.getLastGeneration, buffer.toArrayCopy, files)
+    NrtCheckpoint(directory.writerEpoch, infos.getVersion, infos.getLastGeneration, generation, buffer.toArrayCopy,
+      files)
 
   private def releaseQuietly(infos: SegmentInfos): Unit =
     try writer.decRefDeleter(infos)

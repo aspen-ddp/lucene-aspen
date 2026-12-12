@@ -62,8 +62,9 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 Near-real-time checkpoint (storage and the publisher implemented; the reader manager is planned): the root may also hold
 `nrt`, the pointer of one DataObject on the metadata allocator holding the latest `NrtCheckpoint` record
 (`impl.Checkpoints`): the publishing writer's fence epoch, the `SegmentInfos` version and the generation of the commit
-it builds on, the `SegmentInfos` bytes, and the full file entry of every file they name, so readers open those files by
-id. The first publish allocates the object and inserts the key (`DoesNotExist`, replay-safe like a lock's first use; a
+it builds on, the `SegmentInfos` bytes, the generation in those bytes' header (`getGeneration()` at the write, which
+readers pass to `SegmentInfos.readCommit`; it runs ahead of the base generation while a commit is pending or after a
+failed one), and the full file entry of every file they name, so readers open those files by id. The first publish allocates the object and inserts the key (`DoesNotExist`, replay-safe like a lock's first use; a
 racing first publish aborts, re-reads and overwrites the winner's object); later publishes overwrite the object at the
 revision read. Every publish shares the lock on the writer's fence, so a taken-over writer fails `WriterFenced`. The
 root key is written once, so publishes do not collide with lease inserts. A record larger than the metadata

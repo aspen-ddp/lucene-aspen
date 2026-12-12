@@ -51,7 +51,7 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     e.getMessage shouldBe "Unsupported MirrorManifest format version 2"
 
   test("NrtCheckpoint round-trips and rejects another format version"):
-    val c = NrtCheckpoint(3, 17, -1, Array[Byte](9, 8, 7), Vector("_0.cfs" -> entry(FileState.Complete),
+    val c = NrtCheckpoint(3, 17, -1, 2, Array[Byte](9, 8, 7), Vector("_0.cfs" -> entry(FileState.Complete),
       "_0.si" -> entry(FileState.Complete)))
     NrtCheckpoint.fromArray(c.toArray) shouldBe c
     val bad = codec.NrtCheckpoint.parseFrom(c.toArray).withFormatVersion(2).toByteArray

@@ -120,7 +120,7 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       _ <- writer.start()
       fence <- Fence.obtain(index, "write.lock", writer, opts)
       _ <- new Checkpoints(index, new FileTable(index, opts), opts)
-        .publish(NrtCheckpoint(fence.epoch, 1, -1, Array[Byte](1), Vector.empty), fence)
+        .publish(NrtCheckpoint(fence.epoch, 1, -1, -1, Array[Byte](1), Vector.empty), fence)
       root <- client.read(index.root)
       checkpoint = DataObjectPointer(root.contents(Keys.RootNrt).value.bytes)
       _ <- writer.stop()

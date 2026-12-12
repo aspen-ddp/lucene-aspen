@@ -133,7 +133,7 @@ class AspenDirectorySuite extends LuceneAspenSuite:
         val dir = AspenDirectory.open(index, opts)(using executionContext)
         try
           intercept[IllegalStateException](dir.writerEpoch)
-          intercept[IllegalStateException](dir.publishCheckpoint(NrtCheckpoint(1L, 1L, 0L, Array[Byte](1), Vector.empty)))
+          intercept[IllegalStateException](dir.publishCheckpoint(NrtCheckpoint(1L, 1L, 0L, 0L, Array[Byte](1), Vector.empty)))
           dir.readCheckpoint() should be (None)
         finally dir.close()
     yield succeed
