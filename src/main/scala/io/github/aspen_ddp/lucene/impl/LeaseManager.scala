@@ -26,7 +26,7 @@ final case class Registration(fileId: UUID, readers: KeyValueObjectPointer, seq:
   * Invariant: a sequence number is in `open` before its key insert is sent and leaves it only after its key delete
   * has committed, or once its registration has failed, and every renewal computes the open floor from `open` under
   * `lock`. So the floor never rises above the key of a registration in use. A failed registration is used by nothing:
-  * if its insert committed after all, its key is below the floor, stale, and the reclaimer removes it.
+  * if its insert committed after all, its key is stale once the floor passes it, and the reclaimer removes it.
   */
 final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonicNanos: () => Long = System.nanoTime)
                         (using ec: ExecutionContext) extends Logging:

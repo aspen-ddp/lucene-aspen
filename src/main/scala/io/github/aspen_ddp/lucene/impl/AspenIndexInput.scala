@@ -203,13 +203,21 @@ object AspenIndexInput extends Logging:
     val reader = index.client.withReadTimeout(options.ioTimeout)
     val timeout = options.ioTimeout * 2
     val what = s"opening ${index.name}/$name"
+    val registering = leases.register(entry)
     val registration =
-      try Blocking.await(leases.register(entry), timeout, what)
+      try Blocking.await(registering, timeout, what)
       catch
         case e: NoSuchFileException => // only a freed readers object: LeaseManager reports nothing else this way
           val n = new NoSuchFileException(name, null, "the file was deleted")
           n.initCause(e)
           throw n
+        case NonFatal(e) =>
+          // A wait that timed out leaves the registration running (its last commit may outlast the wait): if it
+          // succeeds after all, nothing would ever release it
+          registering.foreach: r =>
+            leases.unregister(r).failed.foreach: u =>
+              logger.warn(s"Unregistration of $name after a failed open failed: $u")
+          throw e
     // Anything that fails after the registration releases it before the failure is thrown
     val chunks =
       try

@@ -203,14 +203,15 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   if the local open fails (logged; at debug if the local file was removed meanwhile), it is read remotely through
   `AspenIndexInput`, opened from the entry already looked up, e.g. `pending_segments_N`, files of a commit not shown
   yet, or a file whose write-through failed. Local files are named by file id, so the `MMapDirectory` groups them into
-  shared arenas by the segment of the name each was opened under, as `GROUP_BY_SEGMENT` groups a plain index's files.
-  Open local inputs are counted per file id; the master input's `close` releases its count, and closing a clone or slice
-  changes nothing. A local input, its clones and its slices wrap the `MMapDirectory`'s inputs and forward every read,
-  `prefetch`, `updateIOContext` and `isEfficientFor`; over a `MemorySegmentAccessInput` (as MMap inputs are) they are
-  `MemorySegmentAccessInput`s too, forwarding the memory segments and positional reads, so Lucene's vectorized postings
-  decoding and off-heap vector scorers apply as on an `MMapDirectory`. They differ in one thing: they report `isLoaded`
-  as unknown, which `BaseDirectoryTestCase` requires of a directory that is not an `MMapDirectory` (Lucene itself never
-  uses the hint).
+  shared arenas by the segment of the name each was opened under, as `GROUP_BY_SEGMENT` groups a plain index's files. So
+  a removed local file stays mapped until every input of its segment group has closed (on Windows its removal fails
+  until then, and a later sweep removes it). Open local inputs are counted per file id; the master input's `close`
+  releases its count, and closing a clone or slice changes nothing. A local input, its clones and its slices wrap the
+  `MMapDirectory`'s inputs and forward every read, `prefetch`, `updateIOContext` and `isEfficientFor`; over a
+  `MemorySegmentAccessInput` (as MMap inputs are) they are `MemorySegmentAccessInput`s too, forwarding the memory
+  segments and positional reads, so Lucene's vectorized postings decoding and off-heap vector scorers apply as on an
+  `MMapDirectory`. They differ in one thing: they report `isLoaded` as unknown, which `BaseDirectoryTestCase` requires
+  of a directory that is not an `MMapDirectory` (Lucene itself never uses the hint).
 - **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
   table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
@@ -264,20 +265,20 @@ re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is `Del
 insert into the empty `leases` tree makes). So no directory starts on an index being deleted (see "Closing and deleting
 an index").
 
-**Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence
-numbers are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local
-count, with `register` and `unregister` of a file id run one at a time): the first open inserts it (`DoesNotExist`,
-marked replay-safe because a replay after the close is below the open floor), the last close deletes it under its key
-revision. Nothing per file is renewed. The sequence is in the in-memory open set before its insert is sent and leaves
-it only after its delete committed, or once its registration failed; the renewal computes `openFloor` (lowest open
-sequence, else the next unused one) from that set under the same lock, so the floor never rises above the key of a
-registration in use. A registration whose insert failed is in use by nothing, since the open fails, even if the insert
-had an unknown outcome and commits after all: its key is then below the floor, stale, and the reclaimer removes it.
-(Waiting until such an insert could no longer commit has no bound, since Aspen may hold an undecided transaction
-while a store is offline, and would keep the floor low meanwhile.) If a delete fails, the sequence stays in the open
-set (the floor stays low), since that registration was in use.
-Registering in a readers object that has been freed fails `NoSuchFileException`, which Lucene's commit loading
-retries.
+**Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence numbers
+are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local count, with
+`register` and `unregister` of a file id run one at a time): the first open inserts it (`DoesNotExist`, marked
+replay-safe because a replay after the close is below the open floor), the last close deletes it under its key revision.
+Nothing per file is renewed. The sequence is in the in-memory open set before its insert is sent and leaves it only
+after its delete committed, or once its registration failed; the renewal computes `openFloor` (lowest open sequence,
+else the next unused one) from that set under the same lock, so the floor never rises above the key of a registration in
+use. A registration whose insert failed is in use by nothing, since the open fails, even if the insert had an unknown
+outcome and commits after all: once the floor passes its key, the key is stale and the reclaimer removes it. (Waiting
+until such an insert could no longer commit has no bound, since Aspen may hold an undecided transaction while a store is
+offline, and would keep the floor low meanwhile.) If a delete fails, the sequence stays in the open set (the floor stays
+low), since that registration was in use. An open whose wait for its registration times out releases that registration
+if it completes later. Registering in a readers object that has been freed fails `NoSuchFileException`, which Lucene's
+commit loading retries.
 
 **Deleting.** `FileTable.delete` removes the file-table entry and inserts it under `pendingKey(deletedAt, fileId)` in
 phase `Pending`, in one fenced transaction. After an unknown outcome it recognises its own commit by that pending key,
