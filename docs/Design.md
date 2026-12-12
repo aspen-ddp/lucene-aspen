@@ -5,8 +5,9 @@ deletions work, the trade-offs behind those choices, the workloads it suits, and
 date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** implemented, except the local mirror reader mode, which is marked *(planned)*. `AspenDirectory` passes
-Lucene's `BaseDirectoryTestCase` (Operational requirements).
+**Status:** implemented, both reader modes (remote and local mirror). `AspenDirectory` passes Lucene's
+`BaseDirectoryTestCase` in remote mode; in mirror mode it passes all but the two `isLoaded` tests (Operational
+requirements).
 
 ## What it is
 
@@ -141,8 +142,85 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   been reclaimed (`LeaseManager.isLost`, or the registration was made under an earlier lease generation), otherwise an
   `IOException` naming the file and chunk. It is never other data.
 
-**Local mirror mode *(planned)*:** a reader downloads a commit's files to local disk before `listAll` reveals that
-commit, then reads them through `MMapDirectory`. The writer writes through to its local copy.
+**Local mirror mode (implemented: `LocalMirror`, `LocalStore`, `Downloader`).** With `DirectoryOptions.mirror =
+Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full local copy of the index under `path` and
+serves reads from it through Lucene's `MMapDirectory`; `None`, the default, is remote mode. The application picks the
+mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mirror mode of its hot tier.
+
+- **Local layout.** Each index has its own subdirectory, `<path>/<index registry UUID>/` (the id `AspenIndex.create`
+  registers), so one path serves several indexes and a deleted and re-created name gets a fresh one. It holds
+  `mirror.lock`, whose OS lock (`FileChannel.tryLock`) the directory holds while open and the OS drops when the process
+  dies; `manifest`, a `MirrorManifest` (`format_version`, index UUID) written when the subdirectory is created, so a
+  version this build does not know, or another index's UUID, fails `open`; complete files, named by file id; and
+  temporary files, `<fileId>.<random>.tmp`. A file gets its id name only once its bytes are written and fsynced, by an
+  atomic rename followed by an fsync of the subdirectory, so an id name always means a complete file, even after a
+  power loss. A JVM-wide registry keyed on the subdirectory's real path rejects a second directory before it opens
+  `mirror.lock` (closing any channel on that file would drop the holder's OS lock). So a second directory on the same
+  path and index, in this JVM (even through a symlink) or another process, fails `MirrorInUse`, and a failed open never
+  drops the holder's lock. At `open` every `.tmp` file is deleted, and a local file whose length differs from its
+  `Complete` entry is deleted (and downloaded again if needed).
+- **Downloads** (`Downloader.ensureLocal(files)`, which completes once every file is local; it takes any set of files,
+  so NRT can reuse it). A file is registered in its readers object (`LeaseManager.register`, as an input is) while it
+  downloads, so the reclaimer cannot free it meanwhile. Its chunk pointers are read and each chunk is read whole with
+  `readRange`, not through the block cache (a download never evicts the hot set), and written in order to a temporary
+  file. When the file ends with a Lucene codec footer, the CRC32 of its bytes is checked against the footer's. Then the
+  file is committed and the registration released (best effort). At most `downloadParallelism` files download at once,
+  across every caller in the directory, and concurrent requests for one file share its download. A deleted file
+  (missing entry, freed readers object, chunk proved deleted) fails `NoSuchFileException`; an entry not `Complete`, a
+  short chunk or a bad checksum fails `IOException`. Each Aspen step is bounded by `ioTimeout`, a download as a whole
+  is not. Downloads run on the directory's `ExecutionContext`, with local writes in `blocking`.
+- **The shown commit.** A mirror directory shows one commit: a `segments_N` and the file id of every name it uses
+  (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists exactly one
+  `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;
+  readers run no deletion policy), and lists the shown commit's names even once they are gone from the table; `openInput`
+  and `fileLength` of those names use the local file with no Aspen access. So a reader whose commit the writer deleted,
+  while the next one downloads, keeps a valid and readable commit rather than failing `IndexNotFoundException`. Lucene's
+  `DirectoryReader.openIfChanged` needs no change: it never sees a commit that is not fully local.
+- **Parsing a commit** reads only local files: `SegmentInfos.readCommit` runs on a view whose `openInput` fails for a
+  file that is not local, and that file (the `segments_N`, then each `.si`) is downloaded as a `Future` and the parse
+  retried. No pool thread waits on another future, so a bounded pool cannot starve. Then all the commit's files are
+  downloaded. The file lists of the last 64 commits parsed are cached by the file id of their `segments_N`.
+- **`open`** blocks the caller until the newest commit is local and shown; on an empty index it returns at once. It
+  waits on downloads that run on the directory's `ExecutionContext`, so it must not be called from a thread of a
+  bounded pool that the directory itself uses. If the commit loses a file meanwhile (`NoSuchFileException`: the writer
+  moved on), it starts again with the then-newest commit; any other failure, or the same commit failing twice, fails
+  `open`, which closes the mirror and stops the lease before throwing.
+- **Refresh.** Every `listAll` lists the table and looks at its newest `segments_N`. If that is newer than the shown
+  commit and complete locally (it and every file it names are local, as a commit of this directory's own writer is
+  through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
+  `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
+  downloads in the background; once done it is shown, from the next `listAll` on. There is one target at a time: a
+  newer commit cancels the files of the running target that have not begun (files in flight finish) and becomes the
+  target once that one ends; files already local are kept. A failed target is logged and dropped, and the next
+  `listAll` takes the newest commit again; the shown commit is served throughout. Downloads are started only by `open`
+  and `listAll`, and readers refresh by polling `openIfChanged`, so there is no poller.
+- **Inputs.** Any other name (and every name while `write.lock` is held) is looked up in the file table. If its file id
+  is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
+  if the local open fails (logged), it is read remotely through `AspenIndexInput`, e.g. `pending_segments_N`, files of
+  a commit not shown yet, or a file whose write-through failed. Open local inputs are counted per file id; the master
+  input's `close` releases its count, and clones and slices are the `MMapDirectory`'s own.
+- **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
+  table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
+  (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
+  the shown commit and the target are still tracked and each `listAll` still downloads the newest commit, so a lagging
+  mirror reader that takes the lock over fills in its copy, reading remotely meanwhile.
+- **Write-through.** In mirror mode `AspenIndexOutput` writes each flush to a local temporary file before sending it
+  to Aspen, and once `close` has completed the entry in Aspen it fsyncs and renames that file, so a local copy is named
+  only after the file is complete in Aspen. A local failure (disk full, I/O error) is logged and the temporary file
+  deleted; the output carries on remote-only and the write never fails for it. A failure in Aspen behaves as in remote
+  mode, and the temporary file is deleted.
+- **Removing local files.** The sweep runs after each `listAll` and at `open`; each `listAll` lists the local
+  subdirectory before the file table. It removes a local file only if its id was seen locally before that listing
+  began (so a file a download or write-through completed after it is kept), is absent from the listing, is not used by
+  the shown commit or the running target (including files fetched while the target was parsed), and no input of this
+  directory has it open. `deleteFile` also removes the local copy, unless it is open or used by the shown commit or
+  the target (the sweep removes it later). A mirror reader holds no registration on a file it reads locally, so readers
+  of old commits do not keep the reclaimer from freeing those files in Aspen.
+- **Failures and crashes.** A local failure never fails a write to Aspen and never yields wrong bytes: a failed
+  download keeps the commit hidden (later `listAll` calls retry it), and a failed local open or write-through falls
+  back to remote reads. Each failure is logged, with no rate limiting. A crash leaves complete files, which the next
+  `open` checks and reuses, temporary files, which it deletes, and `mirror.lock` free. `close` stops starting
+  downloads and releases the lock; files in flight finish on their own.
 
 Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
 
@@ -290,10 +368,12 @@ objects those name would not be freed.
 
 ## Key trade-offs
 
-- **Remote reads on cache misses.** Readers keep nothing on local disk: every block not in the block cache is an Aspen
-  range read (a network round trip and an IDA decode), so a search touching cold parts of a large index is bounded by
-  Aspen's read latency. The shared 256 MiB cache, 64 KiB blocks and read-ahead for sequential and merge reads soften
-  it; the planned mirror mode, which reads from local copies, removes it at the price of local disk and download time.
+- **Remote reads or local copies.** In remote mode readers keep nothing on local disk: every block not in the block
+  cache is an Aspen range read (a network round trip and an IDA decode), so a search touching cold parts of a large
+  index is bounded by Aspen's read latency. The shared 256 MiB cache, 64 KiB blocks and read-ahead for sequential and
+  merge reads soften it. Mirror mode removes it, reading local copies through `MMapDirectory`, at the price of local
+  disk (about the live index) and of downloading each commit's new files before readers see it, so a mirror reader
+  sees a commit later than a remote one.
 - **Commit-level visibility.** Remote readers see changes when the writer commits and they reopen
   (`DirectoryReader.openIfChanged`); flushed but uncommitted segments are visible only in the writer's own process.
   Near-real-time publishing is kept possible (Open work), not built.
@@ -311,8 +391,9 @@ objects those name would not be freed.
   input reads every chunk pointer of the file: a 10 GiB segment file is 1,280 entries read at open. Each file also costs
   a readers object and a few metadata transactions, so many tiny files cost more than few large ones.
 - **Deferred space reclamation.** A deleted file's storage is freed only once no live reader has it open, and only by
-  the reclaimer of the instance holding `write.lock`: readers on old commits keep their files, and with no writer open
-  nothing is reclaimed.
+  the reclaimer of the instance holding `write.lock`: remote readers on old commits keep their files, and with no
+  writer open nothing is reclaimed. Mirror readers read their own copies and hold no registration on them, so they do
+  not hold files back in Aspen; the files of the commits they hold stay on their local disk instead.
 
 ## Ideal use cases
 
@@ -321,12 +402,18 @@ objects those name would not be freed.
 - Indexes that must survive the loss of hosts without a replication layer of their own: the index is as durable as the
   Aspen pools it lives in, and the writer can move to any host.
 - Moderate update rates with periodic commits (seconds to minutes apart), and query loads whose working set fits the
-  block cache.
+  block cache (remote mode) or whose index fits the readers' local disks (mirror mode).
+- Latency-sensitive search over indexes much larger than memory, with mirror readers: they search local files as
+  `MMapDirectory` does, start from the files already local after a restart, and catch up by downloading only a
+  commit's new files, while the index keeps Aspen's durability and its writer can move to any host.
 
 ## Where it is not appropriate
 
-- Latency-critical search over indexes much larger than the block cache, where cache misses dominate (until the mirror
-  mode is built, local `MMapDirectory` is faster).
+- Latency-critical search over indexes much larger than the block cache in remote mode, where cache misses dominate
+  (use mirror mode), and mirror mode on hosts without local disk for the whole index (it has no size limit or
+  partial cache).
+- Mirror readers under commits that arrive faster than their new files can be downloaded: such a reader falls behind,
+  showing an older commit, for as long as that lasts.
 - Near-real-time search across hosts, or very frequent commits: each commit is several Aspen transactions and creates
   and later frees files.
 - Several concurrent writers to one index (Lucene does not allow it; shard instead), or writers that must fail over in
@@ -344,11 +431,20 @@ objects those name would not be freed.
 - **A writer for reclamation.** Deleted files are freed only while an instance holds `write.lock`. An index that is
   only read accumulates no garbage; an index whose writer was closed for good keeps the files deleted by its last
   commits until a writer opens again (or the index is deleted).
+- **Local disk (mirror mode).** Each mirror directory needs local disk for about the live index, plus the files of
+  older commits that its open readers still hold, plus the next commit's new files while they download. There is no
+  size limit. Linux is the supported OS (a local file is removed only when no input of the directory has it open, so
+  it stays correct where an mmapped file cannot be unlinked). One directory per (path, index) at a time, even within
+  one JVM: a writer and readers opened as separate `AspenDirectory` instances on one host each need their own path
+  (the usual setup, readers opened from the writer's directory, shares one). Nothing removes the subdirectories of
+  indexes that were deleted or that the host no longer opens: the operator does. A mirror directory's
+  `AspenDirectory.open` blocks until the newest commit is local, so it must not run on a thread of a bounded pool
+  that the directory's `ExecutionContext` uses.
 - **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`); pass another
   `BlockCache` in `DirectoryOptions.blockCache` to change it. Each output buffers `writeBufferSize` (1 MiB).
 - **Crash-only.** Nothing depends on `close`: leases and locks of crashed instances expire, half-written files are
-  deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, and an interrupted `AspenIndex.delete`
-  resumes when called again.
+  deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, an interrupted `AspenIndex.delete`
+  resumes when called again, and a mirror's half-written local files are deleted at its next `open`.
 - **Bounded calls.** Each Aspen step of a blocking call is bounded by `ioTimeout` (60 s), and calls of several steps
   wait a small multiple of it; they fail with an `IOException` rather than hang when Aspen is unavailable.
 - **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
@@ -356,17 +452,25 @@ objects those name would not be freed.
   chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:
   `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
-  refused are emulated). The suite overrides no test.
+  refused are emulated). The suite overrides no test. `TestAspenMirrorDirectory` runs the same suite in mirror mode
+  (each test's mirror under its temporary path). It skips the same two tests and fails two more, `testIsLoaded` and
+  `testIsLoadedOnSlice`: they require `IndexInput.isLoaded()` to be unknown unless the directory is an
+  `MMapDirectory`, while a mirror's local inputs are `MMapDirectory` inputs and report whether their pages are resident
+  (which `isLoaded`'s javadoc allows).
 - **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
   `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
   writer commits; a reader open on an old commit that keeps searching correctly while merges delete its files, which
   stay pinned until it closes and are then freed; a writer whose lease stopped renewing being taken over once the lease
   expired, after which its commit (and any retry) fails and only the new writer's `segments_N` exists; and a crashed
   writer whose half-written file is deleted by the next writer's `IndexFileDeleter` and fully freed once its lease
-  expired. A crash is simulated by stopping the lease's renewal without removing it or its registrations.
+  expired; and a mirror writer with three mirror readers refreshing while it commits, one of them restarted midway on
+  the same mirror path, all ending on the writer's count. `MirrorDirectorySuite` covers the mirror's rules one by one.
+  A crash is simulated by stopping the lease's renewal without removing it or its registrations.
 
 ## Open work
 
-- Near-real-time publishing of flushed segments to remote readers.
+- Near-real-time publishing of flushed segments to remote readers (mirror readers would download a checkpoint's files
+  with the mirror's `Downloader` before switching to it).
+- A size limit or partial local cache for mirror mode, and an on-disk tier for remote mode.
 - Solr `DirectoryFactory` / OpenSearch store plugin adapters.
 - Off-heap block cache.

@@ -33,6 +33,9 @@ import scala.jdk.CollectionConverters.*
   * first `write.lock` and never stopped (crash-only), and Lucene's own filter for the idle common-pool workers
   * Caffeine uses.
   *
+  * `TestAspenMirrorDirectory` runs the same tests in mirror mode; JUnit runs this class's `@BeforeClass` and
+  * `@AfterClass` for it too, with a network of its own.
+  *
   * `@RunWith` repeats LuceneTestCase's, as sbt finds JUnit tests by the annotations on the class itself.
   */
 @RunWith(classOf[RandomizedRunner])
@@ -46,11 +49,14 @@ class TestAspenDirectory extends BaseDirectoryTestCase:
     val name = path.toString
     val index = await(AspenIndex.open(net.client, name).recoverWith:
       case _: NoSuchIndex => AspenIndex.create(net.client, name, IndexConfig(allocator, allocator, ChunkSize)))
-    AspenDirectory.open(index, Options)
+    AspenDirectory.open(index, options(path))
+
+  /** The options of the directory for the test path `path`; subclasses change the mode */
+  protected def options(path: Path): DirectoryOptions = Options
 
 object TestAspenDirectory:
   private val ChunkSize = 4096
-  private val Options = DirectoryOptions(blockSize = 512, holder = "conformance")
+  private[conformance] val Options = DirectoryOptions(blockSize = 512, holder = "conformance")
   private val Timeout = 60.seconds
 
   private var executor: ExecutorService = scala.compiletime.uninitialized

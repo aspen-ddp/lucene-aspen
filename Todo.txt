@@ -1,33 +1,24 @@
 lucene-aspen: planned work, in priority order
 
-Items 1 to 5 close the gap with OpenSearch's remote-backed storage and segment replication, which already
-has local-disk search, refresh-level visibility on replicas, acknowledged writes that survive node loss
-(remote translog) and failover in seconds. lucene-aspen already does better on fencing, commit atomicity,
-deletion safety and copy-free readers; these items are what it lacks.
+Items 1 to 4 close the gap with OpenSearch's remote-backed storage and segment replication, which already
+has refresh-level visibility on replicas, acknowledged writes that survive node loss (remote translog) and
+failover in seconds. lucene-aspen already does better on fencing, commit atomicity, deletion safety and
+copy-free readers, and its mirror reader mode matches OpenSearch's local-disk search; these items are what
+it lacks.
 
-1. Local mirror reader mode
-   A reader downloads a commit's files to local disk before listAll reveals that commit, then reads them
-   through MMapDirectory. The writer writes through to its local copy. This is the second reader mode agreed
-   in the design ("both reader modes, remote reads first"). It removes remote-read latency on cache misses,
-   at the cost of local disk space and download time. It needs its own plan.
-   It is the counterpart of OpenSearch's hot tier, where primaries and replicas search local copies and
-   fetch new segments from the remote store; remote mode stays the counterpart of its warm tier. Applications
-   choose per reader. A reader should be able to keep serving its current commit from local files while the
-   next one downloads, and drop local files once no reader of the instance has them open.
-   See docs/Design.md "Local mirror mode (planned)".
-
-2. Near-real-time (NRT) visibility for remote readers
+1. Near-real-time (NRT) visibility for remote readers
    The writer publishes a flushed SegmentInfos (its bytes plus the file list) under a new index-root key.
    A reader-side ReferenceManager opens it with DirectoryReader.open(directory, segmentInfos, ...), as
    Lucene's replicator module does. The design keeps this possible with no storage or lease change.
    This matches OpenSearch's refresh checkpoints, and is cheaper here: flushed files are already durable and
    readable everywhere once their output closes, where OpenSearch uploads them after each refresh. Points to
    settle: publishing is one fenced transaction per refresh (bound its rate, or let readers skip
-   checkpoints); readers in mirror mode download a checkpoint's new files before switching to it; reader
-   registrations already protect a checkpoint's files, since they cover open files, not commits.
+   checkpoints); readers in mirror mode download a checkpoint's new files before switching to it (the
+   mirror's Downloader.ensureLocal takes any set of files); reader registrations already protect a
+   checkpoint's files, since they cover open files, not commits.
    See the spec, "Keeping NRT possible".
 
-3. Durable translog in Aspen
+2. Durable translog in Aspen
    OpenSearch acknowledges a write only once its operation is in the remote translog, so acknowledged
    writes survive the loss of every node and a promoted primary replays them. Here only committed data
    survives a writer crash. Lucene has no translog, so this is a component beside AspenDirectory, for the
@@ -38,22 +29,22 @@ deletion safety and copy-free readers; these items are what it lacks.
    segments_N, which OpenSearch cannot do atomically. Needs its own spec: durability modes (per request,
    per interval), batching appends of concurrent requests, and how adapters map their own translog API to it.
 
-4. Faster writer failover
+3. Faster writer failover
    A crashed writer's lock can be taken only once its lease expires (leaseExpiry, 30 s); OpenSearch promotes
    a replica in seconds. Options: a writer-side leaseExpiry shorter than readers' (already possible per
    instance, but needs guidance on the clock and pause limits it implies, and tests); an explicit handoff
    in which a live writer releases the fence to a named successor; a standby instance that holds a reader
-   and a renewing lease, so on takeover it already has the index open and warm. With item 3, the new writer
+   and a renewing lease, so on takeover it already has the index open and warm. With item 2, the new writer
    replays the translog, so failover loses nothing that was acknowledged.
 
-5. Off-heap and on-disk block cache
+4. Off-heap and on-disk block cache
    The block cache holds on-heap byte arrays today. Moving it off-heap would let a large cache coexist with
    the JVM heap and GC. A second, on-disk tier (like OpenSearch's warm-tier file cache) would let remote
    mode cache far more than memory allows, between today's remote mode and full mirroring. Also: prewarm a
    newly visible commit's or checkpoint's segments (prefetch their hot files) before a reader switches to
    it, so a refresh does not turn into a burst of cache misses.
 
-6. Solr DirectoryFactory / OpenSearch store plugin adapters
+5. Solr DirectoryFactory / OpenSearch store plugin adapters
    Thin wrappers so those products can use AspenDirectory without code changes. A non-goal for the core.
    For OpenSearch there are two routes, to be compared in a spec:
    - A repository plugin backed by Aspen, used as the remote segment and translog store. It fits
@@ -61,11 +52,11 @@ deletion safety and copy-free readers; these items are what it lacks.
      durability, placement and operations.
    - An IndexStorePlugin supplying AspenDirectory per shard, with replicas reading the primary's index in
      place instead of copying it. That gives copy-free replicas, but needs a replica mode OpenSearch does not
-     have (closer to its warm tier), and the translog from item 3.
+     have (closer to its warm tier), and the translog from item 2.
    For Solr, a DirectoryFactory alone gives every replica its own index; the useful form is one writer per
    shard with searcher replicas opening its index (a PULL replica whose replication step is openIfChanged).
 
-7. Small leftovers from review
+6. Small leftovers from review
    - LeaseManager: a registration sequence left by an insert whose outcome is unknown is never dropped.
      That keeps the instance's open floor low until its lease ends. It can be dropped safely only once
      that transaction is known to be unable to commit.

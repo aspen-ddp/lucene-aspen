@@ -137,6 +137,79 @@ class EndToEndSuite extends LuceneAspenSuite:
         docCounts.last should be (total)
       succeed
 
+  atest("one mirror writer, three mirror readers refreshing while the writer commits 20 times"):
+    val commits = 20
+    val perCommit = 5
+    val total = commits * perCommit
+    // Mirror directories run on the global context: their opens block until downloads on that context complete
+    val global = ExecutionContext.global
+    // The readers hold no remote files, so the writer's reclaimer frees the files of old commits under them
+    val writerOpts = opts.copy(reclaimInterval = 200.millis, mirror = Some(MirrorOptions(os.temp.dir())))
+    def openMirror(index: AspenIndex): AspenDirectory =
+      AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(os.temp.dir()))))(using global)
+    /** Refreshes until it sees every document. `restart`: once it has seen half, it closes its directory and opens
+      * another on the same mirror path, which must catch up from the files already local
+      */
+    def reader(first: AspenDirectory, restart: Boolean): (Vector[(Int, Int)], Boolean) =
+      val root = first.options.mirror.get.path
+      var dir = first
+      try
+        val deadline = 40.seconds.fromNow
+        while !DirectoryReader.indexExists(dir) do
+          if deadline.isOverdue() then fail("no commit appeared")
+          Thread.sleep(10)
+        var r = DirectoryReader.open(dir)
+        val seen = mutable.ArrayBuffer(count(r, "doc") -> r.numDocs())
+        var restarted = false
+        while seen.last._1 < total do
+          if deadline.isOverdue() then fail(s"reader saw only ${seen.last}")
+          if restart && !restarted && seen.last._1 >= total / 2 then
+            r.close()
+            dir.close()
+            dir = AspenDirectory.open(dir.index, opts.copy(mirror = Some(MirrorOptions(root))))(using global)
+            restarted = true
+            r = DirectoryReader.open(dir)
+            seen += count(r, "doc") -> r.numDocs()
+          else
+            val next = DirectoryReader.openIfChanged(r)
+            if next == null then Thread.sleep(10)
+            else
+              r.close()
+              r = next
+              seen += count(r, "doc") -> r.numDocs()
+        r.close()
+        (seen.toVector, restarted)
+      finally dir.close()
+
+    for
+      index <- newIndex()
+      (seen, writerCount) <- blockingly:
+        val w = AspenDirectory.open(index, writerOpts)(using global)
+        val readers = (1 to 3).map(_ => openMirror(index))
+        try
+          val reading = readers.zipWithIndex.map((d, i) => blockingly(reader(d, restart = i == 0)))
+          val writer = new IndexWriter(w, config())
+          try
+            for c <- 0 until commits do
+              (0 until perCommit).foreach(i => writer.addDocument(doc(s"$c-$i", "doc")))
+              writer.commit()
+          finally writer.close()
+          val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 50.seconds, "readers")
+          val latest = DirectoryReader.open(w)
+          (seen, try count(latest, "doc") finally latest.close())
+        finally
+          readers.foreach(d => Try(d.close()))
+          w.close()
+    yield
+      writerCount should be (total)
+      seen.map(_._2) should be (Vector(true, false, false))
+      seen.foreach: (counts, _) =>
+        counts.foreach((searched, numDocs) => searched should be (numDocs))
+        val docCounts = counts.map(_._1)
+        docCounts should be (docCounts.sorted)
+        docCounts.last should be (writerCount)
+      succeed
+
   atest("long-lived reader survives merges and reclamation"):
     // A tiny cache, so the reader's searches read the chunks from Aspen rather than from blocks it cached early
     val readerOpts = opts.copy(blockCache = new BlockCache(2048))
