@@ -1,9 +1,9 @@
 package io.github.aspen_ddp.lucene.impl
 
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, Value}
+import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, NoSuchIndex}
 import scribe.Logging
@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{Deadline, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
@@ -37,7 +37,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   /** Every read waits at most `ioTimeout` */
   private val reader: ObjectReader = client.withReadTimeout(options.ioTimeout)
   private val leases: TieredKeyValueList =
-    new TieredKeyValueList(client, new KVObjectRootManager(client, Keys.LeasesTree, index.root, readWith = Some(reader)))
+    index.tree(Keys.LeasesTree, Some(reader))
   private val leaseKey = Keys.leaseKey(instanceId)
 
   /** Guards every field below it */
@@ -306,14 +306,23 @@ object LeaseManager:
     * horizon). Any other failure, or the timeout, ends it with that failure, so no abandoned call keeps retrying.
     * An attempt ends the retrying early by throwing or failing with `StopRetrying`
     */
-  private[impl] def retrying[T](client: io.github.aspen_ddp.aspen.client.AspenClient, ioTimeout: FiniteDuration)
+  private[impl] def retrying[T](client: AspenClient, ioTimeout: FiniteDuration)
                                (attempt: Int => Future[T])(using ExecutionContext): Future[T] =
-    val deadline = ioTimeout.fromNow
+    retryingUntil(client, ioTimeout.fromNow, s"after $ioTimeout")(attempt)
+
+  /** `retrying` until `deadline` rather than for `ioTimeout`, so that several retried steps share one bound. A failure
+    * for which `alsoRetry` holds is retried as a collision is. `bound` describes the deadline in the timeout's message
+    */
+  private[impl] def retryingUntil[T](client: AspenClient, deadline: Deadline, bound: String,
+                                     alsoRetry: Throwable => Boolean = _ => false)
+                                    (attempt: Int => Future[T])(using ExecutionContext): Future[T] =
     var n = 0
-    client.retryStrategy.retryUntilSuccessful(io.github.aspen_ddp.aspen.client.StopRetrying.unlessCollision):
+    client.retryStrategy.retryUntilSuccessful((e: Throwable) =>
+      if alsoRetry(e) then Future.unit else StopRetrying.unlessCollision(e)
+    ):
       n += 1
       if n > 1 && deadline.isOverdue() then
-        throw StopRetrying(new java.io.IOException(s"Timed out after $ioTimeout"))
+        throw StopRetrying(new java.io.IOException(s"Timed out $bound"))
       attempt(n)
     .recoverWith:
       case e: StopRetrying => Future.failed(e.reason)
@@ -327,8 +336,7 @@ object LeaseManager:
 
   /** Every lease of the index by instance id */
   def readAll(index: AspenIndex, reader: ObjectReader)(using ExecutionContext): Future[Map[UUID, LeaseState]] =
-    val tree = new TieredKeyValueList(index.client,
-      new KVObjectRootManager(index.client, Keys.LeasesTree, index.root, readWith = Some(reader)))
+    val tree = index.tree(Keys.LeasesTree, Some(reader))
     val found = mutable.Map.empty[UUID, LeaseState]
     tree.foreach: (_, _, vs) =>
       val l = LeaseState.fromArray(vs.value.bytes)

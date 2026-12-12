@@ -3,11 +3,10 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.registries.NamespacedUUIDRegistry
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectReader, StopRetrying,
-  Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectReader, Transaction}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
-  ObjectRefcount, ObjectRevision}
+  ObjectRevision}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, IndexInUse, NoSuchIndex}
 
@@ -56,9 +55,6 @@ private[lucene] object IndexDeletion:
     private def settled(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
 
     private def retrying[T](attempt: Int => Future[T]): Future[T] = LeaseManager.retrying(client, options.ioTimeout)(attempt)
-
-    private def tree(index: AspenIndex, key: Key, reader: Option[ObjectReader]): TieredKeyValueList =
-      new TieredKeyValueList(client, new KVObjectRootManager(client, key, index.root, readWith = reader))
 
     /** The root's state, or `None` if it was freed */
     def readRoot(root: KeyValueObjectPointer): Future[Option[KeyValueObjectState]] =
@@ -208,11 +204,11 @@ private[lucene] object IndexDeletion:
       */
     private def freeTrees(index: AspenIndex): Future[Unit] =
       TreeKeys.foldLeft(Future.unit): (acc, key) =>
-        acc.flatMap(_ => retrying(_ => tree(index, key, None).deleteTree(None)))
+        acc.flatMap(_ => retrying(_ => index.tree(key).deleteTree(None)))
 
     private def values(index: AspenIndex, key: Key): Future[Vector[ValueState]] =
       val found = ArrayBuffer.empty[ValueState]
-      tree(index, key, Some(settled())).foreach: (_, _, vs) =>
+      index.tree(key, Some(settled())).foreach: (_, _, vs) =>
         found.synchronized(found += vs)
         Future.unit
       .map(_ => found.synchronized(found.toVector))
@@ -226,7 +222,7 @@ private[lucene] object IndexDeletion:
         acc.flatMap: _ =>
           retrying: _ =>
             val reader = settled()
-            Future.sequence(batch.map(p => refcountOf(p, reader).map(p -> _))).flatMap: found =>
+            Future.sequence(batch.map(p => Reclaimer.refcountOf(p, reader).map(p -> _))).flatMap: found =>
               val live = found.collect { case (p, Some(rc)) => (p, rc) }
               if live.isEmpty then
                 Future.unit
@@ -236,11 +232,6 @@ private[lucene] object IndexDeletion:
                   live.foreach((p, rc) => tx.setRefcount(p, rc, rc.update(0)))
                   tx.deferAllocationRelease()
                   Future.unit
-
-    /** The object's refcount, or `None` if it was freed */
-    private def refcountOf(p: ObjectPointer, reader: ObjectReader): Future[Option[ObjectRefcount]] =
-      reader.readMetadata(p).map(m => Some(m.refcount)).recover:
-        case i: InvalidObject if i.provesDeletion => None
 
     // ---- Root and registrations ----
 
@@ -259,7 +250,7 @@ private[lucene] object IndexDeletion:
 
       retryingOrVanished:
         for
-          rc <- root.fold(Future.successful(None))(refcountOf(_, settled()))
+          rc <- root.fold(Future.successful(None))(Reclaimer.refcountOf(_, settled()))
           obj <- objects.get(objectKey)
           nm <- names.get(nameKey).map(_.filter(v => NamespacedUUIDRegistry.decodeUUID(v.value) == uuid))
           _ <- if rc.isEmpty && obj.isEmpty && nm.isEmpty then Future.unit else
@@ -277,15 +268,7 @@ private[lucene] object IndexDeletion:
 
     /** `retrying` that also tries again after `Vanished`, within the same `ioTimeout` */
     private def retryingOrVanished(attempt: => Future[Unit]): Future[Unit] =
-      val deadline = options.ioTimeout.fromNow
-      var n = 0
-      client.retryStrategy.retryUntilSuccessful((e: Throwable) => e match
-        case Vanished => Future.unit
-        case other => StopRetrying.unlessCollision(other)
-      ):
-        n += 1
-        if n > 1 && deadline.isOverdue() then throw StopRetrying(new IOException(s"Timed out after ${options.ioTimeout}"))
-        attempt
+      LeaseManager.retryingUntil(client, options.ioTimeout.fromNow, s"after ${options.ioTimeout}", _ == Vanished)(_ => attempt)
 
   /** A registration removed by someone else between its read and the delete: nothing was staged */
   private object Vanished extends Exception("registration vanished") with scala.util.control.NoStackTrace

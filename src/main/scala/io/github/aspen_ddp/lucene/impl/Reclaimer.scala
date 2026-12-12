@@ -2,9 +2,9 @@ package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, KeyValueObjectState, ObjectReader, StopRetrying, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Key, ObjectRefcount, Value}
+import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Key, ObjectPointer, ObjectRefcount, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
 import scribe.Logging
@@ -38,7 +38,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
   private def settled(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
 
   private def tree(key: Key, reader: ObjectReader): TieredKeyValueList =
-    new TieredKeyValueList(client, new KVObjectRootManager(client, key, index.root, readWith = Some(reader)))
+    index.tree(key, Some(reader))
 
   private def writes(key: Key): TieredKeyValueList = tree(key, client.withReadTimeout(options.ioTimeout))
 
@@ -268,7 +268,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
           remainingChunks(entry.fileId, reader).flatMap: chunks =>
             val batch = chunks.take(options.reclaimBatch)
             val last = chunks.length <= options.reclaimBatch
-            Future.sequence(batch.map((_, vs) => refcountOf(DataObjectPointer(vs.value.bytes), reader))).flatMap: refcounts =>
+            Future.sequence(batch.map((_, vs) => Reclaimer.refcountOf(DataObjectPointer(vs.value.bytes), reader))).flatMap: refcounts =>
               fenced: tx =>
                 given Transaction = tx
                 batch.zip(refcounts).foreach:
@@ -293,11 +293,6 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       Future.unit
     ).map(_ => found.synchronized(found.toVector).sortWith((a, b) => ByteArrayKeyOrdering.compare(a._1, b._1) < 0))
 
-  /** The chunk's refcount, or `None` if it was freed already */
-  private def refcountOf(p: DataObjectPointer, reader: ObjectReader): Future[Option[ObjectRefcount]] =
-    reader.readMetadata(p).map(m => Some(m.refcount)).recover:
-      case i: InvalidObject if i.provesDeletion => None
-
 object Reclaimer:
   /** The name of the timer thread below, which outlives every directory (crash-only: nothing stops it) */
   val ThreadName = "lucene-aspen-reclaimer"
@@ -307,6 +302,11 @@ object Reclaimer:
     val t = new Thread(r, ThreadName)
     t.setDaemon(true)
     t
+
+  /** The object's refcount, or `None` if it was freed already */
+  private[impl] def refcountOf(p: ObjectPointer, reader: ObjectReader)(using ExecutionContext): Future[Option[ObjectRefcount]] =
+    reader.readMetadata(p).map(m => Some(m.refcount)).recover:
+      case i: InvalidObject if i.provesDeletion => None
 
   /** True iff the registration `key` cannot be a live open: its instance has no lease, its lease is expired at `now`
     * (by the lease's own expiry), or its sequence is below the lease's open floor

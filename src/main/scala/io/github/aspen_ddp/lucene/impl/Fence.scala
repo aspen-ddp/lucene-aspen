@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.impl
 
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.client.{AspenClient, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
@@ -37,8 +37,7 @@ object Fence extends Logging:
     val client = index.client
     val deadline = options.ioTimeout.fromNow
     val settled = client.settledReaderBy(deadline)
-    val locks = new TieredKeyValueList(client,
-      new KVObjectRootManager(client, Keys.LocksTree, index.root, readWith = Some(client.withReadTimeout(options.ioTimeout))))
+    val locks = index.tree(Keys.LocksTree, Some(client.withReadTimeout(options.ioTimeout)))
     val key = Keys.lockKey(lockName)
 
     // The revision each takeover sent by this call leaves the fence at if it commits. A fence at one of them is this

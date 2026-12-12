@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
-import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, Value}
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
@@ -24,7 +24,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
   private val client = index.client
 
   private def tree(key: Key, reader: ObjectReader): TieredKeyValueList =
-    new TieredKeyValueList(client, new KVObjectRootManager(client, key, index.root, readWith = Some(reader)))
+    index.tree(key, Some(reader))
 
   private def timed: ObjectReader = client.withReadTimeout(options.ioTimeout)
 

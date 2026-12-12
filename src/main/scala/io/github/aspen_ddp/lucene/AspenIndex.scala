@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, ObjectAllocator, ObjectAllocatorId,
-  PoolObjectAllocatorId, Transaction, TransactionAborted, TransactionOutcomeUnknown}
+  ObjectReader, PoolObjectAllocatorId, Transaction, TransactionAborted, TransactionOutcomeUnknown}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, TieredKeyValueList, TreeKind}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer, Value}
@@ -15,7 +15,9 @@ import scala.util.{Failure, Success}
 final class AspenIndex(val client: AspenClient, val name: String, val root: KeyValueObjectPointer,
                        val config: IndexConfigRecord):
 
-  private def tree(key: Key): TieredKeyValueList = new TieredKeyValueList(client, new KVObjectRootManager(client, key, root))
+  /** The tree under `key` of the root, reading through `reader` if given (else the client) */
+  private[lucene] def tree(key: Key, reader: Option[ObjectReader] = None): TieredKeyValueList =
+    new TieredKeyValueList(client, new KVObjectRootManager(client, key, root, readWith = reader))
 
   def files: TieredKeyValueList = tree(Keys.FilesTree)
   def chunks: TieredKeyValueList = tree(Keys.ChunksTree)
