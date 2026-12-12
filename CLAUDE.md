@@ -32,6 +32,8 @@ change. A part that is designed but not yet built is marked as planned there; ma
 
 ## Building and Testing
 - `sbt test`, or `sbt 'testOnly *TestName -- -z "test substring"'` for one test
+- `sbt conformance/test` runs Lucene's `BaseDirectoryTestCase` against `AspenDirectory` (subproject `conformance/`, a
+  JUnit suite run by Lucene's randomizedtesting in a forked JVM). `sbt test` does not include it
 - Tests run a whole Aspen system in memory with Aspen's fixtures (`IntegrationTestSuite`, `TestNetwork`), which come from
   its test jar
 

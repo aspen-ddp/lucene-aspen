@@ -8,7 +8,7 @@ where they and this document differ, this document and the code are current.
 **Status:** being built. A section or subsection describing the approved design
 (`docs/superpowers/specs/2026-12-11-lucene-aspen-design.md`) is marked *(planned)* until its part is built. Implemented
 so far: index creation and opening (Storage model, "Indexes"), locks and output, remote reading, deletion and reader
-leases.
+leases. `AspenDirectory` passes Lucene's `BaseDirectoryTestCase` (Operational requirements).
 
 ## What it is
 
@@ -212,7 +212,14 @@ naming the chunk; never as other data. The application reopens its `DirectoryRea
 
 ## Operational requirements
 
-*(Filled in as parts are implemented.)*
+- **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
+  10.6.1) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
+  chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:
+  `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
+  `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
+  refused are emulated). The suite overrides no test.
+
+*(Further requirements are filled in as parts are implemented.)*
 
 ## Open work
 
