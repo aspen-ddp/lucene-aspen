@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{FileState, NrtCheckpoint}
+import io.github.aspen_ddp.lucene.impl.{CheckpointTooLarge, FileState, NrtCheckpoint}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, SegmentInfos, StandardDirectoryReader}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{ByteBuffersDataOutput, ByteBuffersIndexOutput}
@@ -91,6 +91,11 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
           throw e
     try directory.publishCheckpoint(record)
     catch
+      case e: (WriterFenced | CheckpointTooLarge | IllegalStateException | IllegalArgumentException) =>
+        // Nothing was written, or it was overwritten by the writer that took over: the point is not the live record.
+        // (IllegalStateException includes AlreadyClosedException and a write.lock no longer held)
+        releaseQuietly(infos)
+        throw e
       case e: Throwable =>
         // The record may have committed: its point stays held until a later record commits, or the close
         val release = synchronized:

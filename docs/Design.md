@@ -287,7 +287,9 @@ small fenced transaction.
 - **The publisher's hold.** Before writing a point's record the publisher takes `IndexWriter.incRefDeleter` on it, and
   it releases the previously published point only once the newer record has committed. A publish that fails while
   writing the record may still have committed it (the outcome is unknown), so its point stays held too, until a later
-  record commits or the publisher closes; a failure before the record is written releases the new point at once. So
+  record commits or the publisher closes. A failure that proves nothing of this point is live releases it at once: one
+  before the record is written, `CheckpointTooLarge` (refused before any transaction), `WriterFenced` (the writer that
+  took over owns the record), or a `write.lock` no longer held or a closed directory. So
   the latest published checkpoint's files are never deleted while its writer lives, even if the application stops
   publishing while merges continue (as Lucene's replicator `PrimaryNode` holds its current point); files superseded
   since the last publish wait for the next one. Closing the publisher releases its hold; if the

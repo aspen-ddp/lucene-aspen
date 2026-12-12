@@ -20,7 +20,7 @@ final class Checkpoints(index: AspenIndex, table: FileTable, options: DirectoryO
   private val client = index.client
 
   /** Tests: overrides the metadata allocator's `maxObjectSize` as the bound on a record's size */
-  private[impl] var maxBytes: Option[Int] = None
+  private[lucene] var maxBytes: Option[Int] = None
 
   /** The object's pointer once known: the `nrt` key never changes while the index exists */
   @volatile private var pointer: Option[DataObjectPointer] = None
@@ -38,7 +38,7 @@ final class Checkpoints(index: AspenIndex, table: FileTable, options: DirectoryO
           found
 
   /** Makes `record` the index's checkpoint, under `fence`: fails `WriterFenced` if the holder was taken over, and
-    * `IOException` (before any transaction) if the record is larger than the metadata allocator allows. Collisions
+    * `CheckpointTooLarge` (before any transaction) if the record is larger than the metadata allocator allows. Collisions
     * are retried for `ioTimeout`; after an attempt of unknown outcome, the object holding exactly the bytes sent shows
     * that it committed
     */
@@ -47,7 +47,7 @@ final class Checkpoints(index: AspenIndex, table: FileTable, options: DirectoryO
     index.metadataAllocator.flatMap: alloc =>
       maxBytes.orElse(alloc.maxObjectSize) match
         case Some(limit) if bytes.length > limit =>
-          Future.failed(new IOException(
+          Future.failed(new CheckpointTooLarge(
             s"NRT checkpoint of index ${index.name} is ${bytes.length} bytes, over the limit of $limit"))
         case _ =>
           LeaseManager.retrying(client, options.ioTimeout): _ =>
@@ -87,3 +87,8 @@ final class Checkpoints(index: AspenIndex, table: FileTable, options: DirectoryO
             case e: IOException =>
               logger.warn(s"Ignoring the NRT checkpoint of index ${index.name}: $e")
               None
+
+/** A checkpoint record over the metadata allocator's object size: refused before any transaction, so nothing was
+  * written
+  */
+final class CheckpointTooLarge(msg: String) extends IOException(msg)

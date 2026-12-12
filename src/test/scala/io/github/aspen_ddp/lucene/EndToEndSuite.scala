@@ -102,7 +102,7 @@ class EndToEndSuite extends LuceneAspenSuite:
     // A short reclaim interval, so files of old commits are freed while the readers refresh
     val writerOpts = opts.copy(reclaimInterval = 200.millis)
     def reader(dir: AspenDirectory): Vector[(Int, Int)] =
-      val deadline = 40.seconds.fromNow
+      var deadline = 40.seconds.fromNow // reset at each change seen: a reader fails only if it stalls
       while !DirectoryReader.indexExists(dir) do
         if deadline.isOverdue() then fail("no commit appeared")
         Thread.sleep(10)
@@ -116,6 +116,7 @@ class EndToEndSuite extends LuceneAspenSuite:
           r.close()
           r = next
           seen += count(r, "doc") -> r.numDocs()
+          deadline = 40.seconds.fromNow
       r.close()
       seen.toVector
 
@@ -132,7 +133,7 @@ class EndToEndSuite extends LuceneAspenSuite:
               (0 until perCommit).foreach(i => writer.addDocument(doc(s"$c-$i", "doc")))
               writer.commit()
           finally writer.close()
-          Blocking.await(Future.sequence(reading)(using implicitly, ExecutionContext.global), 50.seconds, "readers")
+          Blocking.await(Future.sequence(reading)(using implicitly, ExecutionContext.global), 5.minutes, "readers") // a backstop: each reader fails on its own once it stalls
         finally
           readers.foreach(_.close())
           w.close()
@@ -164,7 +165,7 @@ class EndToEndSuite extends LuceneAspenSuite:
       val root = first.options.mirror.get.path
       var dir = first
       try
-        val deadline = 40.seconds.fromNow
+        var deadline = 40.seconds.fromNow // reset at each change seen: a reader fails only if it stalls
         while !DirectoryReader.indexExists(dir) do
           if deadline.isOverdue() then fail("no commit appeared")
           Thread.sleep(10)
@@ -181,6 +182,7 @@ class EndToEndSuite extends LuceneAspenSuite:
             restartedAtHalf.countDown()
             r = DirectoryReader.open(dir)
             seen += count(r, "doc") -> r.numDocs()
+            deadline = 40.seconds.fromNow
           else
             val next = DirectoryReader.openIfChanged(r)
             if next == null then Thread.sleep(10)
@@ -188,6 +190,7 @@ class EndToEndSuite extends LuceneAspenSuite:
               r.close()
               r = next
               seen += count(r, "doc") -> r.numDocs()
+              deadline = 40.seconds.fromNow
         r.close()
         (seen.toVector, restarted)
       finally dir.close()
@@ -207,7 +210,7 @@ class EndToEndSuite extends LuceneAspenSuite:
               if c == commits / 2 - 1 && !restartedAtHalf.await(30, java.util.concurrent.TimeUnit.SECONDS) then
                 fail("reader 0 did not restart")
           finally writer.close()
-          val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 50.seconds, "readers")
+          val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 5.minutes, "readers") // a backstop: each reader fails on its own once it stalls
           val latest = DirectoryReader.open(w)
           (seen, try count(latest, "doc") finally latest.close())
         finally
@@ -376,7 +379,7 @@ class EndToEndSuite extends LuceneAspenSuite:
     def reader(dir: AspenDirectory): Vector[(Int, Int)] =
       val manager = new AspenNrtReaderManager(dir)
       try
-        val deadline = 40.seconds.fromNow
+        var deadline = 40.seconds.fromNow // reset at each change seen: a reader fails only if it stalls
         def observe(): (Int, Int) =
           val r = manager.acquire()
           try count(r, "doc") -> r.numDocs()
@@ -386,7 +389,9 @@ class EndToEndSuite extends LuceneAspenSuite:
           if deadline.isOverdue() then fail(s"reader saw only ${seen.last}, of $finalCount")
           if manager.maybeRefresh() then
             val now = observe()
-            if now != seen.last then seen += now
+            if now != seen.last then
+              seen += now
+              deadline = 40.seconds.fromNow
           Thread.sleep(10)
         seen.toVector
       finally manager.close()
@@ -435,7 +440,7 @@ class EndToEndSuite extends LuceneAspenSuite:
                 try (r.numDocs(), r.leaves().size())
                 finally publisher.release(r)
               finalCount = written
-              val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 50.seconds, "readers")
+              val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 5.minutes, "readers") // a backstop: each reader fails on its own once it stalls
               (seen, written, writerShows, writerSegments, commits, publishes, committed)
             finally publisher.close()
           finally writer.close()

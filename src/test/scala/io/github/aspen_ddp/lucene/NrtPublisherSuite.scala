@@ -185,6 +185,27 @@ class NrtPublisherSuite extends LuceneAspenSuite:
           mergedAway.foreach(n => intercept[NoSuchFileException](dir.lookupEntries(Seq(n))))
     yield succeed
 
+  atest("a point whose publish certainly wrote nothing is released at once"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          (0 until 5).foreach(i => writer.addDocument(doc(s"a$i")))
+          publisher.publish()
+          val live = record(dir).files.map(_._1).toSet
+          (0 until 5).foreach(i => writer.addDocument(doc(s"b$i")))
+          // Refused before any transaction: nothing was written
+          dir.checkpointMaxBytes = Some(10)
+          intercept[impl.CheckpointTooLarge](publisher.publish())
+          dir.checkpointMaxBytes = None
+          record(dir).files.map(_._1).toSet should be (live)
+          // The failed point's own files (its new segment) are held by nothing once a merge replaces them
+          val failedOnly = dir.listAll().toSet -- live - "write.lock"
+          failedOnly should not be empty
+          writer.forceMerge(1)
+          (dir.listAll().toSet intersect failedOnly) should be (empty)
+    yield succeed
+
   atest("a fenced writer's publish fails WriterFenced"):
     for
       index <- newIndex()

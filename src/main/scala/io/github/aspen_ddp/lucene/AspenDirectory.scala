@@ -201,6 +201,10 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     await(checkpoints.publish(record, holder), "publishing the NRT checkpoint", 3)
     afterCheckpointPublished()
 
+  /** Tests: overrides the size limit of checkpoint records (`None`: the metadata allocator's) */
+  private[lucene] def checkpointMaxBytes_=(limit: Option[Int]): Unit = checkpoints.maxBytes = limit
+  private[lucene] def checkpointMaxBytes: Option[Int] = checkpoints.maxBytes
+
   /** The epoch of the held `write.lock`'s fence; `IllegalStateException` if it is not held */
   private[lucene] def writerEpoch: Long = heldFence().epoch
 
