@@ -1,0 +1,179 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.lucene.MirrorInUse
+import org.apache.lucene.store.{IOContext, IndexInput, MMapDirectory}
+
+import java.io.IOException
+import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
+import java.nio.file.{Files, NoSuchFileException, StandardCopyOption, StandardOpenOption}
+import java.util.UUID
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+import scala.util.control.NonFatal
+
+/** The mirror's on-disk subdirectory for one index: `<root>/<indexId>/`.
+  *
+  * Holds an OS lock (`mirror.lock`), a `manifest`, one complete file per file id (named by the id) and in-flight
+  * downloads (`<id>.<random>.tmp`). A file under its id name is always complete: it appears only by an atomic move of a
+  * fsynced temp. Reads go through an internal MMapDirectory.
+  *
+  * Thread-safe for isLocal, localIds, length, remove, openTemp, dropMismatched and openInput. A LocalTemp has a single
+  * writer.
+  */
+final class LocalStore private (
+    val dir: os.Path,
+    private val channel: FileChannel,
+    private val lock: FileLock,
+    private val mmap: MMapDirectory
+):
+  /** Tests inject local failures here; read at every LocalTemp.write */
+  @volatile private[lucene] var beforeTempWrite: () => Unit = () => ()
+
+  private def file(id: UUID): os.Path = dir / id.toString
+
+  private def io[A](what: String)(f: => A): A =
+    try f
+    catch
+      case e: IOException => throw e
+      case NonFatal(e) => throw new IOException(s"Mirror directory $dir: $what failed: $e", e)
+
+  def isLocal(id: UUID): Boolean = Files.isRegularFile(file(id).toNIO)
+
+  def localIds(): Set[UUID] =
+    io("list") {
+      Files.list(dir.toNIO).iterator().asScala.flatMap(p => LocalStore.parseId(p.getFileName.toString)).toSet
+    }
+
+  def length(id: UUID): Option[Long] =
+    try Some(Files.size(file(id).toNIO))
+    catch case _: NoSuchFileException => None
+
+  def openTemp(id: UUID): LocalTemp =
+    val path = dir / s"$id.${UUID.randomUUID()}.tmp"
+    io("create temp") {
+      new LocalTemp(this, id, path, FileChannel.open(path.toNIO, StandardOpenOption.CREATE_NEW,
+        StandardOpenOption.WRITE))
+    }
+
+  def remove(id: UUID): Unit =
+    io("remove") { Files.deleteIfExists(file(id).toNIO) }
+
+  /** Deletes ids present in `lengths` whose local size differs; returns them */
+  def dropMismatched(lengths: Map[UUID, Long]): Set[UUID] =
+    lengths.collect {
+      case (id, len) if length(id).exists(_ != len) =>
+        remove(id)
+        id
+    }.toSet
+
+  def openInput(id: UUID, context: IOContext): IndexInput = mmap.openInput(id.toString, context)
+
+  def close(): Unit =
+    try mmap.close()
+    catch case NonFatal(_) => ()
+    try lock.release()
+    catch case NonFatal(_) => ()
+    try channel.close()
+    catch case NonFatal(_) => ()
+
+  private[impl] def syncDir(): Unit = LocalStore.syncDir(dir)
+
+final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path, ch: FileChannel):
+  def write(b: Array[Byte], off: Int, len: Int): Unit =
+    store.beforeTempWrite()
+    try
+      val buf = java.nio.ByteBuffer.wrap(b, off, len)
+      while buf.hasRemaining do ch.write(buf)
+    catch
+      case e: IOException => throw e
+      case NonFatal(e) => throw new IOException(s"Writing $path failed: $e", e)
+
+  /** Makes the file visible under its id, durably. If the id already exists the temp is deleted instead. */
+  def commit(): Unit =
+    try
+      ch.force(true)
+      ch.close()
+      val target = store.dir / id.toString
+      if Files.exists(target.toNIO) then
+        Files.deleteIfExists(path.toNIO)
+      else
+        Files.move(path.toNIO, target.toNIO, StandardCopyOption.ATOMIC_MOVE)
+        store.syncDir()
+    catch
+      case e: IOException =>
+        abandon()
+        throw e
+      case NonFatal(e) =>
+        abandon()
+        throw new IOException(s"Committing $path failed: $e", e)
+
+  def abandon(): Unit =
+    try ch.close()
+    catch case NonFatal(_) => ()
+    try Files.deleteIfExists(path.toNIO)
+    catch case NonFatal(_) => ()
+
+object LocalStore:
+  private val LockName = "mirror.lock"
+  private val ManifestName = "manifest"
+
+  /** A file id from a complete-file name; anything else (temps, lock, manifest, strangers) is None */
+  private def parseId(name: String): Option[UUID] =
+    Try(UUID.fromString(name)).toOption.filter(_.toString == name)
+
+  private def syncDir(dir: os.Path): Unit =
+    val ch = FileChannel.open(dir.toNIO, StandardOpenOption.READ)
+    try ch.force(true)
+    finally ch.close()
+
+  def open(root: os.Path, indexId: UUID): LocalStore =
+    val dir = root / indexId.toString
+    def wrap[A](what: String)(f: => A): A =
+      try f
+      catch
+        case e: MirrorInUse => throw e
+        case NonFatal(e) => throw new IOException(s"Mirror directory $dir: $what failed: $e", e)
+
+    wrap("create") { os.makeDir.all(dir) }
+    val channel = wrap("open lock") {
+      FileChannel.open((dir / LockName).toNIO, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
+    }
+    var lock: FileLock = null
+    var mmap: MMapDirectory = null
+    try
+      lock =
+        try channel.tryLock()
+        catch case _: OverlappingFileLockException => null
+      if lock == null then
+        throw new MirrorInUse(dir.toString)
+
+      val manifest = dir / ManifestName
+      wrap("manifest") {
+        if os.exists(manifest) then
+          None
+        else
+          val tmp = dir / s"$ManifestName.${UUID.randomUUID()}.tmp"
+          val mc = FileChannel.open(tmp.toNIO, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
+          try
+            mc.write(java.nio.ByteBuffer.wrap(MirrorManifest(indexId).toArray))
+            mc.force(true)
+          finally mc.close()
+          Files.move(tmp.toNIO, manifest.toNIO, StandardCopyOption.ATOMIC_MOVE)
+          syncDir(dir)
+      }
+      val found = MirrorManifest.fromArray(wrap("read manifest") { os.read.bytes(manifest) })
+      if found.indexId != indexId then
+        throw new IOException(
+          s"Mirror directory $dir belongs to index ${found.indexId}, not index $indexId")
+
+      wrap("clean temps") {
+        os.list(dir).filter(_.last.endsWith(".tmp")).foreach(p => os.remove(p))
+      }
+      mmap = wrap("mmap") { new MMapDirectory(dir.toNIO) }
+      new LocalStore(dir, channel, lock, mmap)
+    catch
+      case e: Throwable =>
+        if mmap != null then Try(mmap.close())
+        if lock != null then Try(lock.release())
+        Try(channel.close())
+        throw e
