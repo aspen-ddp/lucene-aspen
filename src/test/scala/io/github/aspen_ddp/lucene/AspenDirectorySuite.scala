@@ -125,6 +125,14 @@ class AspenDirectorySuite extends LuceneAspenSuite:
           d1.close()
           l2.ensureValid()
           l2.close()
+          // In one directory: closing an old lock again must not free the name from the newer lock of it
+          val first = d2.obtainLock("write.lock")
+          first.close()
+          val second = d2.obtainLock("write.lock")
+          first.close()
+          intercept[LockObtainFailedException](d2.obtainLock("write.lock"))
+          second.ensureValid()
+          second.close()
         finally
           d1.close(); d2.close()
     yield succeed
@@ -210,3 +218,67 @@ class AspenDirectorySuite extends LuceneAspenSuite:
             stale.isInstanceOf[AlreadyClosedException]
         finally dir.close()
     yield res should be (Seq(true, true))
+
+  atest("createTempOutput takes the next name when one is taken"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          def tempName(n: Long) = org.apache.lucene.index.IndexFileNames.segmentFileName("p",
+            "s_" + java.lang.Long.toString(n, Character.MAX_RADIX), "tmp")
+          dir.createOutput(tempName(5), IOContext.DEFAULT).close()
+          dir.tempCounter.set(5)
+          val out = dir.createTempOutput("p", "s", IOContext.DEFAULT)
+          out.close()
+          (out.getName, tempName(6))
+        finally dir.close()
+    yield res._1 should be (res._2)
+
+  atest("fileLength and deleteFile of a missing file throw NoSuchFileException"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          (intercept[java.nio.file.NoSuchFileException](dir.fileLength("nope")),
+            intercept[java.nio.file.NoSuchFileException](dir.deleteFile("nope")))
+        finally dir.close()
+    yield succeed
+
+  atest("rename moves a file; a missing source and an existing destination fail"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          val out = dir.createOutput("a", IOContext.DEFAULT)
+          out.writeInt(42)
+          out.close()
+          dir.createOutput("taken", IOContext.DEFAULT).close()
+          dir.rename("a", "b")
+          val in = dir.openInput("b", IOContext.DEFAULT)
+          val value = try in.readInt() finally in.close()
+          intercept[java.nio.file.NoSuchFileException](dir.rename("a", "c"))
+          intercept[java.nio.file.FileAlreadyExistsException](dir.rename("b", "taken"))
+          (dir.listAll().toSeq, value)
+        finally dir.close()
+    yield res should be ((Seq("b", "taken"), 42))
+
+  atest("a close racing obtainLock releases the lock, and obtainLock throws AlreadyClosedException"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        val other = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          // The directory closes after the fence was taken and before the lock was recorded, so close() misses it
+          dir.afterLockObtained = () => dir.close()
+          intercept[AlreadyClosedException](dir.obtainLock("write.lock"))
+          // Released: another directory takes it at once, without waiting for the lease to expire
+          other.obtainLock("write.lock").close()
+          true
+        finally
+          dir.close(); other.close()
+    yield res should be (true)
+

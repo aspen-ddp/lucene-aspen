@@ -32,7 +32,8 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     * again
     */
   private val heldNames = ConcurrentHashMap.newKeySet[String]()
-  private val tempCounter = new AtomicLong(java.util.concurrent.ThreadLocalRandom.current().nextLong())
+  /** Numbers temporary outputs; tests set it to make a name collide */
+  private[lucene] val tempCounter = new AtomicLong(java.util.concurrent.ThreadLocalRandom.current().nextLong())
 
   private def fence: Option[FenceHolder] = writerFence.get()
 
@@ -99,6 +100,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         case e: Throwable =>
           heldNames.remove(name)
           throw e
+    afterLockObtained()
     val lock = new AspenLock(holder, index, leases, options, () => beforeLockRelease())
     // The first close frees the name; a later close of this lock must not free it from a newer lock of the name
     val forgotten = new AtomicBoolean(false)
@@ -144,6 +146,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name} on close: $e")
       try Blocking.await(leases.stop(), options.ioTimeout * 2, "stopping the lease")
       catch case NonFatal(e) => logger.warn(s"Could not stop the lease of ${index.name} on close: $e")
+
+  /** Tests: runs once a lock's fence is taken, before the directory records the lock (a test closes it there) */
+  @volatile private[lucene] var afterLockObtained: () => Unit = () => ()
 
   /** Tests: runs before each lock's release, so a test can make the release fail */
   @volatile private[lucene] var beforeLockRelease: () => Unit = () => ()
