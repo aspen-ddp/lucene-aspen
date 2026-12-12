@@ -173,8 +173,9 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;
   readers run no deletion policy). Before any commit is local, as on an index that was empty at `open` whose first
   commit (from another directory) is still downloading, it lists none: `DirectoryReader.indexExists` is false and
-  `DirectoryReader.open` fails `IndexNotFoundException` until that download completes. It lists the shown commit's names even once they are gone from the table; `openInput`
-  and `fileLength` of those names use the local file with no Aspen access. So a reader whose commit the writer deleted,
+  `DirectoryReader.open` fails `IndexNotFoundException` until that download completes. It lists the shown commit's
+  names even once they are gone from the table, and `openInput` and `fileLength` of those names use the local file
+  with no Aspen access. So a reader whose commit the writer deleted,
   while the next one downloads, keeps a valid and readable commit rather than failing `IndexNotFoundException`. Lucene's
   `DirectoryReader.openIfChanged` needs no change: it never sees a commit that is not fully local.
 - **Parsing a commit** reads only local files: `SegmentInfos.readCommit` runs on a view whose `openInput` fails for a
@@ -468,7 +469,8 @@ objects those name would not be freed.
   writer whose half-written file is deleted by the next writer's `IndexFileDeleter` and fully freed once its lease
   expired; and a mirror writer with three mirror readers refreshing while it commits, one of them restarted midway on
   the same mirror path (the writer waits for it there) and downloading nothing at reopen, all ending on the writer's
-  count. `MirrorDirectorySuite` covers the mirror's rules one by one. A crash is simulated by stopping the lease's renewal without removing it or its registrations.
+  count. `MirrorDirectorySuite` covers the mirror's rules one by one. A crash is simulated by stopping the lease's
+  renewal without removing it or its registrations.
 
 ## Open work
 
