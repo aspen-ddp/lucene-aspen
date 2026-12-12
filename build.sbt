@@ -23,9 +23,16 @@ lazy val root = (project in file(".")).
     ),
 
     Test / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-W", "10", "5"),
-    // Aspen's test fixtures: silences logging
-    Test / testOptions += Tests.Setup(cl => cl.loadClass("io.github.aspen_ddp.aspen.TestLoggingConfig$").getField("MODULE$").get(null)),
+    // Forked, so the JVM options below apply. Aspen's logging is silenced in the forked JVM by LuceneAspenSuite
+    Test / fork := true,
+    Test / testForkedParallel := true,
+    Test / javaOptions ++= quietJvm,
   )
+
+// JVM options that keep test output clean: Lucene's Vector API, and the JDK's warnings about zstd-jni's native library
+// and Scala's use of sun.misc.Unsafe (both from Aspen's dependencies). --sun-misc-unsafe-memory-access needs JDK 23+
+lazy val quietJvm = Seq("--add-modules=jdk.incubator.vector", "--enable-native-access=ALL-UNNAMED",
+  "--sun-misc-unsafe-memory-access=allow")
 
 // Lucene's own Directory contract tests (BaseDirectoryTestCase) against AspenDirectory. They run from a JUnit runner
 // (Lucene's randomizedtesting), in a forked JVM with assertions enabled, as LuceneTestCase requires
@@ -43,8 +50,6 @@ lazy val conformance = (project in file("conformance")).
     ),
 
     Test / fork := true,
-    // -ea as LuceneTestCase requires. The rest keep the output clean: Lucene's Vector API, and the JDK's warnings about
-    // Scala's use of sun.misc.Unsafe and zstd-jni's native library (both from Aspen's dependencies)
-    Test / javaOptions ++= Seq("-ea", "--add-modules=jdk.incubator.vector", "--enable-native-access=ALL-UNNAMED",
-      "--sun-misc-unsafe-memory-access=allow"),
+    // -ea as LuceneTestCase requires
+    Test / javaOptions ++= "-ea" +: quietJvm,
   )

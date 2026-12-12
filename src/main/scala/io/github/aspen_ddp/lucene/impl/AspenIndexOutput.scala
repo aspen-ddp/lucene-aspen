@@ -10,6 +10,7 @@ import java.io.IOException
 import java.util.zip.CRC32
 import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 
 /** Writes one file as a sequence of chunk objects. Bytes are buffered; a flush appends them to the current chunk and
   * starts a new chunk, as the allocation's initial content, in a transaction that also adds it to the file's entry.
@@ -19,20 +20,20 @@ import scala.concurrent.{ExecutionContext, Future}
   * Flushes are sequential, and block the calling thread (bounded by `ioTimeout`); once one fails the output is broken
   * and every further write, and `close`, throws `IOException`. See "Writing and committing" in docs/Design.md
   */
-final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable, index: AspenIndex,
+final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, index: AspenIndex,
                              fence: Option[FenceHolder], options: DirectoryOptions)
                             (using ExecutionContext)
   extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", name):
 
   private val client = index.client
-  private val chunkSize = initial.chunkSize
+  private val chunkSize = entry.chunkSize
   private val buffer = new Array[Byte](math.max(1, options.writeBufferSize))
   private val crc = new BufferedChecksum(new CRC32())
   private var buffered = 0
   private var written = 0L
 
   // Touched by the flush in flight only, and by the caller once a flush has been awaited
-  private var entry = initial
+  private var current = entry
   private var chunk: Option[DataObjectPointer] = None
   private var position: Option[AppendPosition] = None
   private var fill = 0
@@ -72,7 +73,7 @@ final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable,
       closed = true
       if broken then throw new IOException(s"Output $name is broken by an earlier failure; the file was not completed")
       flush()
-      guard(table.complete(name, initial.fileId, written, fence), 1, s"completing $name")
+      guard(table.complete(name, entry.fileId, written, fence), 1, s"completing $name")
 
   private def ensureOpen(): Unit =
     if closed then throw new IOException(s"Output $name is closed")
@@ -84,11 +85,14 @@ final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable,
       buffered = 0
       guard(writeOut(data, 0), data.length / chunkSize + 2, s"writing $name")
 
-  /** Waits for `f`, which is made of up to `ops` Aspen operations each bounded by `ioTimeout`. A failure breaks the output */
+  /** Waits for `f`, which is made of up to `ops` Aspen operations each bounded by `ioTimeout`. A failure breaks the
+    * output. When the wait times out, `f` keeps running in the background and may still change the chunk state above;
+    * that is harmless, since the output is broken and never reads that state again
+    */
   private def guard[T](f: => Future[T], ops: Int, what: String): T =
     try Blocking.await(Future.unit.flatMap(_ => f), options.ioTimeout * (2 * ops), what)
     catch
-      case e: Throwable =>
+      case NonFatal(e) =>
         broken = true
         throw e
 
@@ -103,13 +107,13 @@ final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable,
 
   /** Adds a chunk holding `data(off until off + n)` to the file: one transaction that allocates it and updates the entry */
   private def newChunk(data: Array[Byte], off: Int, n: Int): Future[Unit] =
-    val idx = entry.chunkCount
+    val idx = current.chunkCount
     val newLength = stored + n
     val settled = client.settledReaderBy(options.ioTimeout.fromNow)
     val content = java.util.Arrays.copyOfRange(data, off, off + n)
     LeaseManager.retrying(client, options.ioTimeout): attempt =>
       // An unknown outcome may have committed: the chunk key at this index says so. A failed attempt left nothing
-      val committed = if attempt > 1 then table.chunkPointer(entry.fileId, idx, settled) else Future.successful(None)
+      val committed = if attempt > 1 then table.chunkPointer(current.fileId, idx, settled) else Future.successful(None)
       committed.flatMap:
         case Some(ptr) => Future.successful(ptr)
         case None =>
@@ -118,10 +122,10 @@ final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable,
               given Transaction = tx
               for
                 ptr <- alloc.allocateDataObject(DataBuffer(content))
-                _ <- table.prepareAddChunk(name, entry.copy(length = newLength), ptr, fence)
+                _ <- table.prepareAddChunk(name, current.copy(length = newLength), ptr, fence)
               yield ptr)
     .map: ptr =>
-      entry = entry.copy(chunkCount = idx + 1, length = newLength)
+      current = current.copy(chunkCount = idx + 1, length = newLength)
       chunk = Some(ptr)
       position = None
       fill = n

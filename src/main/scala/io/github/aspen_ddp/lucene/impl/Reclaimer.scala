@@ -299,9 +299,12 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       case i: InvalidObject if i.provesDeletion => None
 
 object Reclaimer:
+  /** The name of the timer thread below, which outlives every directory (crash-only: nothing stops it) */
+  val ThreadName = "lucene-aspen-reclaimer"
+
   /** Fires the passes of every reclaimer of the process; the passes themselves run on their execution context */
   private lazy val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor: r =>
-    val t = new Thread(r, "lucene-aspen-reclaimer")
+    val t = new Thread(r, ThreadName)
     t.setDaemon(true)
     t
 

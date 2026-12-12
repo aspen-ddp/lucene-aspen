@@ -8,6 +8,7 @@ import io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId
 import io.github.aspen_ddp.aspen.common.ida.RandomAccessReedSolomon
 import io.github.aspen_ddp.aspen.server.host.StoreThreadPool
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig, NoSuchIndex}
+import io.github.aspen_ddp.lucene.impl.Reclaimer
 import org.apache.lucene.store.Directory
 import org.apache.lucene.tests.store.BaseDirectoryTestCase
 import org.apache.lucene.tests.util.QuickPatchThreadsFilter
@@ -100,4 +101,4 @@ object TestAspenDirectory:
 
 /** Threads that outlive the suite by design */
 class AspenThreadsFilter extends ThreadFilter:
-  override def reject(t: Thread): Boolean = t.getName == "lucene-aspen-reclaimer"
+  override def reject(t: Thread): Boolean = t.getName == Reclaimer.ThreadName

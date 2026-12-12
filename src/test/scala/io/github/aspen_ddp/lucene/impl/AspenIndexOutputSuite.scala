@@ -31,13 +31,13 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       parts <- Future.sequence(ptrs.map(p => client.readRange(p, 0, None).map(_.data.getByteArray)))
     yield (e, parts)
 
-  private def randomBytes2(n: Int): Array[Byte] =
+  private def randomBytes(n: Int): Array[Byte] =
     val b = new Array[Byte](n)
     new Random(n).nextBytes(b)
     b
 
   atest("bytes round-trip across several chunks"):
-    val bytes = randomBytes2(10000)
+    val bytes = randomBytes(10000)
     for
       index <- newIndex()
       t = new FileTable(index, opts)
@@ -56,15 +56,37 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       t = new FileTable(index, opts)
       out <- output(index, t, "a")
       _ <- blockingly:
-        writeAll(out, randomBytes2(10000))
+        writeAll(out, randomBytes(10000))
         out.close()
       (e, parts) <- chunksOf(t, "a")
     yield
       e.chunkCount should be (3)
       parts.map(_.length) should be (Vector(4096, 4096, 10000 - 8192))
 
+  /** Totals of whole chunks: no empty or short chunk follows the last full one, written in slices or in one write */
+  Seq(1, 2).foreach: n =>
+    atest(s"a total of exactly $n chunkSize bytes is $n full chunks"):
+      val bytes = randomBytes(n * 4096)
+      for
+        index <- newIndex()
+        t = new FileTable(index, opts)
+        sliced <- output(index, t, "sliced")
+        whole <- output(index, t, "whole")
+        _ <- blockingly:
+          writeAll(sliced, bytes)
+          sliced.close()
+          whole.writeBytes(bytes, 0, bytes.length)
+          whole.close()
+        (e1, p1) <- chunksOf(t, "sliced")
+        (e2, p2) <- chunksOf(t, "whole")
+      yield
+        Seq(e1, e2).map(e => (e.chunkCount, e.length, e.state)) should be (Seq.fill(2)((n, n * 4096L, FileState.Complete)))
+        Seq(p1, p2).map(_.map(_.length)) should be (Seq.fill(2)(Vector.fill(n)(4096)))
+        p1.flatten.toArray should be (bytes)
+        p2.flatten.toArray should be (bytes)
+
   atest("one write larger than the buffer and the chunk splits at both"):
-    val bytes = randomBytes2(9000)
+    val bytes = randomBytes(9000)
     for
       index <- newIndex()
       t = new FileTable(index, opts)
@@ -78,7 +100,7 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       parts.flatten.toArray should be (bytes)
 
   atest("getChecksum equals CRC32 of the bytes written"):
-    val bytes = randomBytes2(6000)
+    val bytes = randomBytes(6000)
     val expected = new CRC32()
     expected.update(bytes)
     for
@@ -98,7 +120,7 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       t = new FileTable(index, opts)
       out <- output(index, t, "a")
       pointer <- blockingly:
-        writeAll(out, randomBytes2(5000))
+        writeAll(out, randomBytes(5000))
         val p = out.getFilePointer
         out.close()
         out.close()
@@ -145,7 +167,7 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       _ <- Fence.obtain(index, "write.lock", lm2, opts)
       start = System.nanoTime()
       r <- blockingly:
-        val first = try { out.writeBytes(randomBytes2(2000), 0, 2000); None } catch case e: IOException => Some(e)
+        val first = try { out.writeBytes(randomBytes(2000), 0, 2000); None } catch case e: IOException => Some(e)
         val after = try { out.writeByte(1); None } catch case e: IOException => Some(e)
         val closing = try { out.close(); None } catch case e: IOException => Some(e)
         (first, after, closing)

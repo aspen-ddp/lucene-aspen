@@ -1,17 +1,16 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.*
+import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, AspenIndexOutput, AspenLock, Blocking, Fence, FenceHolder,
+  FileTable, LeaseManager, ReclaimReport, Reclaimer}
 import org.apache.lucene.index.IndexFileNames
 import org.apache.lucene.store.{AlreadyClosedException, Directory, IOContext, IndexInput, IndexOutput, Lock, LockObtainFailedException}
 import scribe.Logging
 
-import java.io.IOException
 import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.{Collections, Set as JSet}
 import scala.concurrent.ExecutionContext
-import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 
 /** A Lucene `Directory` over an `AspenIndex`. Every call blocks the calling thread, each bounded by
@@ -47,7 +46,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   override def listAll(): Array[String] =
     ensureOpen()
-    await(table.list(), "listing files", 2).map(_._1).sorted(using Ordering.fromLessThan[String](_.compareTo(_) < 0)).toArray
+    await(table.list(), "listing files", 2).map(_._1).sorted.toArray
 
   override def deleteFile(name: String): Unit =
     ensureOpen()

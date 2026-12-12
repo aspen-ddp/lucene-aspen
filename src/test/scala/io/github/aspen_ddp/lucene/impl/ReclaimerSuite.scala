@@ -1,8 +1,8 @@
 package io.github.aspen_ddp.lucene.impl
 
-import io.github.aspen_ddp.aspen.client.{InvalidObject, Transaction}
+import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, ObjectPointer}
+import io.github.aspen_ddp.aspen.common.objects.{Insert, ObjectPointer}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.lucene.{AspenIndex, BlockCache, DirectoryOptions, LeaseLost, LuceneAspenSuite, WriterFenced}
 import org.apache.lucene.store.IOContext
@@ -176,7 +176,7 @@ class ReclaimerSuite extends LuceneAspenSuite:
       s <- setup()
       entry <- write(s, "f", 10000)
       reader <- unrenewed(s.index)
-      in <- open(s, reader, "f")
+      _ <- open(s, reader, "f") // left open: the expired lease must not keep it
       _ <- s.table.delete("f", None)
       _ <- blockingly(Thread.sleep(1500))
       report <- s.reclaimer.runOnce()

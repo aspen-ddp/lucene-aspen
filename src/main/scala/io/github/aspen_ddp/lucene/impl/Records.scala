@@ -6,16 +6,12 @@ import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 import io.github.aspen_ddp.lucene.codec
 
-import java.nio.ByteBuffer
-import scala.concurrent.duration.*
 import java.util.UUID
+import scala.concurrent.duration.{DurationLong, FiniteDuration}
 
-private def uuidBytes(id: UUID): ByteString =
-  ByteString.copyFrom(ByteBuffer.allocate(16).putLong(id.getMostSignificantBits).putLong(id.getLeastSignificantBits).array())
+private def uuidBytes(id: UUID): ByteString = ByteString.copyFrom(Uuids.toArray(id))
 
-private def uuidFrom(bs: ByteString): UUID =
-  val bb = bs.asReadOnlyByteBuffer()
-  new UUID(bb.getLong(), bb.getLong())
+private def uuidFrom(bs: ByteString): UUID = Uuids.get(bs.asReadOnlyByteBuffer())
 
 private val FormatVersion = 1
 

@@ -6,7 +6,6 @@ import io.github.aspen_ddp.aspen.common.objects.Value
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LuceneAspenSuite, WriterFenced}
 import org.apache.lucene.store.LockObtainFailedException
 
-import java.util.UUID
 import scala.concurrent.Future
 import scala.concurrent.duration.*
 
@@ -108,7 +107,7 @@ class FenceSuite extends LuceneAspenSuite:
       b <- started(index)
       _ <- Fence.obtain(index, "write.lock", a, opts)
       _ <- a.stop()
-      h <- Fence.obtain(index, "write.lock", b, opts)
+      _ <- Fence.obtain(index, "write.lock", b, opts)
       st <- fence(index, "write.lock")
       _ <- b.stop()
     yield st should be (FenceState(2, b.instanceId, released = false))
@@ -138,7 +137,7 @@ class FenceSuite extends LuceneAspenSuite:
       index <- newIndex()
       a <- started(index)
       h1 <- Fence.obtain(index, "write.lock", a, opts)
-      h2 <- Fence.obtain(index, "other.lock", a, opts)
+      _ <- Fence.obtain(index, "other.lock", a, opts)
       l1 = new AspenLock(h1, index, a, opts)
       _ <- blockingly { l1.ensureValid(); l1.close(); l1.close() }
       f1 <- fence(index, "write.lock")

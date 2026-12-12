@@ -13,7 +13,7 @@ import scala.util.control.NonFatal
 
 /** The bytes `[offset, offset + length)` of chunk `chunk` of file `fileId`. A key names exact bytes, so inputs with
   * different block sizes, or of a `Writing` file opened before and after it grew (a shorter last block), never get
-  * each other's blocks. Blocks never span chunks
+  * each other's blocks. Blocks never span chunks.
   */
 final case class BlockKey(fileId: UUID, chunk: Int, offset: Int, length: Int)
 

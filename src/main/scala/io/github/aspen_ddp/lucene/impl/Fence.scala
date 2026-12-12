@@ -12,7 +12,6 @@ import scribe.Logging
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
-import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
 

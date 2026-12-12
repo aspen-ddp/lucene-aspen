@@ -8,7 +8,6 @@ import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlre
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
 
 import java.io.IOException
-import java.nio.ByteBuffer
 import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -151,7 +150,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
     val found = ArrayBuffer.empty[(Int, DataObjectPointer)]
     val (lo, hi) = (Keys.chunkKey(entry.fileId, 0), Keys.chunkKey(entry.fileId, entry.chunkCount))
     tree(Keys.ChunksTree, reader).foreachInRange(lo, hi, (_, k, vs) =>
-      val ix = ByteBuffer.wrap(k.bytes).getInt(16)
+      val ix = Keys.chunkIndexOf(k)
       found.synchronized(found += ix -> DataObjectPointer(vs.value.bytes))
       Future.unit
     ).flatMap: _ =>

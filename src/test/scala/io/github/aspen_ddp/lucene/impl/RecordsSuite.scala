@@ -65,6 +65,27 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     val id = UUID.randomUUID()
     Keys.parseReaderKey(Keys.readerKey(id, 99L)) shouldBe (id, 99L)
 
+  test("reader keys sort by instance, then by sequence; an instance's keys are contiguous"):
+    val a = new UUID(1L, 0L)
+    val b = new UUID(1L, 1L)
+    lt(Keys.readerKey(a, 1L), Keys.readerKey(a, 2L)) shouldBe true
+    lt(Keys.readerKey(a, 255L), Keys.readerKey(a, 256L)) shouldBe true
+    lt(Keys.readerKey(a, Long.MaxValue), Keys.readerKey(b, 0L)) shouldBe true
+
+  test("pending keys of one deletion time sort by file id"):
+    val t = HLCTimestamp(42)
+    lt(Keys.pendingKey(t, new UUID(0L, 1L)), Keys.pendingKey(t, new UUID(0L, 2L))) shouldBe true
+    lt(Keys.pendingKey(t, new UUID(Long.MaxValue, 0L)), Keys.pendingKey(HLCTimestamp(43), new UUID(0L, 0L))) shouldBe true
+
+  test("chunk keys give back their index"):
+    val id = UUID.randomUUID()
+    for i <- Seq(0, 1, 255, 256, Int.MaxValue) do Keys.chunkIndexOf(Keys.chunkKey(id, i)) shouldBe i
+
+  test("UUIDs pack to 16 bytes, most significant half first, and back"):
+    val id = new UUID(0x0102030405060708L, 0x090a0b0c0d0e0f10L)
+    Uuids.toArray(id).toSeq shouldBe (1 to 16).map(_.toByte)
+    Uuids.get(java.nio.ByteBuffer.wrap(Uuids.toArray(id))) shouldBe id
+
   test("IndexState maps to and from its proto enum"):
     for s <- IndexState.values do IndexState.fromProto(s.toProto) shouldBe s
 

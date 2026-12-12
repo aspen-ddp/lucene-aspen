@@ -27,18 +27,17 @@ index's metadata allocator. `AspenIndex.create` makes the name, the root and its
 taken name fails `IndexNameInUse` and no name resolves to nothing; `AspenIndex.open` fails `NoSuchIndex` for an unknown
 name and for an index whose state is `Deleting`.
 
-The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored
-record: `Active`, or `Deleting` while the index is being deleted)
-and one empty tiered key-value list (ordered by unsigned bytes, nodes on the metadata allocator) under each of the keys
-`files`, `chunks`, `pending`, `leases` and `locks`.
+The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored record:
+`Active`, or `Deleting` while the index is being deleted) and one empty tiered key-value list (ordered by unsigned
+bytes, nodes on the metadata allocator) under each of the keys `files`, `chunks`, `pending`, `leases` and `locks`.
 
 The configuration, fixed at creation, names a metadata allocator and a content allocator and a chunk size. The default
 chunk size is 8 MiB; the stored chunk size is the requested one capped at the content allocator's `maxObjectSize` (about
-10 MiB in Aspen by default, less when the pool's slice size is limited). The content allocator must be able to append and
-read byte ranges: its IDA must be Replication or RandomAccessReedSolomon, else creation fails `UnsupportedContentIda`
-(as it does when no positive chunk size fits). For a pool, or an allocation group with an exact-match IDA, this is checked
-at creation; for a group without a fixed IDA it is only discovered by the first append. Separate allocators let file
-metadata and file content live on different hosts or media.
+10 MiB in Aspen by default, less when the pool's slice size is limited). The content allocator must be able to append
+and read byte ranges: its IDA must be Replication or RandomAccessReedSolomon, else creation fails
+`UnsupportedContentIda` (as it does when no positive chunk size fits). For a pool, or an allocation group with an
+exact-match IDA, this is checked at creation; for a group without a fixed IDA it is only discovered by the first append.
+Separate allocators let file metadata and file content live on different hosts or media.
 
 ### Files and chunks
 
@@ -48,7 +47,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 |---|---|---|
 | root `config`, `state` | | allocators, chunk size; `Active`/`Deleting` |
 | locks | lock name | pointer to the lock's fence DataObject (epoch, owner instance, released) |
-| file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count, readers object pointer |
+| file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count, readers object |
 | chunk map | file id + chunk index | chunk pointer |
 | pending deletions | deletion HLC + file id | the deleted file entry, reclaim phase (`Pending`/`Freeing`) |
 | leases | instance id | holder, last-renewed HLC, open floor, the holder's `leaseExpiry` |
@@ -105,11 +104,11 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 - `AspenIndexInput.open` looks up the entry (reads bounded by `ioTimeout`), registers in the file's readers object
   (`LeaseManager.register`), then reads the chunk pointers of chunks `0 until chunkCount` of the entry it looked up.
   From then on the input reads only those chunks, so a later delete or rename does not affect it. A missing entry, or a
-  readers object already freed (the file was deleted and reclaimed), is `NoSuchFileException`; any other failure,
-  a timeout or an unavailable cluster included, is an `IOException`, so an outage never looks like a missing file. If
-  anything fails after the registration, it is released before the failure is thrown. The input's length is the entry's length as looked up, so a file still `Writing` is
-  readable up to the length its entry had committed then (appends to the current chunk do not update the entry, so
-  that may be less than the bytes appended).
+  readers object already freed (the file was deleted and reclaimed), is `NoSuchFileException`; any other failure, a
+  timeout or an unavailable cluster included, is an `IOException`, so an outage never looks like a missing file. If
+  anything fails after the registration, it is released before the failure is thrown. The input's length is the entry's
+  length as looked up, so a file still `Writing` is readable up to the length its entry had committed then (appends to
+  the current chunk do not update the entry, so that may be less than the bytes appended).
 - Files are read in blocks of `blockSize` (default 64 KiB) of one chunk: block `b` of chunk `c` is the chunk's bytes
   `[b * blockSize, (b + 1) * blockSize)`, the last block of a chunk short where it ends; no block spans chunks. A block
   is read with `readRange`; when one read needs several blocks of a chunk, those not cached are read with one
@@ -118,9 +117,9 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, offset in the chunk,
   length), weighted by block bytes. A key names exact bytes, so directories with different block sizes can share the
   cache, and the short last block an input of a `Writing` file read is never given to an input opened after the file
-  grew. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the
-  failure, so the next read retries. Written bytes never change and file ids are never reused, so blocks are never
-  invalidated, only evicted.
+  grew. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the failure,
+  so the next read retries. Written bytes never change and file ids are never reused, so blocks are never invalidated,
+  only evicted.
 - An input holds the bytes of its current block, so `readByte` and short reads copy from it without a cache lookup.
   A read of more than a block reads all its blocks at once through the cache. Reads block the caller, bounded by
   `ioTimeout`; every failure is an `IOException`.
@@ -128,8 +127,8 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   starts loading the `readAheadBlocks` (default 8) blocks after each block it loads, without waiting.
   `prefetch(offset, length)` starts loading the blocks covering the range that are not cached. `isLoaded` is unknown.
 - `clone()` and `slice()` share the master's file state and registration. Only the master's `close` unregisters (best
-  effort: a failure is logged, never thrown; a registration whose removal failed stays held, keeping the file, until
-  the instance's lease ends). A clone or slice that needs a block after the master closed throws `AlreadyClosedException`.
+  effort: a failure is logged, never thrown; a registration whose removal failed stays held, keeping the file, until the
+  instance's lease ends). A clone or slice that needs a block after the master closed throws `AlreadyClosedException`.
   The input implements `RandomAccessInput` (little-endian, positions relative to the input).
 - A read of a chunk that Aspen proves deleted (`InvalidObject`) is `LeaseLost` when the instance's lease may have
   been reclaimed (`LeaseManager.isLost`, or the registration was made under an earlier lease generation), otherwise an

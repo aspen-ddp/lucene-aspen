@@ -157,7 +157,7 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       chunksGone <- allGone(chunks)
       rootGone <- isGone(index.root)
       opened <- AspenIndex.open(client, testName).failed
-      stillRegistered <- client.getRegisteredId(AspenIndex.RegistryNamespace, testName)
+      _ <- client.getRegisteredId(AspenIndex.RegistryNamespace, testName)
       _ <- AspenIndex.delete(client, testName)
       gone <- allGone(objects)
       _ <- nameIsFree(testName)
