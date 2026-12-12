@@ -468,6 +468,37 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
           mirrorOf(d).sweep(seenBefore = Set.empty, listed = Set.empty) should be (empty)
           mirrorOf(d).store.isLocal(id.head) should be (true)
 
+  atest("local inputs, clones and slices report isLoaded as unknown; closing a clone keeps the file"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val d = mirrored(index, os.temp.dir())
+        withDirs(d):
+          val out = d.createOutput("view.bin", IOContext.DEFAULT)
+          out.writeBytes(Array[Byte](1, 2, 3, 4, 5, 6, 7, 8), 0, 8)
+          out.close()
+          val id = mirrorOf(d).store.localIds().head
+          val in = d.openInput("view.bin", IOContext.DEFAULT)
+          try
+            in shouldBe a [LocalIndexInput]
+            val clone = in.clone()
+            val slice = in.slice("s", 2, 4)
+            val sliceOfSlice = slice.slice("ss", 1, 2)
+            Seq(in, clone, slice, sliceOfSlice, slice.clone()).foreach(_.isLoaded().isPresent should be (false))
+            slice.readByte() should be (3.toByte)
+            sliceOfSlice.readByte() should be (4.toByte)
+            clone.seek(7)
+            clone.readByte() should be (8.toByte)
+            in.getFilePointer should be (0L)
+            // Only the master's close releases the open count: the deleted file stays while the master is open
+            clone.close()
+            slice.close()
+            d.deleteFile("view.bin")
+            mirrorOf(d).store.isLocal(id) should be (true)
+            in.readByte() should be (1.toByte)
+          finally in.close()
+          d.listAll()
+          mirrorOf(d).store.isLocal(id) should be (false)
+
   atest("deleteFile removes the local copy unless an input has it open"):
     newIndex().flatMap: index =>
       blockingly:

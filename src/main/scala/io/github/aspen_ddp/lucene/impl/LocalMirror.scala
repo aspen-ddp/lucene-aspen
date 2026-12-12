@@ -392,26 +392,19 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     override def close(): Unit = ()
     override def getPendingDeletions(): java.util.Set[String] = throw unsupported
 
-/** A master input over a local file. Its `close` releases the directory's count of open inputs for the file once.
-  * Clones and slices are the delegate's, and share its lifetime
+/** A local input of the mirror: it forwards to an `MMapDirectory` input, but reports `isLoaded` as unknown, as
+  * `BaseDirectoryTestCase` requires of a directory that is not an `MMapDirectory`. Clones and slices are views
   */
-final class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, onClose: () => Unit)
-  extends FilterIndexInput(desc, delegate):
-  private val released = new AtomicBoolean(false)
-
-  override def close(): Unit =
-    try delegate.close()
-    finally if released.compareAndSet(false, true) then onClose()
-
-  override def clone(): IndexInput = delegate.clone()
+sealed abstract class LocalInput(desc: String, delegate: IndexInput) extends FilterIndexInput(desc, delegate):
+  override def isLoaded(): Optional[java.lang.Boolean] = Optional.empty()
+  override def clone(): IndexInput = new LocalInputView(toString, delegate.clone())
   override def slice(sliceDescription: String, offset: Long, length: Long): IndexInput =
-    delegate.slice(sliceDescription, offset, length)
+    new LocalInputView(sliceDescription, delegate.slice(sliceDescription, offset, length))
   override def slice(sliceDescription: String, offset: Long, length: Long, context: IOContext): IndexInput =
-    delegate.slice(sliceDescription, offset, length, context)
+    new LocalInputView(sliceDescription, delegate.slice(sliceDescription, offset, length, context))
   override def randomAccessSlice(offset: Long, length: Long): RandomAccessInput = delegate.randomAccessSlice(offset, length)
   override def prefetch(offset: Long, length: Long): Unit = delegate.prefetch(offset, length)
   override def updateIOContext(context: IOContext): Unit = delegate.updateIOContext(context)
-  override def isLoaded(): Optional[java.lang.Boolean] = delegate.isLoaded()
   override def skipBytes(numBytes: Long): Unit = delegate.skipBytes(numBytes)
   override def readBytes(b: Array[Byte], offset: Int, len: Int, useBuffer: Boolean): Unit =
     delegate.readBytes(b, offset, len, useBuffer)
@@ -426,3 +419,17 @@ final class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, o
   override def readInts(dst: Array[Int], offset: Int, length: Int): Unit = delegate.readInts(dst, offset, length)
   override def readLongs(dst: Array[Long], offset: Int, length: Int): Unit = delegate.readLongs(dst, offset, length)
   override def readFloats(dst: Array[Float], offset: Int, length: Int): Unit = delegate.readFloats(dst, offset, length)
+
+/** A master input over a local file. Its `close` releases the directory's count of open inputs for the file once.
+  * Clones and slices share the delegate's lifetime and never touch the count
+  */
+final class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, onClose: () => Unit)
+  extends LocalInput(desc, delegate):
+  private val released = new AtomicBoolean(false)
+
+  override def close(): Unit =
+    try delegate.close()
+    finally if released.compareAndSet(false, true) then onClose()
+
+/** A clone or slice of a local input */
+final class LocalInputView private[impl] (desc: String, delegate: IndexInput) extends LocalInput(desc, delegate)

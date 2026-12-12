@@ -6,8 +6,7 @@ date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs
 where they and this document differ, this document and the code are current.
 
 **Status:** implemented, both reader modes (remote and local mirror). `AspenDirectory` passes Lucene's
-`BaseDirectoryTestCase` in remote mode; in mirror mode it passes all but the two `isLoaded` tests (Operational
-requirements).
+`BaseDirectoryTestCase` in both (Operational requirements).
 
 ## What it is
 
@@ -198,7 +197,9 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
   if the local open fails (logged), it is read remotely through `AspenIndexInput`, e.g. `pending_segments_N`, files of
   a commit not shown yet, or a file whose write-through failed. Open local inputs are counted per file id; the master
-  input's `close` releases its count, and clones and slices are the `MMapDirectory`'s own.
+  input's `close` releases its count, and closing a clone or slice changes nothing. A local input, its clones and its
+  slices are thin views over the `MMapDirectory`'s inputs that report `isLoaded` as unknown: `BaseDirectoryTestCase`
+  requires that of a directory that is not an `MMapDirectory`, and Lucene itself never uses the hint.
 - **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
   table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
@@ -453,10 +454,7 @@ objects those name would not be freed.
   `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
   refused are emulated). The suite overrides no test. `TestAspenMirrorDirectory` runs the same suite in mirror mode
-  (each test's mirror under its temporary path). It skips the same two tests and fails two more, `testIsLoaded` and
-  `testIsLoadedOnSlice`: they require `IndexInput.isLoaded()` to be unknown unless the directory is an
-  `MMapDirectory`, while a mirror's local inputs are `MMapDirectory` inputs and report whether their pages are resident
-  (which `isLoaded`'s javadoc allows).
+  (each test's mirror under its temporary path), and passes with the same two tests skipped.
 - **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
   `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
   writer commits; a reader open on an old commit that keeps searching correctly while merges delete its files, which
