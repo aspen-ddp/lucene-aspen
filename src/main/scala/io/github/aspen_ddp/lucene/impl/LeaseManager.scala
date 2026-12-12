@@ -112,6 +112,13 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
     deleteLease.recover:
       case e => logger.warn(s"Lease of $instanceId was not removed on stop, it will expire: $e")
 
+  /** Tests: stops renewing without deleting the lease or any registration, as a crash does, so the lease expires */
+  private[lucene] def stopRenewing(): Unit =
+    stopped = true
+    lock.synchronized:
+      scheduler.foreach(_.shutdownNow())
+      scheduler = None
+
   // ---- Leases ----
 
   private def leaseValue(): Value =

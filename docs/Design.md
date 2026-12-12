@@ -218,6 +218,13 @@ naming the chunk; never as other data. The application reopens its `DirectoryRea
   `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
   refused are emulated). The suite overrides no test.
+- **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
+  `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
+  writer commits; a reader open on an old commit that keeps searching correctly while merges delete its files, which
+  stay pinned until it closes and are then freed; a writer whose lease stopped renewing being taken over once the lease
+  expired, after which its commit (and any retry) fails and only the new writer's `segments_N` exists; and a crashed
+  writer whose half-written file is deleted by the next writer's `IndexFileDeleter` and fully freed once its lease
+  expired. A crash is simulated by stopping the lease's renewal without removing it or its registrations.
 
 *(Further requirements are filled in as parts are implemented.)*
 

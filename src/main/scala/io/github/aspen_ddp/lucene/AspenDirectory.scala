@@ -117,6 +117,14 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
       try Blocking.await(leases.stop(), options.ioTimeout * 2, "stopping the lease")
       catch case NonFatal(e) => logger.warn(s"Could not stop the lease of ${index.name} on close: $e")
 
+  /** Tests: stops renewing this instance's lease without removing it or its registrations, as a crash does */
+  private[lucene] def stopLeaseRenewal(): Unit = leases.stopRenewing()
+
+  /** Tests: runs one reclaim pass now, under the held `write.lock` */
+  private[lucene] def reclaimNow(): ReclaimReport =
+    val holder = fence.getOrElse(throw new IllegalStateException(s"${AspenDirectory.WriteLock} is not held"))
+    await(new Reclaimer(index, holder, options).runOnce(), "reclaiming", 4)
+
   override def toString: String = s"AspenDirectory(${index.name})"
 
 object AspenDirectory:
