@@ -248,10 +248,11 @@ class EndToEndSuite extends LuceneAspenSuite:
         out.writeBytes(Array.fill[Byte](10000)(7), 0, 10000)
         val in = crashed.openInput(orphan, IOContext.DEFAULT)
         in.readByte()
-        crashed.stopLeaseRenewal() // the output, the input, the writer and the directory are dropped unclosed
+        // Resolved before the crash, so the takeover's wait for the lease to expire starts only after them
         val entry = lookup(index, orphan)
         val chunks = chunkPointers(index, entry)
         val next = open(index, fast)
+        crashed.stopLeaseRenewal() // the output, the input, the writer and the directory are dropped unclosed
         try
           // The new writer takes over once the crashed lease expired; its IndexFileDeleter deletes the orphan
           val (w, refused) = takeOver(next, 20.seconds)
@@ -263,7 +264,8 @@ class EndToEndSuite extends LuceneAspenSuite:
             val reader = DirectoryReader.open(next)
             val docs = try reader.numDocs() finally reader.close()
             (refused > 0, orphanListed, report.filesPinned, pendingIds(index), gone(entry.readers),
-              chunks.nonEmpty, chunks.forall(gone), chunkKeys(index, entry.fileId), docs)
+              chunks.size, chunks.forall(gone), chunkKeys(index, entry.fileId), docs)
           finally w.close()
         finally next.close()
-    yield res should be ((true, false, 0, Set.empty, true, true, true, 0, 4))
+    // 10000 bytes through a 1024-byte buffer: 9216 flushed, in chunks of 4096, 4096 and 1024
+    yield res should be ((true, false, 0, Set.empty, true, 3, true, 0, 4))

@@ -77,6 +77,19 @@ class FenceSuite extends LuceneAspenSuite:
       lm.stopRenewing()
       lm
 
+  /** Completes once `lm`'s stored lease is expired by the clock: an obtain begun after it judges the lease expired
+    * (its own time is taken later), so no timing margin is needed
+    */
+  private def untilExpired(index: AspenIndex, lm: LeaseManager): Future[Unit] =
+    val deadline = 20.seconds.fromNow
+    def poll(): Future[Unit] =
+      LeaseManager.readAll(index, client).flatMap: all =>
+        val now = io.github.aspen_ddp.aspen.common.HLCTimestamp.now
+        if all.get(lm.instanceId).forall(l => LeaseManager.isExpired(l, now)) then Future.unit
+        else if deadline.isOverdue() then Future.failed(new AssertionError("the lease never expired"))
+        else blockingly(Thread.sleep(50)).flatMap(_ => poll())
+    poll()
+
   atest("takeover after the owner's lease expires; old ensureValid throws WriterFenced"):
     for
       index <- newIndex()
@@ -86,7 +99,7 @@ class FenceSuite extends LuceneAspenSuite:
       lockA = new AspenLock(h1, index, a, opts)
       _ <- blockingly(lockA.ensureValid())
       early <- Fence.obtain(index, "write.lock", b, opts).failed
-      _ <- Future(Thread.sleep(1300))(using scala.concurrent.ExecutionContext.global)
+      _ <- untilExpired(index, a)
       h2 <- Fence.obtain(index, "write.lock", b, opts)
       fenced <- blockingly(lockA.ensureValid()).failed
       lockB = new AspenLock(h2, index, b, opts)
@@ -124,7 +137,7 @@ class FenceSuite extends LuceneAspenSuite:
       a <- stalled(index)
       b <- started(index)
       stale <- Fence.obtain(index, "write.lock", a, opts)
-      _ <- Future(Thread.sleep(1300))(using scala.concurrent.ExecutionContext.global)
+      _ <- untilExpired(index, a)
       fresh <- Fence.obtain(index, "write.lock", b, opts)
       e <- guarded(index, stale, "x").failed
       _ <- guarded(index, fresh, "y")
