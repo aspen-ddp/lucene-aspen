@@ -46,6 +46,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   /** Tests: runs in `listAll` right after the table listing (so before the sweep), given the file ids it lists */
   @volatile private[lucene] var afterListing: Set[UUID] => Unit = _ => ()
 
+  /** Tests: the clock that times the back-off of a failed target */
+  @volatile private[lucene] var nanoTime: () => Long = () => System.nanoTime()
+
   /** Tests: files whose download began; 0 before start */
   private[lucene] def downloadsStarted: Long =
     val d = downloaderRef
@@ -81,8 +84,15 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private var running: Option[Target] = None
   /** The newest commit wanted while an older target runs: started when that one ends */
   private var wanted: Option[(String, Long, Map[String, FileEntry])] = None
+  /** The last target that failed, while its generation is the newest wanted: it is not started again before
+    * `retryAt` (by `nanoTime`)
+    */
+  private var failedTarget: Option[LocalMirror.Failed] = None
 
   def shown: Option[ShownCommit] = shownCommit
+
+  /** Tests: whether a target is downloading */
+  private[lucene] def downloading: Boolean = state.synchronized(running.isDefined)
 
   private def list(): Vector[(String, FileEntry)] =
     Blocking.await(table.list(), options.ioTimeout * 2, s"listing files of ${index.name}")
@@ -268,6 +278,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val (start, cancel) = state.synchronized:
       running match
         case Some(t) if t.generation >= generation => (None, None)
+        case None if failedTarget.exists(f => f.generation == generation && nanoTime() - f.retryAt < 0) =>
+          (None, None)
         case Some(t) =>
           val changed = !wanted.exists(_._2 >= generation)
           if changed then wanted = Some((name, generation, listing))
@@ -307,22 +319,34 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val done =
       sync(name, generation, listing, target.call)
     done.onComplete: result =>
+      val (next, retryIn) = state.synchronized:
+        running = None
+        val retryIn = result match
+          case Failure(_: Cancelled) => None
+          case Failure(_) =>
+            // Backed off, so a target that keeps failing (a full disk, say) is not retried at every listAll
+            val failures = failedTarget.filter(_.generation == generation).fold(1)(_.failures + 1)
+            val delay = LocalMirror.retryDelay(failures)
+            failedTarget = Some(LocalMirror.Failed(generation, failures, nanoTime() + delay.toNanos))
+            Some(delay)
+          case Success(c) =>
+            if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+            None
+        if failedTarget.exists(_.generation <= generationOf(shownCommit)) then failedTarget = None
+        val n = wanted.filter(w => !closed.get() && w._2 > generationOf(shownCommit))
+        wanted = None
+        (n.map((name, g, l) =>
+          val t = new Target(g)
+          running = Some(t)
+          (name, t, l)), retryIn)
       result match
-        case Success(_) => ()
         case Failure(_: Cancelled) =>
           logger.debug(s"Mirror of ${index.name}: the download of $name was cancelled for a newer commit")
         case Failure(e) =>
-          logger.warn(s"Mirror of ${index.name}: the download of $name failed, it stays hidden: $e")
-      val next = state.synchronized:
-        running = None
-        result.foreach: c =>
-          if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
-        val n = wanted.filter(w => !closed.get() && w._2 > generationOf(shownCommit))
-        wanted = None
-        n.map((name, g, l) =>
-          val t = new Target(g)
-          running = Some(t)
-          (name, t, l))
+          retryIn.foreach: delay =>
+            logger.warn(s"Mirror of ${index.name}: the download of $name failed, it stays hidden and is retried in " +
+              s"$delay at the earliest: $e")
+        case Success(_) => ()
       next.foreach((n, t, l) => runTarget(n, t, l))
 
   /** A local input for `name` (`Right`), or the entry to read it remotely by (`Left`). Not `locked`: a name of the
@@ -403,6 +427,18 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     override def obtainLock(name: String): Lock = throw unsupported
     override def close(): Unit = ()
     override def getPendingDeletions(): java.util.Set[String] = throw unsupported
+
+object LocalMirror:
+  /** A target of `generation` that failed `failures` times in a row; not started again before `retryAt` */
+  private final case class Failed(generation: Long, failures: Int, retryAt: Long)
+
+  private val FirstRetryDelay = scala.concurrent.duration.FiniteDuration(1, java.util.concurrent.TimeUnit.SECONDS)
+  private val MaxRetryDelay = scala.concurrent.duration.FiniteDuration(60, java.util.concurrent.TimeUnit.SECONDS)
+
+  /** The wait before retrying a target that failed `failures` times in a row: 1 s, doubling, at most 60 s */
+  private[lucene] def retryDelay(failures: Int): scala.concurrent.duration.FiniteDuration =
+    if failures >= 7 then MaxRetryDelay
+    else (FirstRetryDelay * (1L << (failures - 1))).min(MaxRetryDelay)
 
 /** A local input of the mirror: it forwards to an `MMapDirectory` input, but reports `isLoaded` as unknown, as
   * `BaseDirectoryTestCase` requires of a directory that is not an `MMapDirectory`. Clones and slices are views. Over a

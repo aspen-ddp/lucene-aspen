@@ -350,7 +350,7 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               mirrorOf(d).beforeTempWrite = () => throw new IOException("disk full (injected)")
               commit(w, "b", 4)
               d.listAll()
-              // The failed target is dropped; every listAll retries and fails again while the hook is set
+              // The failed target is dropped; listAll retries it, after a back-off, and fails again while the hook is set
               Thread.sleep(500)
               segmentsIn(d.listAll()) should be (Set(shownName))
               val reader = DirectoryReader.open(d)
@@ -364,6 +364,56 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               try after.numDocs should be (7)
               finally after.close()
           finally w.close()
+
+  atest("a failing target is retried only after a back-off that doubles; a newer commit is tried at once"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            withDirs(d):
+              val m = mirrorOf(d)
+              val n = generation(d)
+              @volatile var now = 0L
+              m.nanoTime = () => now
+              m.beforeTempWrite = () => throw new IOException("disk full (injected)")
+              commit(w, "b", 4)
+              // Whether a listAll started a download; waits for it to fail
+              def tries(): Boolean =
+                val before = m.downloadsStarted
+                d.listAll()
+                eventually { m.downloading should be (false) }
+                m.downloadsStarted > before
+              tries() should be (true)
+              tries() should be (false)
+              now = 999.millis.toNanos
+              tries() should be (false)
+              now = 1.second.toNanos
+              tries() should be (true)
+              // The second failure waits twice as long
+              now = 2900.millis.toNanos
+              tries() should be (false)
+              now = 3.seconds.toNanos
+              tries() should be (true)
+              commit(w, "c", 1)
+              tries() should be (true)
+              generation(d) should be (n)
+              m.beforeTempWrite = () => ()
+              now += 1.second.toNanos
+              eventually:
+                d.listAll()
+                generation(d) should be > (n)
+              val after = DirectoryReader.open(d)
+              try after.numDocs should be (8)
+              finally after.close()
+          finally w.close()
+
+  test("the back-off of a failing target is 1 s, doubling, at most 60 s"):
+    (1 to 9).map(impl.LocalMirror.retryDelay) should be (Seq(1, 2, 4, 8, 16, 32, 60, 60, 60).map(_.seconds))
 
   atest("concurrent listAll starts one download per file"):
     newIndex().flatMap: index =>
