@@ -86,3 +86,18 @@ message NamedFile {
   string name = 1;
   FileEntry entry = 2;
 }
+
+// The log's anchor: one value under logStateKey(name) in the logs tree
+message LogStateRecord {
+  uint32 format_version = 1;
+  string history_id = 2;          // names this log's history; a new one starts a different history
+  uint64 start_segment = 3;       // the first position still held: segment number ...
+  uint32 start_offset = 4;        // ... and offset from the segment object's first byte
+}
+
+// The first bytes of every log segment object
+message LogSegmentHeaderRecord {
+  uint32 format_version = 1;
+  string history_id = 2;
+  uint64 segment = 3;
+}

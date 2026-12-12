@@ -4,6 +4,7 @@ import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.Key
 
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.UUID
 
 /** UUIDs as 16 big-endian bytes, most significant half first, as in every key and record that holds one */
@@ -22,6 +23,8 @@ object Keys:
   val RootState: Key = Key("state")
   /** The pointer of the NRT checkpoint object, inserted by the first publish and never changed */
   val RootNrt: Key = Key("nrt")
+  /** The tree of logs: per log, a state key and its segment keys */
+  val RootLogs: Key = Key("logs")
   val FilesTree: Key = Key("files")
   val ChunksTree: Key = Key("chunks")
   val PendingTree: Key = Key("pending")
@@ -61,3 +64,24 @@ object Keys:
   def parseReaderKey(k: Key): (UUID, Long) =
     val bb = ByteBuffer.wrap(k.bytes)
     (Uuids.get(bb), bb.getLong())
+
+  private def logNameBytes(name: String): Array[Byte] = name.getBytes(StandardCharsets.UTF_8)
+
+  /** A log's state key: the name, then 0x00, which sorts before its segment keys */
+  def logStateKey(name: String): Key = Key(logNameBytes(name) :+ 0x00.toByte)
+
+  /** A log segment key: the name, 0x01, then the segment number (big-endian, so keys sort by segment) */
+  def logSegmentKey(name: String, segment: Long): Key =
+    val n = logNameBytes(name)
+    Key(ByteBuffer.allocate(n.length + 1 + java.lang.Long.BYTES).put(n).put(0x01.toByte).putLong(segment).array())
+
+  /** All segment keys of the log: start inclusive, end exclusive (the name, then 0x02) */
+  def logSegmentRange(name: String): (Key, Key) =
+    (logSegmentKey(name, 0), Key(logNameBytes(name) :+ 0x02.toByte))
+
+  def segmentNumberOf(k: Key): Long = ByteBuffer.wrap(k.bytes).getLong(k.bytes.length - java.lang.Long.BYTES)
+
+  /** A log name is a key prefix: it must not be empty or hold a character that could pass for the separator bytes */
+  def requireLogName(name: String): Unit =
+    require(name.nonEmpty, "A log name must not be empty")
+    require(name.forall(_ >= 0x20), s"A log name must not hold control characters: $name")

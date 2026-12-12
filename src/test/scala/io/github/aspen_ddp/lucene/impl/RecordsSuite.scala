@@ -10,6 +10,8 @@ import org.scalatest.matchers.should.Matchers
 import io.github.aspen_ddp.lucene.codec
 import com.google.protobuf.ByteString
 
+import io.github.aspen_ddp.lucene.LogPosition
+
 import java.io.IOException
 import java.util.UUID
 
@@ -144,3 +146,33 @@ class RecordsSuite extends AnyFunSuite with Matchers:
       () => DirectoryOptions(ioTimeout = -1.second))
     bad.foreach(make => an [IllegalArgumentException] should be thrownBy make())
     DirectoryOptions(leaseRenewInterval = 1.milli, leaseExpiry = 2.millis, readAheadBlocks = 0).leaseExpiry shouldBe 2.millis
+
+  test("LogState and LogSegmentHeader round-trip"):
+    val s = LogState("uuid-1", LogPosition(7, 4096))
+    LogState.fromArray(s.toArray) shouldBe s
+    val h = LogSegmentHeader("uuid-1", 7)
+    LogSegmentHeader.fromArray(h.toArray) shouldBe h
+
+  test("log records of an unknown format version are refused"):
+    val bad = codec.LogStateRecord(2, "h", 0, 0).toByteArray
+    an[IOException] should be thrownBy LogState.fromArray(bad)
+    val badHeader = codec.LogSegmentHeaderRecord(2, "h", 0).toByteArray
+    an[IOException] should be thrownBy LogSegmentHeader.fromArray(badHeader)
+
+  test("a log's state key sorts before its segment keys, segments sort by number, and the range holds only them"):
+    lt(Keys.logStateKey("translog"), Keys.logSegmentKey("translog", 0)) shouldBe true
+    lt(Keys.logSegmentKey("translog", 1), Keys.logSegmentKey("translog", 256)) shouldBe true
+    val (lo, hi) = Keys.logSegmentRange("translog")
+    lt(Keys.logStateKey("translog"), lo) shouldBe true
+    lt(Keys.logSegmentKey("translog", Long.MaxValue), hi) shouldBe true
+    lt(hi, Keys.logStateKey("translog2")) shouldBe true
+    Keys.segmentNumberOf(Keys.logSegmentKey("translog", 300)) shouldBe 300L
+
+  test("log names must be non-empty and free of control characters"):
+    an[IllegalArgumentException] should be thrownBy Keys.requireLogName("")
+    an[IllegalArgumentException] should be thrownBy Keys.requireLogName("a\u0001b")
+    Keys.requireLogName("translog")
+
+  test("LogPosition orders by segment, then offset"):
+    val ps = List(LogPosition(1, 5), LogPosition(0, 9), LogPosition(1, 0))
+    ps.sorted shouldBe List(LogPosition(0, 9), LogPosition(1, 0), LogPosition(1, 5))

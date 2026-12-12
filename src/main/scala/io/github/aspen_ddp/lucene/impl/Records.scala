@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString
 import io.github.aspen_ddp.aspen.client.ObjectAllocatorId
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
-import io.github.aspen_ddp.lucene.codec
+import io.github.aspen_ddp.lucene.{LogPosition, codec}
 
 import java.util.UUID
 import scala.concurrent.duration.{DurationLong, FiniteDuration}
@@ -167,3 +167,24 @@ object NrtCheckpoint:
     checkVersion(m.formatVersion, "NrtCheckpoint")
     NrtCheckpoint(m.epoch, m.version, m.baseGeneration, m.generation, m.segmentInfos.toByteArray,
       m.files.map(f => f.name -> FileEntry.fromMessage(f.getEntry)).toVector)
+
+/** The anchor of a log: its history, and the first position still held */
+final case class LogState(historyId: String, start: LogPosition):
+  def toArray: Array[Byte] =
+    codec.LogStateRecord(FormatVersion, historyId, start.segment, start.offset).toByteArray
+
+object LogState:
+  def fromArray(arr: Array[Byte]): LogState =
+    val m = codec.LogStateRecord.parseFrom(arr)
+    checkVersion(m.formatVersion, "LogStateRecord")
+    LogState(m.historyId, LogPosition(m.startSegment, m.startOffset))
+
+/** The header at the start of every log segment object */
+final case class LogSegmentHeader(historyId: String, segment: Long):
+  def toArray: Array[Byte] = codec.LogSegmentHeaderRecord(FormatVersion, historyId, segment).toByteArray
+
+object LogSegmentHeader:
+  def fromArray(arr: Array[Byte]): LogSegmentHeader =
+    val m = codec.LogSegmentHeaderRecord.parseFrom(arr)
+    checkVersion(m.formatVersion, "LogSegmentHeaderRecord")
+    LogSegmentHeader(m.historyId, m.segment)
