@@ -83,8 +83,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   override def fileLength(name: String): Long =
     ensureOpen()
-    await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)), s"looking up $name")
-      .getOrElse(throw new NoSuchFileException(name)).length
+    mirror.flatMap(_.fileLength(name, locked)).getOrElse:
+      await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)), s"looking up $name")
+        .getOrElse(throw new NoSuchFileException(name)).length
 
   override def createOutput(name: String, context: IOContext): IndexOutput =
     ensureOpen()

@@ -22,8 +22,8 @@ import scala.util.{Failure, Success}
   */
 final case class ShownCommit(segmentsName: String, generation: Long, files: Map[String, UUID])
 
-/** A file the parse view would have to download while only local files may be read */
-private[impl] final class NotLocal(name: String) extends IOException(s"$name is not local")
+/** A file the parse view needs that is not local yet */
+private[impl] final class NotLocal(val name: String, val entry: FileEntry) extends IOException(s"$name is not local")
 
 /** The local mirror of an `AspenDirectory` in mirror mode: which commit the directory shows, the blocking sync at
   * open, background downloads of the newest commit (one target at a time), and local inputs. See "Local mirror mode"
@@ -100,17 +100,32 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   private def generationOf(c: Option[ShownCommit]): Long = c.fold(-1L)(_.generation)
 
-  /** Parses commit `name` through a view of `listing`. `localOnly`: fails `NotLocal` instead of downloading. A name
-    * of the commit missing from the listing is `NoSuchFileException`
+  /** Parses commit `name` through a view of `listing` that reads local files only: fails `NotLocal` for the first file
+    * it needs that is not local. A name of the commit missing from the listing is `NoSuchFileException`
     */
-  private def parse(name: String, generation: Long, listing: Map[String, FileEntry], localOnly: Boolean): ShownCommit =
+  private def parse(name: String, generation: Long, listing: Map[String, FileEntry]): ShownCommit =
     val segments = listing.getOrElse(name, throw new NoSuchFileException(name))
     val names = parsed.getIfPresent(segments.fileId).getOrElse:
-      val files = SegmentInfos.readCommit(new ParseView(listing, localOnly), name).files(true).asScala.toVector
+      val files = SegmentInfos.readCommit(new ParseView(listing), name).files(true).asScala.toVector
       parsed.put(segments.fileId, files)
       files
     val ids = names.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n)).fileId).toMap
     ShownCommit(name, generation, ids)
+
+  /** Makes commit `name` local through `download`, asynchronously: parses it from local files, downloads each file the
+    * parse lacks (`segments_N`, then its `.si` files one by one) and parses again, then downloads all its files. No
+    * thread waits on a future, so it cannot starve a bounded pool. A file still not local after its download fails it
+    */
+  private def sync(name: String, generation: Long, listing: Map[String, FileEntry],
+                   download: Seq[(String, FileEntry)] => Future[Unit],
+                   lastMissing: Option[String] = None): Future[ShownCommit] =
+    Future(blocking(parse(name, generation, listing))).transformWith:
+      case Success(c) => download(entries(c, listing)).map(_ => c)
+      case Failure(n: NotLocal) if lastMissing.contains(n.name) =>
+        Future.failed(new IOException(s"${n.name} of ${index.name} is still not local after its download"))
+      case Failure(n: NotLocal) =>
+        download(Seq(n.name -> n.entry)).flatMap(_ => sync(name, generation, listing, download, Some(n.name)))
+      case Failure(e) => Future.failed(e)
 
   private def entries(c: ShownCommit, listing: Map[String, FileEntry]): Seq[(String, FileEntry)] =
     c.files.keys.toSeq.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n)))
@@ -137,8 +152,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         case Some((name, generation)) =>
           val map = listing.toMap
           try
-            val c = parse(name, generation, map, localOnly = false)
-            waitFor(d.ensureLocal(entries(c, map)), s"downloading $name of ${index.name}")
+            // On the caller's thread: the downloads run on the pool, and no pool thread waits on them
+            val c = waitFor(sync(name, generation, map, d.ensureLocal), s"downloading $name of ${index.name}")
             state.synchronized { shownCommit = Some(c) }
             done = true
           catch
@@ -171,7 +186,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   private def completeLocally(name: String, generation: Long, listing: Map[String, FileEntry]): Option[ShownCommit] =
     try
-      val c = parse(name, generation, listing, localOnly = true)
+      val c = parse(name, generation, listing)
       if c.files.values.forall(store.isLocal) then Some(c) else None
     catch
       case _: NotLocal | _: NoSuchFileException => None
@@ -220,8 +235,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private def runTarget(name: String, target: Target, listing: Map[String, FileEntry]): Unit =
     val generation = target.generation
     val done =
-      Future(blocking(parse(name, generation, listing, localOnly = false))).flatMap: c =>
-        target.call(entries(c, listing)).map(_ => c)
+      sync(name, generation, listing, target.call)
     done.onComplete: result =>
       result match
         case Success(_) => ()
@@ -272,6 +286,11 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private def release(id: UUID): Unit =
     opens.computeIfPresent(id, (_, n) => if n <= 1 then null else n - 1)
 
+  /** The local length of `name` if, not `locked`, it is a name of the shown commit; `None` to look it up as usual */
+  def fileLength(name: String, locked: Boolean): Option[Long] =
+    if locked then None
+    else shownCommit.flatMap(_.files.get(name)).flatMap(store.length)
+
   /** After `deleteFile`: removes the local copy unless an input has it open or the shown commit uses it (the sweep
     * removes those later)
     */
@@ -288,15 +307,13 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       val s = storeRef
       if s != null then s.close()
 
-  /** The directory `SegmentInfos.readCommit` parses a commit through: `openInput` makes the file local (downloading
-    * it, unless `localOnly`) and opens the local copy. Nothing else is supported
+  /** The directory `SegmentInfos.readCommit` parses a commit through: `openInput` opens the local copy of a file of
+    * `listing`, and fails `NotLocal` if there is none. Nothing else is supported
     */
-  private final class ParseView(listing: Map[String, FileEntry], localOnly: Boolean) extends Directory:
+  private final class ParseView(listing: Map[String, FileEntry]) extends Directory:
     override def openInput(name: String, context: IOContext): IndexInput =
       val entry = listing.getOrElse(name, throw new NoSuchFileException(name))
-      if !store.isLocal(entry.fileId) then
-        if localOnly then throw new NotLocal(name)
-        waitFor(downloader.ensureLocal(Seq(name -> entry)), s"downloading $name of ${index.name}")
+      if !store.isLocal(entry.fileId) then throw new NotLocal(name, entry)
       store.openInput(entry.fileId, context)
 
     private def unsupported = new UnsupportedOperationException("the mirror's parse view only opens inputs")

@@ -149,6 +149,7 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               commit(w, "b", 4)
               r.listAll() should not contain (shownName)
               d.listAll() should contain (shownName)
+              d.fileLength(shownName) should be (os.size(root / index.id.toString / mirrorOf(d).shown.get.files(shownName).toString))
               val reader = DirectoryReader.open(d)
               try
                 reader.numDocs should be (3)
@@ -394,3 +395,27 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
                 mirrorOf(d).downloadsStarted - atOpen should be (added.size.toLong)
               finally gate.open()
           finally w.close()
+
+  atest("a mirror on a one-thread pool downloads and shows a new commit"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(1)
+        try
+          val r = remote(index)
+          withDirs(r):
+            val w = new IndexWriter(r, config())
+            try
+              commit(w, "a", 3)
+              val d = AspenDirectory.open(index, mirrorOpts(root))(using ExecutionContext.fromExecutorService(pool))
+              withDirs(d):
+                val n = generation(d)
+                commit(w, "b", 4)
+                eventually:
+                  d.listAll()
+                  generation(d) should be > (n)
+                val reader = DirectoryReader.open(d)
+                try reader.numDocs should be (7)
+                finally reader.close()
+            finally w.close()
+        finally pool.shutdownNow()
