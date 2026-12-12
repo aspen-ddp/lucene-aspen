@@ -29,7 +29,8 @@ import scala.util.control.NonFatal
   * Over a mirror-mode directory the newest commit is the file table's, and a winner is shown only once it is local: a
   * commit once the mirror shows it (the refresh starts its download), a checkpoint once the manager has downloaded its
   * files. Until then the current reader stays; a download that fails but for a gone file (cancelled, say) is tried
-  * again at the next refresh. A checkpoint's local copies are held from the sweep while a reader on it is open.
+  * again at the next refresh; the constructor then starts on the newest commit, failing only if there is none. A
+  * checkpoint's local copies are held from the sweep while a reader on it is open.
   *
   * `executor`, if given, opens segment readers in parallel. Nothing depends on close: a reader's open files are
   * registered under `directory`'s lease, which expires on its own. See docs/Design.md
@@ -99,18 +100,35 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
       NrtChoice.choose(shown, newestCommit, meta, skippedNow()) match
         case None => done = true
         case Some(target) =>
+          // What is being opened: the target, or the newest commit the constructor falls back to
+          var opening = target
+          def openCommitOf(generation: Long): Option[(DirectoryReader, Shown)] =
+            commitToOpen(generation, old.isEmpty).map: g =>
+              opening = Shown.Commit(g)
+              openCommit(g, old) -> opening
           try
             val opened = target match
-              case Shown.Commit(generation) =>
-                commitToOpen(generation, old.isEmpty).map(g => openCommit(g, old) -> Shown.Commit(g))
-              case checkpoint: Shown.Checkpoint =>
-                openCheckpoint(record.get, old).map(_ -> checkpoint)
+              case Shown.Commit(generation) => openCommitOf(generation)
+              case checkpoint @ Shown.Checkpoint(epoch, version, _) =>
+                openCheckpoint(record.get, old) match
+                  case Right(reader) => Some(reader -> checkpoint)
+                  case Left(failure) if old.isDefined =>
+                    logger.info(s"Keeping the current reader of $directory: NRT checkpoint ($epoch, $version) is " +
+                      s"not local, the next refresh tries again ($failure)")
+                    None
+                  case Left(failure) =>
+                    // The constructor has no reader to keep: it starts on the newest commit, if any, and the
+                    // checkpoint is tried again at the next refresh
+                    if newestCommit < 0 then throw failure
+                    logger.info(s"Starting the reader of $directory on commit $newestCommit: NRT checkpoint " +
+                      s"($epoch, $version) is not local ($failure)")
+                    openCommitOf(newestCommit)
             opened.foreach((reader, shown) => track(reader, shown))
             result = opened.map(_._1)
             done = true
           catch
             case e: IOException if isGone(e) =>
-              target match
+              opening match
                 case Shown.Checkpoint(epoch, version, _) =>
                   logger.info(s"Skipping NRT checkpoint ($epoch, $version) of $directory: a file is gone ($e)")
                   skip(epoch, version)
@@ -139,11 +157,12 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
       IndexFileNames.fileNameFromGeneration(IndexFileNames.SEGMENTS, "", generation))
     StandardDirectoryReader.open(directory, infos, reusable(old, infos), null, executor.orNull)
 
-  /** Opens `record`'s point; in mirror mode only once its files are local, else `None` to keep the current reader. Its
-    * local copies are held from before the download until the reader opened is closed, or at once if none is
+  /** Opens `record`'s point; in mirror mode only once its files are local, else the download's failure (`Left`). Its
+    * local copies are held from before the download until the reader opened is closed, or at once if none is. A gone
+    * file is thrown
     */
-  private def openCheckpoint(record: NrtCheckpoint, old: Option[DirectoryReader]): Option[DirectoryReader] =
-    if !mirrored then Some(openView(record, old))
+  private def openCheckpoint(record: NrtCheckpoint, old: Option[DirectoryReader]): Either[Throwable, DirectoryReader] =
+    if !mirrored then Right(openView(record, old))
     else
       val held = directory.holdLocal(record.files.map(_._2.fileId).toSet)
       localHolds.add(held)
@@ -151,32 +170,29 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
         localHolds.remove(held)
         held()
       try
-        if downloaded(record, old.isEmpty) then
-          val reader = openView(record, old)
-          reader.getReaderCacheHelper.addClosedListener(_ => release())
-          Some(reader)
-        else
-          release()
-          None
+        downloadFailure(record) match
+          case None =>
+            val reader = openView(record, old)
+            reader.getReaderCacheHelper.addClosedListener(_ => release())
+            Right(reader)
+          case Some(failure) =>
+            release()
+            Left(failure)
       catch
         case e: Throwable =>
           release()
           throw e
 
-  /** Mirror mode: makes `record`'s files local; false if the download failed but for a gone file (`Cancelled`, say),
-    * which keeps the current reader until the next refresh tries again. A gone file is thrown, and so is any failure
-    * while `constructing`
+  /** Mirror mode: makes `record`'s files local; the failure if the download failed but for a gone file (`Cancelled`,
+    * say), which the next refresh tries again. A gone file is thrown, so the checkpoint is skipped
     */
-  private def downloaded(record: NrtCheckpoint, constructing: Boolean): Boolean =
+  private def downloadFailure(record: NrtCheckpoint): Option[Throwable] =
     try
       directory.ensureLocal(record.files)
-      true
+      None
     catch
       case e: IOException if isGone(e) => throw e
-      case NonFatal(e) if !constructing =>
-        logger.info(s"Keeping the current reader of $directory: NRT checkpoint (${record.epoch}, ${record.version}) " +
-          s"is not local, the next refresh tries again ($e)")
-        false
+      case NonFatal(e) => Some(e)
 
   /** Opens `record`'s point through its epoch's view, which resolves its names to the entries it records. The record's
     * names are held while it opens; then each new segment reader holds its own files until it is closed

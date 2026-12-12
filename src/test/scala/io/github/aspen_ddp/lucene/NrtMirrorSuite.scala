@@ -156,6 +156,34 @@ class NrtMirrorSuite extends LuceneAspenSuite:
             finally gate.open()
     yield res should be ((true, true, 0, 1, 10))
 
+  atest("a cancelled checkpoint download during construction starts the reader on the newest commit, and the next refresh shows the checkpoint"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        // One file at a time, so files not yet begun are left when the download is cancelled
+        withWriter(index, parallelism = 1): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          add(writer, "u", 5)
+          publisher.publish()
+          val gate = new Gate
+          try
+            rd.localMirror.get.beforeFile = gate.hook
+            val constructing = Future(new AspenNrtReaderManager(rd))(using global)
+            gate.entered.await(30, TimeUnit.SECONDS) should be (true)
+            rd.localMirror.get.downloader.cancelPending()
+            gate.open()
+            val manager = scala.concurrent.Await.result(constructing, 30.seconds)
+            try
+              val first = numDocs(manager)
+              val heldFirst = manager.heldLocal
+              manager.maybeRefresh()
+              (first, heldFirst, manager.skippedCount, numDocs(manager), manager.heldLocal)
+            finally manager.close()
+          finally gate.open()
+    yield res should be ((5, 0, 0, 10, 1))
+
   atest("closing a checkpoint reader releases its held files"):
     for
       index <- newIndex()
