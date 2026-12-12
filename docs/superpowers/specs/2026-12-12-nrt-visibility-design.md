@@ -75,9 +75,10 @@ message NrtCheckpoint {
   uint32 format_version = 1;
   uint64 epoch = 2;              // the write.lock fence epoch of the publishing writer
   uint64 version = 3;            // SegmentInfos.getVersion()
-  int64 base_generation = 4;     // SegmentInfos.getLastGeneration(): the newest commit this point builds on (-1: none)
+  int64 base_generation = 4;     // SegmentInfos.getLastGeneration(): the newest commit this point builds on (0: none yet)
   bytes segment_infos = 5;       // SegmentInfos.write(IndexOutput) bytes
   repeated NamedFile files = 6;  // every file of SegmentInfos.files(true) except the segments file
+  int64 generation = 7;          // SegmentInfos.getGeneration() when written: readers pass it to readCommit
 }
 message NamedFile { string name = 1; FileEntry entry = 2; }
 ```
@@ -132,7 +133,7 @@ A `ReferenceManager[DirectoryReader]` over an `AspenDirectory` (remote or mirror
 1. Reads the newest commit (its `segments_N`, as `DirectoryReader` finds it) and the checkpoint record (the `nrt`
    pointer is read once and cached; then one object read per refresh).
 2. Chooses the newer: the checkpoint wins iff its `base_generation` is at least the newest commit's generation (no
-   commit counts as -1, which is what `getLastGeneration()` gives before a writer's first commit), it differs from
+   commit counts as -1; `getLastGeneration()` is 0 before a writer's first commit, so its checkpoints win), it differs from
    what is shown, and it is not *skipped* (step 4); otherwise the commit wins if newer than what is shown. A record
    whose `format_version` this build does not know is logged and ignored (the commit is used). In mirror mode the
    newest commit is the table's newest `segments_N`, read through a new mirror accessor, not the commit the mirror
