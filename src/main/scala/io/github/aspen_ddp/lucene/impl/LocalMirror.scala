@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.impl
 import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, MirrorOptions}
 import org.apache.lucene.index.{IndexFileNames, SegmentInfos}
-import org.apache.lucene.store.{Directory, FilterIndexInput, IOContext, IndexInput, IndexOutput, Lock, RandomAccessInput}
+import org.apache.lucene.store.{Directory, FilterIndexInput, IOContext, IndexInput, IndexOutput, Lock,
+  MemorySegmentAccessInput, RandomAccessInput}
 import scribe.Logging
 
 import java.io.IOException
@@ -337,7 +338,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private def openLocal(name: String, id: UUID, context: IOContext): Option[IndexInput] =
     // Under `removal`: a sweep either sees this count or has removed the file already, and the open below falls back
     removal.synchronized { opens.merge(id, 1, (a, b) => a + b) }
-    try Some(new LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, context), () => release(id)))
+    try Some(LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, context), () => release(id)))
     catch
       case _: NoSuchFileException | _: java.io.FileNotFoundException =>
         release(id)
@@ -393,15 +394,19 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     override def getPendingDeletions(): java.util.Set[String] = throw unsupported
 
 /** A local input of the mirror: it forwards to an `MMapDirectory` input, but reports `isLoaded` as unknown, as
-  * `BaseDirectoryTestCase` requires of a directory that is not an `MMapDirectory`. Clones and slices are views
+  * `BaseDirectoryTestCase` requires of a directory that is not an `MMapDirectory`. Clones and slices are views. Over a
+  * `MemorySegmentAccessInput` (as MMap inputs are) the input and its views are `MemorySegmentAccessInput`s too, so
+  * Lucene's vectorized postings decoding and off-heap vector scorers still apply
   */
 sealed abstract class LocalInput(desc: String, delegate: IndexInput) extends FilterIndexInput(desc, delegate):
+  private[impl] def underlying: IndexInput = delegate
   override def isLoaded(): Optional[java.lang.Boolean] = Optional.empty()
-  override def clone(): IndexInput = new LocalInputView(toString, delegate.clone())
+  override def isEfficientFor(context: IOContext): Boolean = delegate.isEfficientFor(context)
+  override def clone(): IndexInput = LocalInputView(toString, delegate.clone())
   override def slice(sliceDescription: String, offset: Long, length: Long): IndexInput =
-    new LocalInputView(sliceDescription, delegate.slice(sliceDescription, offset, length))
+    LocalInputView(sliceDescription, delegate.slice(sliceDescription, offset, length))
   override def slice(sliceDescription: String, offset: Long, length: Long, context: IOContext): IndexInput =
-    new LocalInputView(sliceDescription, delegate.slice(sliceDescription, offset, length, context))
+    LocalInputView(sliceDescription, delegate.slice(sliceDescription, offset, length, context))
   override def randomAccessSlice(offset: Long, length: Long): RandomAccessInput = delegate.randomAccessSlice(offset, length)
   override def prefetch(offset: Long, length: Long): Unit = delegate.prefetch(offset, length)
   override def updateIOContext(context: IOContext): Unit = delegate.updateIOContext(context)
@@ -420,10 +425,29 @@ sealed abstract class LocalInput(desc: String, delegate: IndexInput) extends Fil
   override def readLongs(dst: Array[Long], offset: Int, length: Int): Unit = delegate.readLongs(dst, offset, length)
   override def readFloats(dst: Array[Float], offset: Int, length: Int): Unit = delegate.readFloats(dst, offset, length)
 
+/** The `MemorySegmentAccessInput` side of a local input whose delegate is one: forwards the memory segment and the
+  * positional reads
+  */
+sealed trait LocalSegmentAccess extends MemorySegmentAccessInput:
+  self: LocalInput =>
+  private def segments: MemorySegmentAccessInput = underlying.asInstanceOf[MemorySegmentAccessInput]
+  override def segmentSliceOrNull(pos: Long, len: Long): java.lang.foreign.MemorySegment =
+    segments.segmentSliceOrNull(pos, len)
+  override def readByte(pos: Long): Byte = segments.readByte(pos)
+  override def readBytes(pos: Long, bytes: Array[Byte], offset: Int, length: Int): Unit =
+    segments.readBytes(pos, bytes, offset, length)
+  override def readShort(pos: Long): Short = segments.readShort(pos)
+  override def readInt(pos: Long): Int = segments.readInt(pos)
+  override def readLong(pos: Long): Long = segments.readLong(pos)
+  override def clone(): LocalSegmentView = new LocalSegmentView(toString, underlying.clone())
+  // Inherited from both IndexInput and RandomAccessInput: restated as LocalInput's
+  override def prefetch(offset: Long, length: Long): Unit = underlying.prefetch(offset, length)
+  override def isLoaded(): Optional[java.lang.Boolean] = Optional.empty()
+
 /** A master input over a local file. Its `close` releases the directory's count of open inputs for the file once.
   * Clones and slices share the delegate's lifetime and never touch the count
   */
-final class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, onClose: () => Unit)
+class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, onClose: () => Unit)
   extends LocalInput(desc, delegate):
   private val released = new AtomicBoolean(false)
 
@@ -431,5 +455,23 @@ final class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, o
     try delegate.close()
     finally if released.compareAndSet(false, true) then onClose()
 
+object LocalIndexInput:
+  private[impl] def apply(desc: String, delegate: IndexInput, onClose: () => Unit): LocalIndexInput = delegate match
+    case _: MemorySegmentAccessInput => new LocalSegmentIndexInput(desc, delegate, onClose)
+    case _ => new LocalIndexInput(desc, delegate, onClose)
+
+/** A master input over a local file whose delegate is a `MemorySegmentAccessInput` */
+final class LocalSegmentIndexInput private[impl] (desc: String, delegate: IndexInput, onClose: () => Unit)
+  extends LocalIndexInput(desc, delegate, onClose) with LocalSegmentAccess
+
 /** A clone or slice of a local input */
-final class LocalInputView private[impl] (desc: String, delegate: IndexInput) extends LocalInput(desc, delegate)
+class LocalInputView private[impl] (desc: String, delegate: IndexInput) extends LocalInput(desc, delegate)
+
+object LocalInputView:
+  private[impl] def apply(desc: String, delegate: IndexInput): IndexInput = delegate match
+    case _: MemorySegmentAccessInput => new LocalSegmentView(desc, delegate)
+    case _ => new LocalInputView(desc, delegate)
+
+/** A clone or slice of a local input whose delegate is a `MemorySegmentAccessInput` */
+final class LocalSegmentView private[impl] (desc: String, delegate: IndexInput)
+  extends LocalInputView(desc, delegate) with LocalSegmentAccess

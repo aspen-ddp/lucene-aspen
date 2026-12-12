@@ -169,9 +169,11 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   short chunk or a bad checksum fails `IOException`. Each Aspen step is bounded by `ioTimeout`, a download as a whole
   is not. Downloads run on the directory's `ExecutionContext`, with local writes in `blocking`.
 - **The shown commit.** A mirror directory shows one commit: a `segments_N` and the file id of every name it uses
-  (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists exactly one
+  (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists at most one
   `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;
-  readers run no deletion policy), and lists the shown commit's names even once they are gone from the table; `openInput`
+  readers run no deletion policy). Before any commit is local, as on an index that was empty at `open` whose first
+  commit (from another directory) is still downloading, it lists none: `DirectoryReader.indexExists` is false and
+  `DirectoryReader.open` fails `IndexNotFoundException` until that download completes. It lists the shown commit's names even once they are gone from the table; `openInput`
   and `fileLength` of those names use the local file with no Aspen access. So a reader whose commit the writer deleted,
   while the next one downloads, keeps a valid and readable commit rather than failing `IndexNotFoundException`. Lucene's
   `DirectoryReader.openIfChanged` needs no change: it never sees a commit that is not fully local.
@@ -198,8 +200,11 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   if the local open fails (logged), it is read remotely through `AspenIndexInput`, e.g. `pending_segments_N`, files of
   a commit not shown yet, or a file whose write-through failed. Open local inputs are counted per file id; the master
   input's `close` releases its count, and closing a clone or slice changes nothing. A local input, its clones and its
-  slices are thin views over the `MMapDirectory`'s inputs that report `isLoaded` as unknown: `BaseDirectoryTestCase`
-  requires that of a directory that is not an `MMapDirectory`, and Lucene itself never uses the hint.
+  slices wrap the `MMapDirectory`'s inputs and forward every read, `prefetch`, `updateIOContext` and `isEfficientFor`;
+  over a `MemorySegmentAccessInput` (as MMap inputs are) they are `MemorySegmentAccessInput`s too, forwarding the
+  memory segments and positional reads, so Lucene's vectorized postings decoding and off-heap vector scorers apply as
+  on an `MMapDirectory`. They differ in one thing: they report `isLoaded` as unknown, which `BaseDirectoryTestCase`
+  requires of a directory that is not an `MMapDirectory` (Lucene itself never uses the hint).
 - **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
   table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
@@ -404,8 +409,8 @@ objects those name would not be freed.
   Aspen pools it lives in, and the writer can move to any host.
 - Moderate update rates with periodic commits (seconds to minutes apart), and query loads whose working set fits the
   block cache (remote mode) or whose index fits the readers' local disks (mirror mode).
-- Latency-sensitive search over indexes much larger than memory, with mirror readers: they search local files as
-  `MMapDirectory` does, start from the files already local after a restart, and catch up by downloading only a
+- Latency-sensitive search over indexes much larger than memory, with mirror readers: they search local files through
+  `MMapDirectory`, start from the files already local after a restart, and catch up by downloading only a
   commit's new files, while the index keeps Aspen's durability and its writer can move to any host.
 
 ## Where it is not appropriate
@@ -462,8 +467,8 @@ objects those name would not be freed.
   expired, after which its commit (and any retry) fails and only the new writer's `segments_N` exists; and a crashed
   writer whose half-written file is deleted by the next writer's `IndexFileDeleter` and fully freed once its lease
   expired; and a mirror writer with three mirror readers refreshing while it commits, one of them restarted midway on
-  the same mirror path, all ending on the writer's count. `MirrorDirectorySuite` covers the mirror's rules one by one.
-  A crash is simulated by stopping the lease's renewal without removing it or its registrations.
+  the same mirror path (the writer waits for it there) and downloading nothing at reopen, all ending on the writer's
+  count. `MirrorDirectorySuite` covers the mirror's rules one by one. A crash is simulated by stopping the lease's renewal without removing it or its registrations.
 
 ## Open work
 

@@ -147,10 +147,13 @@ class EndToEndSuite extends LuceneAspenSuite:
     val writerOpts = opts.copy(reclaimInterval = 200.millis, mirror = Some(MirrorOptions(os.temp.dir())))
     def openMirror(index: AspenIndex): AspenDirectory =
       AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(os.temp.dir()))))(using global)
+    // The writer stops at half its commits until reader 0 has restarted on them
+    val restartedAtHalf = new java.util.concurrent.CountDownLatch(1)
     /** Refreshes until it sees every document. `restart`: once it has seen half, it closes its directory and opens
-      * another on the same mirror path, which must catch up from the files already local
+      * another on the same mirror path, which must find that commit local and catch up from there. Returns the counts
+      * seen and, if it restarted, the files the new directory downloaded at open
       */
-    def reader(first: AspenDirectory, restart: Boolean): (Vector[(Int, Int)], Boolean) =
+    def reader(first: AspenDirectory, restart: Boolean): (Vector[(Int, Int)], Option[Long]) =
       val root = first.options.mirror.get.path
       var dir = first
       try
@@ -160,14 +163,15 @@ class EndToEndSuite extends LuceneAspenSuite:
           Thread.sleep(10)
         var r = DirectoryReader.open(dir)
         val seen = mutable.ArrayBuffer(count(r, "doc") -> r.numDocs())
-        var restarted = false
+        var restarted: Option[Long] = None
         while seen.last._1 < total do
           if deadline.isOverdue() then fail(s"reader saw only ${seen.last}")
-          if restart && !restarted && seen.last._1 >= total / 2 then
+          if restart && restarted.isEmpty && seen.last._1 >= total / 2 then
             r.close()
             dir.close()
             dir = AspenDirectory.open(dir.index, opts.copy(mirror = Some(MirrorOptions(root))))(using global)
-            restarted = true
+            restarted = Some(dir.localMirror.get.downloadsStarted)
+            restartedAtHalf.countDown()
             r = DirectoryReader.open(dir)
             seen += count(r, "doc") -> r.numDocs()
           else
@@ -193,6 +197,8 @@ class EndToEndSuite extends LuceneAspenSuite:
             for c <- 0 until commits do
               (0 until perCommit).foreach(i => writer.addDocument(doc(s"$c-$i", "doc")))
               writer.commit()
+              if c == commits / 2 - 1 && !restartedAtHalf.await(30, java.util.concurrent.TimeUnit.SECONDS) then
+                fail("reader 0 did not restart")
           finally writer.close()
           val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 50.seconds, "readers")
           val latest = DirectoryReader.open(w)
@@ -202,7 +208,8 @@ class EndToEndSuite extends LuceneAspenSuite:
           w.close()
     yield
       writerCount should be (total)
-      seen.map(_._2) should be (Vector(true, false, false))
+      // Restarted on the half-way commit, which was all local already: nothing to download
+      seen.map(_._2) should be (Vector(Some(0L), None, None))
       seen.foreach: (counts, _) =>
         counts.foreach((searched, numDocs) => searched should be (numDocs))
         val docCounts = counts.map(_._1)

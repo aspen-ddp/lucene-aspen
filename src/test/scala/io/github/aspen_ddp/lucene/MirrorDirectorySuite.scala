@@ -4,7 +4,7 @@ import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, Blocking, LeaseManager,
 import org.apache.lucene.document.{Document, Field, StringField}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos, SerialMergeScheduler, Term}
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
-import org.apache.lucene.store.IOContext
+import org.apache.lucene.store.{DataAccessHint, FilterIndexInput, IOContext, MemorySegmentAccessInput}
 import org.scalatest.concurrent.Eventually.*
 import org.scalatest.time.{Millis, Seconds, Span}
 
@@ -468,7 +468,7 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
           mirrorOf(d).sweep(seenBefore = Set.empty, listed = Set.empty) should be (empty)
           mirrorOf(d).store.isLocal(id.head) should be (true)
 
-  atest("local inputs, clones and slices report isLoaded as unknown; closing a clone keeps the file"):
+  atest("local inputs, clones and slices report isLoaded as unknown, keep MMap's capabilities; closing a clone keeps the file"):
     newIndex().flatMap: index =>
       blockingly:
         val d = mirrored(index, os.temp.dir())
@@ -483,7 +483,18 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             val clone = in.clone()
             val slice = in.slice("s", 2, 4)
             val sliceOfSlice = slice.slice("ss", 1, 2)
-            Seq(in, clone, slice, sliceOfSlice, slice.clone()).foreach(_.isLoaded().isPresent should be (false))
+            val all = Seq(in, clone, slice, sliceOfSlice, slice.clone())
+            all.foreach(_.isLoaded().isPresent should be (false))
+            // MMap's capabilities stay visible: memory segments (vectorized postings, off-heap vector scorers) and
+            // isEfficientFor
+            all.foreach(_ shouldBe a [MemorySegmentAccessInput])
+            in.asInstanceOf[MemorySegmentAccessInput].clone() shouldBe a [MemorySegmentAccessInput]
+            in.asInstanceOf[MemorySegmentAccessInput].segmentSliceOrNull(0, 8) should not be (null)
+            slice.asInstanceOf[MemorySegmentAccessInput].readInt(0) should be (
+              FilterIndexInput.unwrap(slice).asInstanceOf[MemorySegmentAccessInput].readInt(0))
+            val contexts = Seq(IOContext.DEFAULT, IOContext.READONCE, IOContext.DEFAULT.withHints(DataAccessHint.RANDOM),
+              IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL))
+            for i <- all; c <- contexts do i.isEfficientFor(c) should be (FilterIndexInput.unwrap(i).isEfficientFor(c))
             slice.readByte() should be (3.toByte)
             sliceOfSlice.readByte() should be (4.toByte)
             clone.seek(7)
