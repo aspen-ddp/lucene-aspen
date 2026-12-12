@@ -238,13 +238,13 @@ class AspenDirectorySuite extends LuceneAspenSuite:
   atest("fileLength and deleteFile of a missing file throw NoSuchFileException"):
     for
       index <- newIndex()
-      res <- blockingly:
+      messages <- blockingly:
         val dir = AspenDirectory.open(index, opts)(using executionContext)
         try
-          (intercept[java.nio.file.NoSuchFileException](dir.fileLength("nope")),
-            intercept[java.nio.file.NoSuchFileException](dir.deleteFile("nope")))
+          Seq(intercept[java.nio.file.NoSuchFileException](dir.fileLength("nope")),
+            intercept[java.nio.file.NoSuchFileException](dir.deleteFile("nope"))).map(_.getMessage)
         finally dir.close()
-    yield succeed
+    yield messages should be (Seq("nope", "nope"))
 
   atest("rename moves a file; a missing source and an existing destination fail"):
     for

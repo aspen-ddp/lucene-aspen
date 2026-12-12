@@ -9,7 +9,6 @@ import org.apache.lucene.store.{AlreadyClosedException, Lock, LockObtainFailedEx
 
 import scribe.Logging
 
-import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
 import java.util.concurrent.atomic.AtomicBoolean
