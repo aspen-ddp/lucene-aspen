@@ -41,7 +41,7 @@ final class LocalStore private (
 
   def localIds(): Set[UUID] =
     io("list") {
-      Files.list(dir.toNIO).iterator().asScala.flatMap(p => LocalStore.parseId(p.getFileName.toString)).toSet
+      os.list(dir).flatMap(p => LocalStore.parseId(p.last)).toSet
     }
 
   def length(id: UUID): Option[Long] =
@@ -75,6 +75,7 @@ final class LocalStore private (
     catch case NonFatal(_) => ()
     try channel.close()
     catch case NonFatal(_) => ()
+    LocalStore.held.remove(dir)
 
   private[impl] def syncDir(): Unit = LocalStore.syncDir(dir)
 
@@ -117,6 +118,11 @@ object LocalStore:
   private val LockName = "mirror.lock"
   private val ManifestName = "manifest"
 
+  /** Mirror dirs held by this JVM. Closing any channel on a lock file drops the process's OS locks on it (fcntl), so a
+    * duplicate open must be rejected here, before a second channel on mirror.lock is ever opened.
+    */
+  private val held = java.util.concurrent.ConcurrentHashMap.newKeySet[os.Path]()
+
   /** A file id from a complete-file name; anything else (temps, lock, manifest, strangers) is None */
   private def parseId(name: String): Option[UUID] =
     Try(UUID.fromString(name)).toOption.filter(_.toString == name)
@@ -128,6 +134,15 @@ object LocalStore:
 
   def open(root: os.Path, indexId: UUID): LocalStore =
     val dir = root / indexId.toString
+    if !held.add(dir) then
+      throw new MirrorInUse(dir.toString)
+    try openHeld(dir, indexId)
+    catch
+      case e: Throwable =>
+        held.remove(dir)
+        throw e
+
+  private def openHeld(dir: os.Path, indexId: UUID): LocalStore =
     def wrap[A](what: String)(f: => A): A =
       try f
       catch
