@@ -29,7 +29,7 @@ class DownloaderSuite extends LuceneAspenSuite:
       finally in.close()
     def stop(): Future[Unit] =
       store.close()
-      blockingly(lock.close()).flatMap(_ => leases.stop()).map(_ => dir.close())
+      blockingly(lock.close()).flatMap(_ => leases.stop()).flatMap(_ => blockingly(dir.close()))
 
   private def env(parallelism: Int = 4): Future[Env] =
     for
