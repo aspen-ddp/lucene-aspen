@@ -13,7 +13,7 @@ import scala.concurrent.Future
 import scala.concurrent.duration.*
 
 class IndexDeletionSuite extends LuceneAspenSuite:
-  private val opts = DirectoryOptions(ioTimeout = 20.seconds, holder = "test")
+  private val opts = DirectoryOptions(ioTimeout = 20.seconds, reclaimGrace = Duration.Zero, holder = "test")
 
   private def doc(id: Int): Document =
     val d = new Document()

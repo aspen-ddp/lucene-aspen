@@ -22,7 +22,7 @@ import scala.util.Try
 class EndToEndSuite extends LuceneAspenSuite:
   /** Leases that stay live for the whole test; reclaim passes only when a test runs one */
   private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
-    reclaimInterval = 1.hour, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "e2e")
+    reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "e2e")
   /** Leases that expire soon after renewal stops, for the takeover scenarios */
   private val fast = opts.copy(leaseRenewInterval = 100.millis, leaseExpiry = 1500.millis)
 

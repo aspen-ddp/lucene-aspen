@@ -76,6 +76,7 @@ Refresh a reader with `DirectoryReader.openIfChanged` as usual.
 | `leaseExpiry` | 30 s | when an unrenewed lease of this directory counts as expired (see below) |
 | `reclaimInterval` | 10 s | how often the writer frees deleted files no reader has open |
 | `reclaimBatch` | 64 | objects freed per transaction |
+| `reclaimGrace` | 60 s | how long a deleted file is kept before the writer may free it |
 | `writeBufferSize` | 1 MiB | bytes an output buffers before appending to Aspen |
 | `blockSize` | 64 KiB | unit of reading and caching |
 | `readAheadBlocks` | 8 | blocks loaded ahead of sequential and merge reads |

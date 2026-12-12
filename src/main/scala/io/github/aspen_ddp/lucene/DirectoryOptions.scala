@@ -13,6 +13,7 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
                                   leaseExpiry: FiniteDuration = 30.seconds,
                                   reclaimInterval: FiniteDuration = 10.seconds,
                                   reclaimBatch: Int = 64,
+                                  reclaimGrace: FiniteDuration = 60.seconds,
                                   writeBufferSize: Int = 1024 * 1024,
                                   blockSize: Int = 64 * 1024,
                                   readAheadBlocks: Int = 8,
@@ -27,6 +28,7 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
   require(leaseExpiry.toMillis >= 1, s"leaseExpiry ($leaseExpiry) must be at least 1 millisecond")
   require(reclaimInterval >= 1.milli, s"reclaimInterval ($reclaimInterval) must be at least 1 millisecond")
   require(ioTimeout > Duration.Zero, s"ioTimeout ($ioTimeout) must be positive")
+  require(reclaimGrace >= Duration.Zero, s"reclaimGrace ($reclaimGrace) must not be negative")
   require(reclaimBatch > 0, s"reclaimBatch ($reclaimBatch) must be positive")
   require(writeBufferSize > 0, s"writeBufferSize ($writeBufferSize) must be positive")
   require(blockSize > 0, s"blockSize ($blockSize) must be positive")

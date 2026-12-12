@@ -10,7 +10,7 @@ import io.github.aspen_ddp.lucene.impl.{Blocking, FileState, FileTable}
 import scala.concurrent.duration.*
 
 class AspenDirectorySuite extends LuceneAspenSuite:
-  private val opts = DirectoryOptions(ioTimeout = 20.seconds, holder = "test")
+  private val opts = DirectoryOptions(ioTimeout = 20.seconds, reclaimGrace = Duration.Zero, holder = "test")
 
   private def doc(id: Int, kind: String): Document =
     val d = new Document()

@@ -56,7 +56,7 @@ class TestAspenDirectory extends BaseDirectoryTestCase:
 
 object TestAspenDirectory:
   private val ChunkSize = 4096
-  private[conformance] val Options = DirectoryOptions(blockSize = 512, holder = "conformance")
+  private[conformance] val Options = DirectoryOptions(blockSize = 512, reclaimGrace = scala.concurrent.duration.Duration.Zero, holder = "conformance")
   private val Timeout = 60.seconds
 
   private var executor: ExecutorService = scala.compiletime.uninitialized

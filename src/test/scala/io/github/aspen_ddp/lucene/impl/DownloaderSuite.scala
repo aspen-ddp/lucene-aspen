@@ -13,7 +13,7 @@ import scala.util.Random
 
 class DownloaderSuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
-    reclaimInterval = 1.hour, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "dl")
+    reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "dl")
 
   private class Env(val index: AspenIndex, val dir: AspenDirectory, val table: FileTable, val leases: LeaseManager,
                     val store: LocalStore, val root: os.Path, val downloader: Downloader):

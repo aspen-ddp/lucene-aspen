@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters.*
   */
 class MirrorDirectorySuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
-    reclaimInterval = 1.hour, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "mirror")
+    reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "mirror")
 
   private given PatienceConfig = PatienceConfig(timeout = Span(30, Seconds), interval = Span(50, Millis))
 

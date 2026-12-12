@@ -129,6 +129,7 @@ class RecordsSuite extends AnyFunSuite with Matchers:
       () => DirectoryOptions(leaseRenewInterval = 500.micros),
       () => DirectoryOptions(reclaimInterval = Duration.Zero),
       () => DirectoryOptions(reclaimBatch = 0),
+      () => DirectoryOptions(reclaimGrace = -1.second),
       () => DirectoryOptions(writeBufferSize = 0),
       () => DirectoryOptions(blockSize = 0),
       () => DirectoryOptions(readAheadBlocks = -1),

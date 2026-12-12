@@ -16,7 +16,7 @@ import scala.util.Random
 
 class ReclaimerSuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 1.second, ioTimeout = 10.seconds,
-    writeBufferSize = 1024, blockSize = 512, holder = "test")
+    writeBufferSize = 1024, blockSize = 512, reclaimGrace = Duration.Zero, holder = "test")
 
   private def randomBytes(n: Int): Array[Byte] =
     val b = new Array[Byte](n)
@@ -89,6 +89,49 @@ class ReclaimerSuite extends LuceneAspenSuite:
     def stale(id: UUID, seq: Long) = Reclaimer.staleRegistration(Keys.readerKey(id, seq), leases, now)
     val results = List(stale(UUID.randomUUID(), 7), stale(expired, 3), stale(live, 4), stale(live, 5), stale(live, 9))
     Future.successful(results should be (List(true, true, true, false, false)))
+
+  atest("a pending file younger than reclaimGrace is not freed; once older it is"):
+    for
+      s <- setup(opts.copy(reclaimGrace = 2.seconds))
+      entry <- write(s, "f", 10000)
+      chunks <- s.table.chunkPointers(entry, client)
+      _ <- s.table.delete("f", None)
+      deletedAt = System.nanoTime()
+      young <- s.reclaimer.runOnce()
+      youngPending <- pending(s.index)
+      youngGone <- Future.sequence(chunks.map(gone))
+      _ <- Future(Thread.sleep(math.max(0L, 2200L - (System.nanoTime() - deletedAt) / 1000000L)))
+      old <- s.reclaimer.runOnce()
+      oldGone <- Future.sequence(chunks.map(gone))
+      left <- pending(s.index)
+      _ <- s.stop()
+    yield
+      young.filesFreed should be (0)
+      youngPending.map(_.phase) should be (List(ReclaimPhase.Pending))
+      youngGone.exists(identity) should be (false)
+      old.filesFreed should be (1)
+      oldGone.forall(identity) should be (true)
+      left should be (Nil)
+
+  atest("an entry already Freeing is continued regardless of reclaimGrace"):
+    for
+      s <- setup()
+      entry <- write(s, "f", 150 * 4096)
+      chunks <- s.table.chunkPointers(entry, client)
+      _ <- s.table.delete("f", None)
+      partial <- s.reclaimer.runOnce(batchLimit = 1)
+      midway <- pending(s.index)
+      graceful = new Reclaimer(s.index, s.fence, opts.copy(reclaimGrace = 1.hour))
+      report <- graceful.runOnce()
+      chunksGone <- Future.sequence(chunks.map(gone))
+      left <- pending(s.index)
+      _ <- s.stop()
+    yield
+      partial.filesFreed should be (0)
+      midway.map(_.phase) should be (List(ReclaimPhase.Freeing))
+      report.filesFreed should be (1)
+      chunksGone.forall(identity) should be (true)
+      left should be (Nil)
 
   atest("a deleted file with no readers is freed"):
     for

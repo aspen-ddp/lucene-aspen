@@ -298,7 +298,10 @@ so a large tree does not run out of time:
    a lease renewed meanwhile is kept. Leases are removed before registrations are judged, so a slow instance whose
    registrations are removed always finds its lease gone, bumps its generation and reports `LeaseLost` rather than a
    bare error. (The spec ordered this last; doing it first changes nothing else.)
-2. Re-reads the leases, then takes each pending entry, oldest first. A file whose step fails is logged, counted in
+2. Re-reads the leases, then takes each pending entry, oldest first, except that a `Pending` entry deleted less than
+   `reclaimGrace` (default 60 s) before the pass's HLC is left for a later pass, so a recently deleted file stays
+   readable for a while; keys sort by deletion HLC, so the first such entry ends the `Pending` ones. `Freeing`
+   entries are always continued, whatever their age. A file whose step fails is logged, counted in
    `filesFailed` and left for the next pass; `WriterFenced` ends the pass.
 3. Phase `Pending`: reads the readers object (settled). A key is stale (`Reclaimer.staleRegistration`) when its instance
    has no lease, its lease is expired, or its sequence is below the lease's open floor. A key naming an instance missing

@@ -10,11 +10,13 @@ import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
 import scribe.Logging
 
 import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Executors, ScheduledExecutorService, ScheduledFuture, TimeUnit}
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
 
@@ -117,7 +119,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       removed <- removeExpired(all, now)
       leases <- LeaseManager.readAll(index, walking)
       _ <- afterLeases()
-      entries <- pendingEntries()
+      entries <- pendingEntries(now)
       ctx = new Pass(leases, now)
       _ <- entries.foldLeft(Future.unit)((acc, e) => acc.flatMap(_ => reclaimFile(ctx, e._1, e._2, batchLimit)))
       _ <- afterFiles()
@@ -129,12 +131,20 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     @volatile var pinned = 0
     @volatile var failed = 0
 
-  private def pendingEntries(): Future[Vector[(Key, PendingEntry)]] =
+  /** The entries this pass takes, oldest first: every `Freeing` one, and the `Pending` ones deleted at least
+    * `reclaimGrace` before `now`. Keys sort by deletion HLC, so the first young `Pending` entry ends them
+    */
+  private def pendingEntries(now: HLCTimestamp): Future[Vector[(Key, PendingEntry)]] =
     val found = ArrayBuffer.empty[(Key, PendingEntry)]
     tree(Keys.PendingTree, walking).foreach: (_, k, vs) =>
       found.synchronized(found += k -> PendingEntry.fromArray(vs.value.bytes))
       Future.unit
-    .map(_ => found.synchronized(found.toVector).sortWith((a, b) => ByteArrayKeyOrdering.compare(a._1, b._1) < 0))
+    .map: _ =>
+      val sorted = found.synchronized(found.toVector).sortWith((a, b) => ByteArrayKeyOrdering.compare(a._1, b._1) < 0)
+      val firstYoung = sorted.indexWhere((k, pe) => pe.phase == ReclaimPhase.Pending && Reclaimer.isYoung(k, now, options.reclaimGrace))
+      val old = if firstYoung < 0 then sorted else sorted.take(firstYoung)
+      // Entries after the first young one are younger still, but a Freeing one is continued whatever its age
+      old ++ (if firstYoung < 0 then Vector.empty else sorted.drop(firstYoung).filter(_._2.phase == ReclaimPhase.Freeing))
 
   private def reclaimFile(ctx: Pass, key: Key, pe: PendingEntry, batchLimit: Int): Future[Unit] =
     val phase = pe.phase match
@@ -315,6 +325,11 @@ object Reclaimer:
     val t = new Thread(r, ThreadName)
     t.setDaemon(true)
     t
+
+  /** True iff the pending entry `key` was deleted less than `grace` before `now` */
+  private[impl] def isYoung(key: Key, now: HLCTimestamp, grace: FiniteDuration): Boolean =
+    val deletedAt = HLCTimestamp(ByteBuffer.wrap(key.bytes).getLong)
+    (now - deletedAt) < grace
 
   /** The object's refcount, or `None` if it was freed already */
   private[impl] def refcountOf(p: ObjectPointer, reader: ObjectReader)(using ExecutionContext): Future[Option[ObjectRefcount]] =
