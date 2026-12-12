@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.{ObjectReader, StopRetrying, Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, Value}
@@ -37,8 +37,9 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
   /** Reads settled, so a retry sees an earlier attempt that committed whatever the stores have applied yet */
   private def settledReader(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
 
-  /** Runs one commit attempt. When it ends aborted and `fence` has moved on since the holder took it, the writer was
-    * taken over: the retrying ends with `WriterFenced` instead of repeating aborts until the timeout
+  /** Runs one commit attempt. When it ends aborted and `fence` has moved on since the holder took it, or was freed (a
+    * forced index delete), the writer was fenced: the retrying ends with `WriterFenced` instead of repeating aborts
+    * until the timeout
     */
   private[impl] def guarded[T](fence: Option[FenceHolder])(attempt: => Future[T]): Future[T] =
     attempt.recoverWith:
@@ -49,6 +50,8 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
             client.settledReaderBy(options.ioTimeout.fromNow).read(h.pointer).transformWith:
               case scala.util.Success(st) if st.revision != h.revision =>
                 Future.failed(StopRetrying(new WriterFenced("The writer lock was taken over by another writer")))
+              case scala.util.Failure(i: InvalidObject) if i.provesDeletion =>
+                Future.failed(StopRetrying(new WriterFenced("The writer lock's fence was freed: the index was deleted")))
               case _ => Future.failed(aborted)
 
   /** Creates the file `name` in state `Writing`, with its own empty readers object. Fails `FileAlreadyExistsException`
@@ -110,12 +113,17 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
             _ <- files.prepareUpdates(List(TKVLInsert(key, Value(updated.toArray), requiredRevision = Some(vs.revision))), Nil)
           yield updated
 
-  /** Sets the file's state to `Complete` and its length. Completing a file already complete at `length` succeeds */
-  def complete(name: String, length: Long, fence: Option[FenceHolder]): Future[Unit] =
+  /** Sets the state of file `fileId`, named `name`, to `Complete` and its length. Completing it when already complete
+    * at `length` succeeds. Fails `NoSuchFileException` if `name` is missing or names another file (deleted and created
+    * again under the same name), so an output never completes a file it did not write
+    */
+  def complete(name: String, fileId: UUID, length: Long, fence: Option[FenceHolder]): Future[Unit] =
     val key = Keys.fileKey(name)
     retrying: _ =>
       tree(Keys.FilesTree, settledReader()).get(key).flatMap:
         case None => Future.failed(new NoSuchFileException(name))
+        case Some(vs) if entryOf(vs).fileId != fileId =>
+          Future.failed(StopRetrying(new NoSuchFileException(name, null, s"now names another file than $fileId")))
         case Some(vs) =>
           val current = entryOf(vs)
           if current.state == FileState.Complete then

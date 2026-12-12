@@ -95,13 +95,15 @@ class FileTableSuite extends LuceneAspenSuite:
     for
       index <- newIndex()
       t = table(index)
-      _ <- t.create("a", None)
+      a <- t.create("a", None)
       _ <- addChunk(index, t, "a", 10)
-      _ <- t.complete("a", 10, None)
-      _ <- t.complete("a", 10, None)
+      _ <- t.complete("a", a.fileId, 10, None)
+      _ <- t.complete("a", a.fileId, 10, None)
       e <- t.lookup("a", client).map(_.get)
-      missing <- t.complete("zz", 1, None).failed
+      missing <- t.complete("zz", a.fileId, 1, None).failed
+      other <- t.complete("a", java.util.UUID.randomUUID(), 10, None).failed
     yield
+      other.isInstanceOf[NoSuchFileException] should be (true)
       e.state should be (FileState.Complete)
       e.length should be (10L)
       missing.isInstanceOf[NoSuchFileException] should be (true)
@@ -157,7 +159,7 @@ class FileTableSuite extends LuceneAspenSuite:
       lm = new LeaseManager(index, opts)
       _ <- lm.start()
       h <- Fence.obtain(index, "write.lock", lm, opts)
-      _ <- t.create("a", Some(h))
+      a <- t.create("a", Some(h))
       lm2 = new LeaseManager(index, opts)
       _ <- lm2.start()
       _ <- new AspenLock(h, index, lm, opts) match
@@ -168,7 +170,7 @@ class FileTableSuite extends LuceneAspenSuite:
       elapsed = (System.nanoTime() - start).nanos
       failedDelete <- t.delete("a", Some(h)).failed
       failedRename <- t.rename("a", "c", Some(h)).failed
-      failedComplete <- t.complete("a", 1, Some(h)).failed
+      failedComplete <- t.complete("a", a.fileId, 1, Some(h)).failed
       b <- t.lookup("b", client)
       _ <- lm.stop()
       _ <- lm2.stop()
@@ -179,3 +181,21 @@ class FileTableSuite extends LuceneAspenSuite:
       failedComplete.isInstanceOf[WriterFenced] should be (true)
       (elapsed < 10.seconds) should be (true)
       b should be (None)
+
+  atest("a holder whose fence was freed (a forced index delete) is fenced at once"):
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      h <- Fence.obtain(index, "write.lock", lm, opts)
+      meta <- client.readMetadata(h.pointer)
+      _ <- client.transact: tx =>
+        tx.setRefcount(h.pointer, meta.refcount, meta.refcount.update(0))
+        Future.unit
+      start = System.nanoTime()
+      failed <- new FileTable(index, opts.copy(ioTimeout = 60.seconds)).create("b", Some(h)).failed
+      elapsed = (System.nanoTime() - start).nanos
+      _ <- lm.stop()
+    yield
+      failed.isInstanceOf[WriterFenced] should be (true)
+      (elapsed < 10.seconds) should be (true)

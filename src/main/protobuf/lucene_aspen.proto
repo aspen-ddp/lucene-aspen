@@ -3,7 +3,7 @@ syntax = "proto3";
 package io.github.aspen_ddp.lucene.codec;
 
 // Aspen values (allocator ids, object pointers) are bytes in the encodings Aspen defines.
-// Every record carries format_version = 1.
+// Every record, the index state included, carries format_version = 1.
 
 message IndexConfigRecord {
   uint32 format_version = 1;
@@ -15,6 +15,11 @@ message IndexConfigRecord {
 enum IndexState {
   INDEX_ACTIVE = 0;
   INDEX_DELETING = 1;
+}
+
+message IndexStateRecord {
+  uint32 format_version = 1;
+  IndexState state = 2;
 }
 
 enum FileState {
@@ -56,4 +61,5 @@ message LeaseState {
   string holder = 3;
   sfixed64 renewed_at = 4;        // HLCTimestamp.asLong
   uint64 open_floor = 5;
+  uint64 lease_expiry_millis = 6; // the holder's leaseExpiry: every judge uses this, never its own; > 0
 }

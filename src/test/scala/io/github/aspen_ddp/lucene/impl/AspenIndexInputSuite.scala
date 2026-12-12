@@ -27,7 +27,7 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
   private def write(index: AspenIndex, t: FileTable, name: String, bytes: Array[Byte], close: Boolean = true): Future[Unit] =
     t.create(name, None).flatMap: e =>
       blockingly:
-        val out = new AspenIndexOutput(name, e, t, index, () => None, opts)(using executionContext)
+        val out = new AspenIndexOutput(name, e, t, index, None, opts)(using executionContext)
         out.writeBytes(bytes, 0, bytes.length)
         if close then out.close()
 
@@ -285,7 +285,7 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
       index <- newIndex()
       t = new FileTable(index, opts)
       e <- t.create("g", None)
-      out = new AspenIndexOutput("g", e, t, index, () => None, writeOpts)(using executionContext)
+      out = new AspenIndexOutput("g", e, t, index, None, writeOpts)(using executionContext)
       _ <- blockingly(out.writeBytes(bytes, 0, 1000))
       lm = new LeaseManager(index, opts)
       _ <- lm.start()

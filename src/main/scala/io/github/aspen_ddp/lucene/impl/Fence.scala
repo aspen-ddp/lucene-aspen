@@ -27,11 +27,14 @@ final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevisio
   */
 object Fence extends Logging:
   /** Takes the lock `lockName` of `index`, creating its fence and locks-tree entry on first use. Allowed when the fence
-    * is `released` or the owner's lease is absent or expired; otherwise fails `LockObtainFailedException`. Every read
+    * is `released`, the owner's lease is absent or expired (by its own stored expiry), or `reclaimOwn` is set and the
+    * owner is this instance; otherwise fails `LockObtainFailedException`. The caller sets `reclaimOwn` only when it
+    * holds no live lock of that name, so a fence this instance left unreleased (a failed release) is not wedged until
+    * the process stops. Every takeover bumps the epoch, so a stale holder of the old revision is fenced. Every read
     * is settled and the whole call is bounded by `options.ioTimeout`
     */
-  def obtain(index: AspenIndex, lockName: String, leases: LeaseManager, options: DirectoryOptions)
-            (using ExecutionContext): Future[FenceHolder] =
+  def obtain(index: AspenIndex, lockName: String, leases: LeaseManager, options: DirectoryOptions,
+             reclaimOwn: Boolean = false)(using ExecutionContext): Future[FenceHolder] =
     val client = index.client
     val deadline = options.ioTimeout.fromNow
     val settled = client.settledReaderBy(deadline)
@@ -82,12 +85,13 @@ object Fence extends Logging:
                   Future.successful(FenceHolder(ptr, tx.revision))
 
     def canTake(current: FenceState): Future[Boolean] =
-      if current.released then
+      if current.released || (reclaimOwn && current.owner == leases.instanceId) then
         Future.successful(true)
       else
+        // Taken before the leases are read, so a lease judged expired was expired when it was read
+        val now = io.github.aspen_ddp.aspen.common.HLCTimestamp.now
         LeaseManager.readAll(index, settled).map: all =>
-          all.get(current.owner).forall(l =>
-            LeaseManager.isExpired(l, io.github.aspen_ddp.aspen.common.HLCTimestamp.now, options.leaseExpiry))
+          all.get(current.owner).forall(l => LeaseManager.isExpired(l, now))
 
     locate().flatMap: ptr =>
       takeover(ptr).recoverWith:
@@ -100,7 +104,8 @@ object Fence extends Logging:
 
 
   /** Marks the fence released if it is at one of `revisions`; a fence at any other revision is left alone. Failures are
-    * logged, not thrown: a fence left unreleased costs the next owner a wait for the lease to expire
+    * logged, not thrown: a fence left unreleased costs other instances a wait for the lease to expire, while this
+    * instance may take it again at once (`reclaimOwn`)
     */
   private[impl] def releaseIfAt(client: AspenClient, ptr: DataObjectPointer, revisions: Set[ObjectRevision],
                                 options: DirectoryOptions)(using ExecutionContext): Future[Unit] =
@@ -118,7 +123,8 @@ object Fence extends Logging:
       case e => logger.warn(s"Could not release a fence after a failed takeover, it expires with the lease: $e")
 
 /** The Lucene lock over a held fence. `ensureValid` is how a writer finds out that it was fenced; `close` releases */
-final class AspenLock(holder: FenceHolder, index: AspenIndex, leases: LeaseManager, options: DirectoryOptions)
+final class AspenLock(holder: FenceHolder, index: AspenIndex, leases: LeaseManager, options: DirectoryOptions,
+                      beforeRelease: () => Unit = () => ())
                      (using ExecutionContext) extends Lock:
   private val closed = new AtomicBoolean(false)
   private val client = index.client
@@ -139,6 +145,7 @@ final class AspenLock(holder: FenceHolder, index: AspenIndex, leases: LeaseManag
     */
   override def close(): Unit =
     if closed.compareAndSet(false, true) then
+      beforeRelease()
       Blocking.await(release(), options.ioTimeout + options.ioTimeout, "releasing the writer lock")
 
   private def release(): Future[Unit] =

@@ -13,12 +13,14 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** Writes one file as a sequence of chunk objects. Bytes are buffered; a flush appends them to the current chunk and
   * starts a new chunk, as the allocation's initial content, in a transaction that also adds it to the file's entry.
-  * No chunk ever exceeds the entry's chunk size, so every chunk but the last is full. `close` completes the entry.
+  * No chunk ever exceeds the entry's chunk size, so every chunk but the last is full. `close` completes the entry,
+  * and only the entry of the file this output created. `fence` is the writer lock held when the output was created,
+  * if any: the output works under it to the end, so once that lock is released or taken over it fails `WriterFenced`.
   * Flushes are sequential, and block the calling thread (bounded by `ioTimeout`); once one fails the output is broken
   * and every further write, and `close`, throws `IOException`. See "Writing and committing" in docs/Design.md
   */
 final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable, index: AspenIndex,
-                             fence: () => Option[FenceHolder], options: DirectoryOptions)
+                             fence: Option[FenceHolder], options: DirectoryOptions)
                             (using ExecutionContext)
   extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", name):
 
@@ -70,7 +72,7 @@ final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable,
       closed = true
       if broken then throw new IOException(s"Output $name is broken by an earlier failure; the file was not completed")
       flush()
-      guard(table.complete(name, written, fence()), 1, s"completing $name")
+      guard(table.complete(name, initial.fileId, written, fence), 1, s"completing $name")
 
   private def ensureOpen(): Unit =
     if closed then throw new IOException(s"Output $name is closed")
@@ -112,11 +114,11 @@ final class AspenIndexOutput(name: String, initial: FileEntry, table: FileTable,
         case Some(ptr) => Future.successful(ptr)
         case None =>
           index.contentAllocator.flatMap: alloc =>
-            table.guarded(fence())(client.transact: tx =>
+            table.guarded(fence)(client.transact: tx =>
               given Transaction = tx
               for
                 ptr <- alloc.allocateDataObject(DataBuffer(content))
-                _ <- table.prepareAddChunk(name, entry.copy(length = newLength), ptr, fence())
+                _ <- table.prepareAddChunk(name, entry.copy(length = newLength), ptr, fence)
               yield ptr)
     .map: ptr =>
       entry = entry.copy(chunkCount = idx + 1, length = newLength)

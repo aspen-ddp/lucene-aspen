@@ -7,6 +7,7 @@ import io.github.aspen_ddp.aspen.common.objects.KeyValueObjectPointer
 import io.github.aspen_ddp.lucene.codec
 
 import java.nio.ByteBuffer
+import scala.concurrent.duration.*
 import java.util.UUID
 
 private def uuidBytes(id: UUID): ByteString =
@@ -39,8 +40,8 @@ private def unknownEnum(what: String, v: Any): Nothing =
 enum IndexState:
   case Active, Deleting
 
-  /** The stored form: the proto enum's number, as one byte */
-  def toArray: Array[Byte] = Array(toProto.value.toByte)
+  /** The stored form: an `IndexStateRecord` */
+  def toArray: Array[Byte] = codec.IndexStateRecord(FormatVersion, toProto).toByteArray
 
   private[impl] def toProto: codec.IndexState = this match
     case Active => codec.IndexState.INDEX_ACTIVE
@@ -48,8 +49,9 @@ enum IndexState:
 
 object IndexState:
   def fromArray(arr: Array[Byte]): IndexState =
-    if arr.length != 1 then throw new java.io.IOException(s"Malformed IndexState: ${arr.length} bytes")
-    fromProto(codec.IndexState.fromValue(arr(0).toInt))
+    val m = codec.IndexStateRecord.parseFrom(arr)
+    checkVersion(m.formatVersion, "IndexStateRecord")
+    fromProto(m.state)
 
   private[impl] def fromProto(p: codec.IndexState): IndexState = p match
     case codec.IndexState.INDEX_ACTIVE => Active
@@ -120,12 +122,16 @@ object FenceState:
     checkVersion(m.formatVersion, "FenceState")
     FenceState(m.epoch, uuidFrom(m.owner), m.released)
 
-case class LeaseState(instanceId: UUID, holder: String, renewedAt: HLCTimestamp, openFloor: Long):
+/** One instance's lease. `leaseExpiry` is the holder's own: every judge of the lease uses it, never its own options */
+case class LeaseState(instanceId: UUID, holder: String, renewedAt: HLCTimestamp, openFloor: Long,
+                      leaseExpiry: FiniteDuration):
   def toArray: Array[Byte] =
-    codec.LeaseState(FormatVersion, uuidBytes(instanceId), holder, renewedAt.asLong, openFloor).toByteArray
+    codec.LeaseState(FormatVersion, uuidBytes(instanceId), holder, renewedAt.asLong, openFloor,
+      leaseExpiry.toMillis).toByteArray
 
 object LeaseState:
   def fromArray(arr: Array[Byte]): LeaseState =
     val m = codec.LeaseState.parseFrom(arr)
     checkVersion(m.formatVersion, "LeaseState")
-    LeaseState(uuidFrom(m.instanceId), m.holder, HLCTimestamp(m.renewedAt), m.openFloor)
+    if m.leaseExpiryMillis <= 0 then throw new java.io.IOException(s"Malformed LeaseState: lease expiry ${m.leaseExpiryMillis}")
+    LeaseState(uuidFrom(m.instanceId), m.holder, HLCTimestamp(m.renewedAt), m.openFloor, m.leaseExpiryMillis.millis)

@@ -14,7 +14,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Executors, ScheduledExecutorService, ScheduledFuture, TimeUnit}
 import scala.collection.mutable.ArrayBuffer
-import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
@@ -54,7 +53,8 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
   // ---- Periodic passes ----
 
   /** Runs a pass now, then one `reclaimInterval` after each pass ends, so passes never overlap. A failed pass is
-    * logged and the next one runs as usual. A second call does nothing; after `stop` it does nothing
+    * logged and the next one runs as usual, except that a pass failing `WriterFenced` stops the passes: the writer
+    * lost the lock for good. A second call does nothing; after `stop` it does nothing
     */
   def start(): Unit =
     if started.compareAndSet(false, true) then schedule(0L)
@@ -68,6 +68,9 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       next.foreach(_.cancel(false))
       next = None
 
+  /** True once the periodic passes have stopped: by `stop`, or after a pass found the writer fenced */
+  private[lucene] def isStopped: Boolean = stopped.get()
+
   private def schedule(delayMillis: Long): Unit = synchronized:
     if !stopped.get() then
       next = Some(Reclaimer.timer.schedule((() => pass()): Runnable, delayMillis, TimeUnit.MILLISECONDS))
@@ -77,12 +80,17 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       val run =
         try runOnce()
         catch case NonFatal(e) => Future.failed(e)
-      run.onComplete: r =>
-        r match
-          case Success(report) => logger.debug(s"Reclaim pass of ${index.name}: $report")
-          case Failure(e) =>
-            if !stopped.get() then logger.warn(s"Reclaim pass of ${index.name} failed, retrying next interval: $e")
-        schedule(options.reclaimInterval.toMillis)
+      run.onComplete:
+        case Success(report) =>
+          logger.debug(s"Reclaim pass of ${index.name}: $report")
+          schedule(options.reclaimInterval.toMillis)
+        case Failure(e) if isFenced(e) =>
+          // Every later pass would fail the same way: this writer lost the lock for good
+          if !stopped.getAndSet(true) then
+            logger.info(s"Reclaimer of ${index.name} stops: the writer lock was taken over or released")
+        case Failure(e) =>
+          if !stopped.get() then logger.warn(s"Reclaim pass of ${index.name} failed, retrying next interval: $e")
+          schedule(options.reclaimInterval.toMillis)
 
   // ---- One pass ----
 
@@ -147,7 +155,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     * meanwhile is kept. Any other failure fails the pass: registrations are judged against the leases left
     */
   private def removeExpired(all: Map[UUID, LeaseState], now: HLCTimestamp): Future[Int] =
-    val expired = all.values.filter(l => LeaseManager.isExpired(l, now, options.leaseExpiry)).toList
+    val expired = all.values.filter(l => LeaseManager.isExpired(l, now)).toList
     expired.foldLeft(Future.successful(0)): (acc, l) =>
       acc.flatMap(n => removeLease(l.instanceId, now).map(r => if r then n + 1 else n))
 
@@ -157,7 +165,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     retrying: _ =>
       tree(Keys.LeasesTree, settled()).get(key).flatMap:
         case None => Future.successful(sent.get) // gone: by this call's attempt of unknown outcome, or by the owner's stop
-        case Some(vs) if !LeaseManager.isExpired(LeaseState.fromArray(vs.value.bytes), now, options.leaseExpiry) =>
+        case Some(vs) if !LeaseManager.isExpired(LeaseState.fromArray(vs.value.bytes), now) =>
           Future.successful(false) // renewed since it was read
         case Some(vs) =>
           sent.set(true)
@@ -207,7 +215,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
           case Failure(e) => Future.failed(e)
           case Success(state) =>
             leasesFor(ctx, state).flatMap: leases =>
-              val stale = state.contents.filter((k, _) => Reclaimer.staleRegistration(k, leases, ctx.now, options.leaseExpiry))
+              val stale = state.contents.filter((k, _) => Reclaimer.staleRegistration(k, leases, ctx.now))
               if stale.nonEmpty then
                 removeRegistrations(entry, stale).map(_ => None)
               else if state.contents.nonEmpty then
@@ -297,11 +305,11 @@ object Reclaimer:
     t.setDaemon(true)
     t
 
-  /** True iff the registration `key` cannot be a live open: its instance has no lease, its lease is expired at `now`,
-    * or its sequence is below the lease's open floor
+  /** True iff the registration `key` cannot be a live open: its instance has no lease, its lease is expired at `now`
+    * (by the lease's own expiry), or its sequence is below the lease's open floor
     */
-  def staleRegistration(key: Key, leases: Map[UUID, LeaseState], now: HLCTimestamp, expiry: FiniteDuration): Boolean =
+  def staleRegistration(key: Key, leases: Map[UUID, LeaseState], now: HLCTimestamp): Boolean =
     val (id, seq) = Keys.parseReaderKey(key)
     leases.get(id) match
       case None => true
-      case Some(l) => LeaseManager.isExpired(l, now, expiry) || seq < l.openFloor
+      case Some(l) => LeaseManager.isExpired(l, now) || seq < l.openFloor

@@ -5,7 +5,7 @@ import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig,
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
 import org.apache.lucene.store.{AlreadyClosedException, IOContext, LockObtainFailedException}
 
-import io.github.aspen_ddp.lucene.impl.{Blocking, FileTable}
+import io.github.aspen_ddp.lucene.impl.{Blocking, FileState, FileTable}
 
 import scala.concurrent.duration.*
 
@@ -173,3 +173,40 @@ class AspenDirectorySuite extends LuceneAspenSuite:
           (onObtain, periodic, afterClose)
         finally dir.close()
     yield res should be ((true, true, false))
+
+  atest("an output created under write.lock cannot complete its file once the lock is closed"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          val lock = dir.obtainLock("write.lock")
+          val out = dir.createOutput("x", IOContext.DEFAULT)
+          out.writeInt(7)
+          lock.close()
+          val e = intercept[java.io.IOException](out.close())
+          val entry = Blocking.await(new FileTable(index, opts)(using executionContext).lookup("x", client),
+            10.seconds, "lookup").get
+          (e.getClass.getSimpleName, entry.state)
+        finally dir.close()
+    yield res should be (("WriterFenced", FileState.Writing))
+
+  atest("a lock whose release failed is obtained again by the same directory, and the old lock is invalid"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          Seq("write.lock", "other.lock").map: name =>
+            val old = dir.obtainLock(name)
+            dir.beforeLockRelease = () => throw new java.io.IOException("injected release failure")
+            try intercept[java.io.IOException](old.close())
+            finally dir.beforeLockRelease = () => ()
+            val again = dir.obtainLock(name)
+            val stale = intercept[Exception](old.ensureValid())
+            again.ensureValid()
+            intercept[LockObtainFailedException](dir.obtainLock(name))
+            again.close()
+            stale.isInstanceOf[AlreadyClosedException]
+        finally dir.close()
+    yield res should be (Seq(true, true))

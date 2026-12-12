@@ -2,11 +2,12 @@ package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.lucene.impl.*
 import org.apache.lucene.index.IndexFileNames
-import org.apache.lucene.store.{AlreadyClosedException, Directory, IOContext, IndexInput, IndexOutput, Lock}
+import org.apache.lucene.store.{AlreadyClosedException, Directory, IOContext, IndexInput, IndexOutput, Lock, LockObtainFailedException}
 import scribe.Logging
 
 import java.io.IOException
 import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.{Collections, Set as JSet}
 import scala.concurrent.ExecutionContext
@@ -27,6 +28,11 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   /** The fence of the `write.lock` while this instance holds it: set on obtain, cleared when that lock is closed */
   private val writerFence = new AtomicReference[Option[FenceHolder]](None)
   private val heldLock = new AtomicReference[Option[Lock]](None)
+  /** Names of the locks this instance holds and has not closed. A name absent here is not held by any live lock of
+    * this directory, so a fence this instance owns under it was left unreleased (a failed release) and may be taken
+    * again
+    */
+  private val heldNames = ConcurrentHashMap.newKeySet[String]()
   private val tempCounter = new AtomicLong(java.util.concurrent.ThreadLocalRandom.current().nextLong())
 
   private def fence: Option[FenceHolder] = writerFence.get()
@@ -54,8 +60,11 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   override def createOutput(name: String, context: IOContext): IndexOutput =
     ensureOpen()
-    val entry = await(table.create(name, fence), s"creating $name", 2)
-    new AspenIndexOutput(name, entry, table, index, () => fence, options)
+    val held = fence
+    val entry = await(table.create(name, held), s"creating $name", 2)
+    // The output keeps the fence held now: after this lock is released or taken over it fails WriterFenced, and it
+    // never completes unfenced
+    new AspenIndexOutput(name, entry, table, index, held, options)
 
   override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
     ensureOpen()
@@ -78,10 +87,23 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     ensureOpen()
     AspenIndexInput.open(name, index, table, leases, options, context)
 
+  /** Fails `LockObtainFailedException` at once if this directory holds the lock already. Otherwise it may take over a
+    * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`)
+    */
   override def obtainLock(name: String): Lock =
     ensureOpen()
-    val holder = await(Fence.obtain(index, name, leases, options), s"obtaining lock $name", 3)
-    val lock = new AspenLock(holder, index, leases, options)
+    if !heldNames.add(name) then
+      throw new LockObtainFailedException(s"Lock $name of ${index.name} is already held by this directory")
+    val holder =
+      try await(Fence.obtain(index, name, leases, options, reclaimOwn = true), s"obtaining lock $name", 3)
+      catch
+        case e: Throwable =>
+          heldNames.remove(name)
+          throw e
+    val lock = new AspenLock(holder, index, leases, options, () => beforeLockRelease())
+    // The first close frees the name; a later close of this lock must not free it from a newer lock of the name
+    val forgotten = new AtomicBoolean(false)
+    def forget(): Unit = if forgotten.compareAndSet(false, true) then heldNames.remove(name)
     if name == AspenDirectory.WriteLock then
       val mine = Some(holder)
       writerFence.set(mine)
@@ -91,10 +113,12 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
       lazy val wrapped: Lock = new Lock:
         override def ensureValid(): Unit = lock.ensureValid()
         override def close(): Unit =
-          reclaimer.stop()
-          writerFence.compareAndSet(mine, None)
-          heldLock.compareAndSet(self, None)
-          lock.close()
+          try
+            reclaimer.stop()
+            writerFence.compareAndSet(mine, None)
+            heldLock.compareAndSet(self, None)
+            lock.close()
+          finally forget()
       heldLock.set(self)
       if closed.get() then
         // The directory closed while the lock was being obtained: close() may have missed it
@@ -102,7 +126,12 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         throw new AlreadyClosedException(s"AspenDirectory(${index.name}) is closed")
       reclaimer.start()
       wrapped
-    else lock
+    else
+      new Lock:
+        override def ensureValid(): Unit = lock.ensureValid()
+        override def close(): Unit =
+          try lock.close()
+          finally forget()
 
   override def getPendingDeletions(): JSet[String] =
     ensureOpen()
@@ -116,6 +145,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name} on close: $e")
       try Blocking.await(leases.stop(), options.ioTimeout * 2, "stopping the lease")
       catch case NonFatal(e) => logger.warn(s"Could not stop the lease of ${index.name} on close: $e")
+
+  /** Tests: runs before each lock's release, so a test can make the release fail */
+  @volatile private[lucene] var beforeLockRelease: () => Unit = () => ()
 
   /** Tests: stops renewing this instance's lease without removing it or its registrations, as a crash does */
   private[lucene] def stopLeaseRenewal(): Unit = leases.stopRenewing()

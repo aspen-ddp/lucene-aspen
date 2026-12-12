@@ -52,8 +52,9 @@ class LeaseManagerSuite extends LuceneAspenSuite:
       all.keySet should be (Set(lm.instanceId))
       all(lm.instanceId).holder should be ("test")
       all(lm.instanceId).openFloor should be (0L)
-      LeaseManager.isExpired(all(lm.instanceId), HLCTimestamp.now, 30.seconds) should be (false)
-      LeaseManager.isExpired(all(lm.instanceId), HLCTimestamp(HLCTimestamp.now.asLong + (3600000L << 16)), 30.seconds) should be (true)
+      all(lm.instanceId).leaseExpiry should be (opts.leaseExpiry)
+      LeaseManager.isExpired(all(lm.instanceId), HLCTimestamp.now) should be (false)
+      LeaseManager.isExpired(all(lm.instanceId), HLCTimestamp(HLCTimestamp.now.asLong + (3600000L << 16))) should be (true)
 
   atest("register inserts one key per file however often it is opened; the last unregister deletes it"):
     for

@@ -102,7 +102,7 @@ private[lucene] object IndexDeletion:
       // Taken before the leases are read, so a lease judged expired was expired when it was read
       val now = HLCTimestamp.now
       LeaseManager.readAll(index, settled()).flatMap: leases =>
-        val live = leases.values.count(l => !LeaseManager.isExpired(l, now, options.leaseExpiry))
+        val live = leases.values.count(l => !LeaseManager.isExpired(l, now))
         if live > 0 then Future.failed(new IndexInUse(name, live)) else Future.unit
 
     /** Writes `Deleting` under the revision read. The `state` key's revision after the change if this call made it,

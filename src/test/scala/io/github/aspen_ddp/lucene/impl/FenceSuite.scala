@@ -69,16 +69,22 @@ class FenceSuite extends LuceneAspenSuite:
       results.count(_.isRight) should be (1)
       results.collect { case Left(e) => e }.forall(_.isInstanceOf[LockObtainFailedException]) should be (true)
 
+  /** An owner that stops renewing at once yet never counts itself lost (its monotonic clock stands still): its lease
+    * expires, and only the fence revision can fence it
+    */
+  private def stalled(index: AspenIndex): Future[LeaseManager] =
+    val lm = new LeaseManager(index, opts, () => 0L)
+    lm.start().map: _ =>
+      lm.stopRenewing()
+      lm
+
   atest("takeover after the owner's lease expires; old ensureValid throws WriterFenced"):
-    // The owner renews hourly, so its lease expires as far as the taker is concerned, yet the owner does not
-    // consider itself lost: only the fence revision can fence it
-    val slow = opts.copy(leaseRenewInterval = 1.hour, leaseExpiry = 1.hour)
     for
       index <- newIndex()
-      a <- started(index, slow)
+      a <- stalled(index)
       b <- started(index)
-      h1 <- Fence.obtain(index, "write.lock", a, slow)
-      lockA = new AspenLock(h1, index, a, slow)
+      h1 <- Fence.obtain(index, "write.lock", a, opts)
+      lockA = new AspenLock(h1, index, a, opts)
       _ <- blockingly(lockA.ensureValid())
       early <- Fence.obtain(index, "write.lock", b, opts).failed
       _ <- Future(Thread.sleep(1300))(using scala.concurrent.ExecutionContext.global)
@@ -108,7 +114,6 @@ class FenceSuite extends LuceneAspenSuite:
     yield st should be (FenceState(2, b.instanceId, released = false))
 
   atest("a transaction guarded by a stale FenceHolder aborts"):
-    val slow = opts.copy(leaseRenewInterval = 1.hour, leaseExpiry = 1.hour)
     def guarded(index: AspenIndex, h: FenceHolder, name: String): Future[Unit] =
       client.transact: tx =>
         given Transaction = tx
@@ -117,9 +122,9 @@ class FenceSuite extends LuceneAspenSuite:
           Value(Array[Byte](1)), requireDoesNotExist = true)), Nil)
     for
       index <- newIndex()
-      a <- started(index, slow)
+      a <- stalled(index)
       b <- started(index)
-      stale <- Fence.obtain(index, "write.lock", a, slow)
+      stale <- Fence.obtain(index, "write.lock", a, opts)
       _ <- Future(Thread.sleep(1300))(using scala.concurrent.ExecutionContext.global)
       fresh <- Fence.obtain(index, "write.lock", b, opts)
       e <- guarded(index, stale, "x").failed

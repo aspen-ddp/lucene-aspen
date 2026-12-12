@@ -14,7 +14,9 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
                                   readAheadBlocks: Int = 8,
                                   blockCache: BlockCache = BlockCache.shared,
                                   ioTimeout: FiniteDuration = 60.seconds,
-                                  holder: String = DirectoryOptions.localHostName)
+                                  holder: String = DirectoryOptions.localHostName):
+  require(leaseRenewInterval < leaseExpiry,
+    s"leaseRenewInterval ($leaseRenewInterval) must be shorter than leaseExpiry ($leaseExpiry)")
 
 object DirectoryOptions:
   /** Names the instance's host in its lease, for operators; nothing depends on it */

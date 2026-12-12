@@ -17,8 +17,6 @@ import scala.util.Random
 class ReclaimerSuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(leaseRenewInterval = 100.millis, leaseExpiry = 1.second, ioTimeout = 10.seconds,
     writeBufferSize = 1024, blockSize = 512, holder = "test")
-  /** A reader instance that never renews: its lease expires after `leaseExpiry` and it then counts itself lost */
-  private val unrenewed = opts.copy(leaseRenewInterval = 1.hour)
 
   private def randomBytes(n: Int): Array[Byte] =
     val b = new Array[Byte](n)
@@ -44,7 +42,7 @@ class ReclaimerSuite extends LuceneAspenSuite:
     for
       e <- s.table.create(name, None)
       _ <- blockingly:
-        val out = new AspenIndexOutput(name, e, s.table, s.index, () => None, opts)(using executionContext)
+        val out = new AspenIndexOutput(name, e, s.table, s.index, None, opts)(using executionContext)
         out.writeBytes(bytes, 0, bytes.length)
         out.close()
       entry <- s.table.lookup(name, client).map(_.get)
@@ -75,14 +73,20 @@ class ReclaimerSuite extends LuceneAspenSuite:
     val lm = new LeaseManager(index, o)
     lm.start().map(_ => lm)
 
+  /** A reader instance that never renews: its lease expires after `leaseExpiry` and it then counts itself lost */
+  private def unrenewed(index: AspenIndex): Future[LeaseManager] =
+    started(index, opts).map: lm =>
+      lm.stopRenewing()
+      lm
+
   atest("staleRegistration: no lease, expired lease and below-floor keys are stale; a live open key is not"):
     val now = HLCTimestamp.now
     val live = UUID.randomUUID()
     val expired = UUID.randomUUID()
     val leases = Map(
-      live -> LeaseState(live, "h", now, openFloor = 5),
-      expired -> LeaseState(expired, "h", HLCTimestamp(now.asLong - (60000L << 16)), openFloor = 0))
-    def stale(id: UUID, seq: Long) = Reclaimer.staleRegistration(Keys.readerKey(id, seq), leases, now, 30.seconds)
+      live -> LeaseState(live, "h", now, openFloor = 5, leaseExpiry = 30.seconds),
+      expired -> LeaseState(expired, "h", HLCTimestamp(now.asLong - (60000L << 16)), openFloor = 0, leaseExpiry = 30.seconds))
+    def stale(id: UUID, seq: Long) = Reclaimer.staleRegistration(Keys.readerKey(id, seq), leases, now)
     val results = List(stale(UUID.randomUUID(), 7), stale(expired, 3), stale(live, 4), stale(live, 5), stale(live, 9))
     Future.successful(results should be (List(true, true, true, false, false)))
 
@@ -171,8 +175,8 @@ class ReclaimerSuite extends LuceneAspenSuite:
     for
       s <- setup()
       entry <- write(s, "f", 10000)
-      reader <- started(s.index, unrenewed)
-      in <- open(s, reader, "f", unrenewed)
+      reader <- unrenewed(s.index)
+      in <- open(s, reader, "f")
       _ <- s.table.delete("f", None)
       _ <- blockingly(Thread.sleep(1500))
       report <- s.reclaimer.runOnce()
@@ -215,8 +219,8 @@ class ReclaimerSuite extends LuceneAspenSuite:
     for
       s <- setup()
       _ <- write(s, "f", 10000)
-      reader <- started(s.index, unrenewed)
-      in <- open(s, reader, "f", unrenewed)
+      reader <- unrenewed(s.index)
+      in <- open(s, reader, "f")
       first <- blockingly { in.seek(10); in.readByte() }
       _ <- s.table.delete("f", None)
       _ <- blockingly(Thread.sleep(1500))
@@ -325,9 +329,10 @@ class ReclaimerSuite extends LuceneAspenSuite:
     for
       s <- setup()
       _ <- write(s, "f", 10000)
-      reader = new LeaseManager(s.index, unrenewed, () => 0L)
+      reader = new LeaseManager(s.index, opts, () => 0L)
       _ <- reader.start()
-      in <- open(s, reader, "f", unrenewed)
+      _ = reader.pauseRenewal()
+      in <- open(s, reader, "f")
       _ <- s.table.delete("f", None)
       _ <- blockingly(Thread.sleep(1500))
       // The reader renews once the file is freed: its lease is gone by then, so the renewal bumps its generation
@@ -343,3 +348,47 @@ class ReclaimerSuite extends LuceneAspenSuite:
       lost should be (false)
       reader.generation should be (1L)
       failure.get shouldBe a [LeaseLost]
+
+  atest("a lease is judged by its holder's own expiry: a long one outlives a judge's short expiry"):
+    val long = opts.copy(leaseExpiry = 1.hour)
+    for
+      s <- setup()
+      _ <- write(s, "f", 100)
+      // Renews never and never counts itself lost: only its stored expiry keeps it
+      reader = new LeaseManager(s.index, long, () => 0L)
+      _ <- reader.start()
+      _ = reader.stopRenewing()
+      in <- open(s, reader, "f", long)
+      _ <- Fence.obtain(s.index, "other.lock", reader, long)
+      _ <- s.table.delete("f", None)
+      _ <- Future(Thread.sleep(1300))(using scala.concurrent.ExecutionContext.global)
+      report <- s.reclaimer.runOnce()
+      leases <- LeaseManager.readAll(s.index, client)
+      taker <- started(s.index, opts)
+      takeover <- Fence.obtain(s.index, "other.lock", taker, opts).failed
+      _ <- taker.stop()
+      _ <- s.stop()
+      deletion <- io.github.aspen_ddp.lucene.AspenIndex.delete(client, testName, options = opts).failed
+      _ <- blockingly(in.close())
+      _ <- reader.stop()
+    yield
+      report should be (ReclaimReport(0, 1, 0))
+      leases.contains(reader.instanceId) should be (true)
+      takeover shouldBe a [org.apache.lucene.store.LockObtainFailedException]
+      deletion shouldBe a [io.github.aspen_ddp.lucene.IndexInUse]
+
+  atest("the periodic passes stop once a pass finds the writer fenced"):
+    for
+      s <- setup()
+      _ <- write(s, "f", 100)
+      _ <- s.table.delete("f", None)
+      // Releasing moves the fence: the reclaimer's holder is stale
+      _ <- blockingly(new AspenLock(s.fence, s.index, s.writer, opts).close())
+      _ = s.reclaimer.start()
+      stopped <- blockingly:
+        val deadline = 5.seconds.fromNow
+        while !s.reclaimer.isStopped && !deadline.isOverdue() do Thread.sleep(20)
+        s.reclaimer.isStopped
+      _ = s.reclaimer.stop()
+      _ <- s.stop()
+    yield stopped should be (true)

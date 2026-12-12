@@ -119,11 +119,17 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
       scheduler.foreach(_.shutdownNow())
       scheduler = None
 
+  /** Tests: stops the scheduled renewals but still allows `renewNow`, for a reader whose renewal is merely late */
+  private[lucene] def pauseRenewal(): Unit =
+    lock.synchronized:
+      scheduler.foreach(_.shutdownNow())
+      scheduler = None
+
   // ---- Leases ----
 
   private def leaseValue(): Value =
     val floor = lock.synchronized(open.headOption.getOrElse(nextSeq))
-    Value(LeaseState(instanceId, options.holder, HLCTimestamp.now, floor).toArray)
+    Value(LeaseState(instanceId, options.holder, HLCTimestamp.now, floor, options.leaseExpiry).toArray)
 
   private def insertLease(): Future[Unit] =
     retrying(): _ =>
@@ -330,5 +336,7 @@ object LeaseManager:
       Future.unit
     .map(_ => found.synchronized(found.toMap))
 
-  /** True when the lease was last renewed more than `expiry` before `now` */
-  def isExpired(l: LeaseState, now: HLCTimestamp, expiry: FiniteDuration): Boolean = (now - l.renewedAt) > expiry
+  /** True when the lease was last renewed more than its holder's own `leaseExpiry` before `now`. The judge's options
+    * never enter into it, so instances with different expiries judge each other's leases alike
+    */
+  def isExpired(l: LeaseState, now: HLCTimestamp): Boolean = (now - l.renewedAt) > l.leaseExpiry

@@ -27,7 +27,8 @@ index's metadata allocator. `AspenIndex.create` makes the name, the root and its
 taken name fails `IndexNameInUse` and no name resolves to nothing; `AspenIndex.open` fails `NoSuchIndex` for an unknown
 name and for an index whose state is `Deleting`.
 
-The root holds `config` (the configuration below), `state` (`Active`, or `Deleting` while the index is being deleted)
+The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored
+record: `Active`, or `Deleting` while the index is being deleted)
 and one empty tiered key-value list (ordered by unsigned bytes, nodes on the metadata allocator) under each of the keys
 `files`, `chunks`, `pending`, `leases` and `locks`.
 
@@ -50,7 +51,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 | file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count, readers object pointer |
 | chunk map | file id + chunk index | chunk pointer |
 | pending deletions | deletion HLC + file id | the deleted file entry, reclaim phase (`Pending`/`Freeing`) |
-| leases | instance id | holder, last-renewed HLC, open floor |
+| leases | instance id | holder, last-renewed HLC, open floor, the holder's `leaseExpiry` |
 
 Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
 chunk except a file's last is full, so the chunk for an offset is a division.
@@ -59,15 +60,24 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 
 - `createOutput` inserts a `Writing` entry (must not exist). Writes are buffered (1 MiB) and appended to the current
   chunk; a new chunk is allocated in the transaction that adds it to the chunk map. `close` marks the entry `Complete`,
-  after which the file is durable and readable everywhere, so `sync` only waits and `syncMetaData` is a no-op.
+  after which the file is durable and readable everywhere, so `sync` and `syncMetaData` are no-ops (an output's
+  writes are durable once it closes). `close` completes only the file the output created: an entry of the name with
+  another file id (deleted and created again) is `NoSuchFileException`. An output created while `write.lock` is held
+  keeps that lock's fence to the end, so after the lock is released or taken over its flushes and `close` fail
+  `WriterFenced` and its file stays `Writing`; it never completes unfenced.
 - Each lock is a fence object, as in amoeba-disk (`Fence.obtain`, `AspenLock`). Its first use allocates the fence
   DataObject (epoch 0, released) and inserts its pointer under the lock's name in the `locks` tree in one transaction
   (`requireDoesNotExist`); a racing first use re-reads and uses the winner's. Taking the lock overwrites the fence with
   `epoch + 1`, the instance id and `released = false`, requiring the revision read, so two racing takeovers cannot
   both win. A takeover is allowed when the fence is released or the owner's instance lease is absent or expired
-  (`LeaseManager.isExpired`, the lease is the heartbeat), judged from settled reads; otherwise it fails
-  `LockObtainFailedException`. The holder keeps the revision its takeover committed at. An unknown outcome is
-  recognised by the fence being owned by this instance at the epoch written.
+  (`LeaseManager.isExpired`, by the expiry stored in that lease; the lease is the heartbeat), judged from settled
+  reads; otherwise it fails `LockObtainFailedException`. The holder keeps the revision its takeover committed at. An
+  unknown outcome is recognised by the fence being owned by this instance at the epoch written.
+- `AspenDirectory` tracks the lock names it holds. Obtaining one it holds fails `LockObtainFailedException` at once.
+  For a name it does not hold, a fence still owned by this instance (a release that failed, or a failed takeover whose
+  release failed) may be taken over too: no live lock of the directory holds it, and the takeover bumps the epoch, so
+  a stale holder of the old revision is fenced. Without this a failed release would wedge the lock while the
+  directory stayed open, since its renewing lease keeps others out.
 - `ensureValid` settled-reads the fence: a revision other than the holder's, or a lost lease, is `WriterFenced`; a read
   that fails or times out is an `IOException`. `close` overwrites the fence with `released = true` at the holder's
   revision, so the next writer need not wait out the lease; if the fence has moved (taken over) it does nothing, and a
@@ -81,8 +91,10 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   so far). Both are retried by `LeaseManager.retrying`. After an unknown outcome a new chunk is recognised by its chunk
   key existing, an append by `readAppendPosition` showing the revision of an attempted transaction. Appends are not
   fenced; a fenced writer fails `WriterFenced` fast on the next chunk or `close`. A content IDA that cannot append is
-  `UnsupportedContentIda`. Flush and `close` block (bounded by `ioTimeout`); a failed flush breaks the output, so later
-  writes and `close` throw `IOException` and the entry stays `Writing`. `close` flushes and completes the entry.
+  `UnsupportedContentIda`. Flush and `close` block (each Aspen step bounded by `ioTimeout`, the call by a small
+  multiple); a failed flush breaks the output, so later writes and `close` throw `IOException` and the entry stays
+  `Writing`. `close` flushes and completes the entry. A fence that was freed (a forced `AspenIndex.delete`) is
+  `WriterFenced` at once, as a moved one is.
 - `rename` is one transaction, so a Lucene commit (`pending_segments_N` to `segments_N`) is one atomic Aspen
   transaction.
 
@@ -130,24 +142,26 @@ Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
 
 ## Deletion and reader leases
 
-`deleteFile` removes the name at once and moves the entry to pending deletions. A file's content is freed only
-when no instance has it open, decided by transactions colliding rather than by clocks. Time is used only to judge
-that a lease has expired, and that judgement assumes clocks roughly agree: it compares the reclaimer's HLC with the
-`renewedAt` the reader's own clock wrote. A reader whose clock lags by more than `leaseExpiry - leaseRenewInterval`
-(25 s by default) can have its live lease judged expired, and files it is reading freed. Its reads of the freed chunks
-then fail with a plain `IOException` until its next renewal finds the lease gone and bumps its generation, and with
-`LeaseLost` after that. They never return wrong data.
+`deleteFile` removes the name at once and moves the entry to pending deletions. A file's content is freed only when no
+instance has it open, decided by transactions colliding rather than by clocks. Time is used only to judge that a lease
+has expired, and that judgement assumes clocks roughly agree: it compares the reclaimer's HLC with the `renewedAt` the
+reader's own clock wrote, against the `leaseExpiry` the reader stored in its lease. Every judge (the reclaimer, a fence
+takeover, `AspenIndex.delete`) uses the lease's stored expiry, never its own options, so instances with different
+expiries judge each other correctly. `DirectoryOptions` requires `leaseRenewInterval < leaseExpiry`. A reader whose
+clock lags by more than `leaseExpiry - leaseRenewInterval` (25 s by default) can have its live lease judged expired, and
+files it is reading freed. Its reads of the freed chunks then fail with a plain `IOException` until its next renewal
+finds the lease gone and bumps its generation, and with `LeaseLost` after that. They never return wrong data.
 
-**Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt,
-openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval`
-(default 5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read
-revision (the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as
-expired) it is re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An
-instance is *lost* when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock. `stop` deletes
-the key, best effort. A lease insert (at `start`, or a renewal's re-insert) reads the root's `state` and fails
-`NoSuchIndex` if the index is `Deleting` or freed; otherwise it guards the `state` key at the revision it read
-(`Transaction.guardKeys`, a shared guard that folds into the root update the first insert into the empty `leases` tree
-makes). So no directory starts on an index being deleted (see "Closing and deleting an index").
+**Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt, openFloor,
+leaseExpiry)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval` (default
+5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision
+(the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as expired) it is
+re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is *lost*
+when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock. `stop` deletes the key, best effort. A
+lease insert (at `start`, or a renewal's re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is
+`Deleting` or freed; otherwise it guards the `state` key at the revision it read (`Transaction.guardKeys`, a shared
+guard that folds into the root update the first insert into the empty `leases` tree makes). So no directory starts on an
+index being deleted (see "Closing and deleting an index").
 
 **Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence
 numbers are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local
@@ -166,9 +180,10 @@ phase `Pending`, in one fenced transaction. `getPendingDeletions()` is empty: th
 **Reclaimer** (`Reclaimer`). It runs in the instance holding `write.lock`, the only writer: `AspenDirectory` starts it
 when it obtains that lock, with a pass at once and then one `reclaimInterval` (default 10 s) after each pass ends, so
 passes never overlap; it stops when that lock is closed (directory close closes it). A failed pass is logged and the
-next runs as usual. Every reclaimer transaction is guarded by the lock's fence, so a writer that was taken over fails
-`WriterFenced` at its next transaction; nothing depends on `stop` running. A pass (`runOnce`, returning
-`ReclaimReport(filesFreed, filesPinned, leasesRemoved)`):
+next runs as usual, except that a pass failing `WriterFenced` stops the passes (the writer lost the lock for good).
+Every reclaimer transaction is guarded by the lock's fence, so a writer that was taken over fails `WriterFenced` at its
+next transaction; nothing depends on `stop` running. A pass (`runOnce`, returning `ReclaimReport(filesFreed,
+filesPinned, leasesRemoved)`):
 
 1. Reads every lease (settled) and deletes each one expired at the time taken before the read, at the revision read;
    a lease renewed meanwhile is kept. Leases are removed before registrations are judged, so a slow instance whose
@@ -212,8 +227,8 @@ unknown outcome that committed is recognised. A failure surfaces as an `IOExcept
 1. **Mark or confirm `Deleting`.** A call frees only after its own transaction wrote `state = Deleting`, either as
    the *mark* (`Active` to `Deleting`, under the key's revision as read) or as a *confirmation* (`Deleting` rewritten
    under the revision `R` at which the call observed it). A non-forced call writes either only after a settled lease
-   read, begun after it observed the state, found no unexpired lease (`LeaseManager.isExpired` with
-   `options.leaseExpiry`, the reclaimer's judgement, against an HLC taken before the read); otherwise it fails
+   read, begun after it observed the state, found no unexpired lease (`LeaseManager.isExpired` by each lease's stored
+   expiry, the reclaimer's judgement, against an HLC taken before the read); otherwise it fails
    `IndexInUse(name, liveLeases)`. A forced call skips the lease read but still marks or confirms.
    - *Marking an `Active` index.* Unless `force`, a lease check comes first (it only spares opens the mark when the
      index is plainly in use). Every lease insert guards the `state` key as `Active` at its revision, so an insert
@@ -304,8 +319,8 @@ objects those name would not be freed.
 - **Aspen.** A running Aspen system and an `AspenClient` connected to it. The index's content allocator must be a pool
   (or allocation group) with a Replication or RandomAccessReedSolomon IDA; the metadata allocator may be any.
 - **Clocks and pauses.** Hosts' clocks agree well within `leaseExpiry - leaseRenewInterval` (25 s by default, e.g. via
-  NTP), and instances are not paused longer than `leaseExpiry` (30 s). Both can be raised through `DirectoryOptions`;
-  all instances of an index, and `AspenIndex.delete`, should use the same `leaseExpiry`.
+  NTP), and instances are not paused longer than `leaseExpiry` (30 s). Both can be raised through `DirectoryOptions`,
+  per instance: each lease carries its holder's expiry and is judged by it.
 - **A writer for reclamation.** Deleted files are freed only while an instance holds `write.lock`. An index that is
   only read accumulates no garbage; an index whose writer was closed for good keeps the files deleted by its last
   commits until a writer opens again (or the index is deleted).
@@ -314,8 +329,8 @@ objects those name would not be freed.
 - **Crash-only.** Nothing depends on `close`: leases and locks of crashed instances expire, half-written files are
   deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, and an interrupted `AspenIndex.delete`
   resumes when called again.
-- **Bounded calls.** Every blocking call waits at most `ioTimeout` (60 s; operations of several steps a small multiple)
-  and fails with an `IOException` rather than hang when Aspen is unavailable.
+- **Bounded calls.** Each Aspen step of a blocking call is bounded by `ioTimeout` (60 s), and calls of several steps
+  wait a small multiple of it; they fail with an `IOException` rather than hang when Aspen is unavailable.
 - **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
   10.6.1) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
   chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:

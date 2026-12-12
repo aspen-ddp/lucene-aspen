@@ -73,18 +73,19 @@ Refresh a reader with `DirectoryReader.openIfChanged` as usual.
 | Option | Default | |
 |---|---|---|
 | `leaseRenewInterval` | 5 s | how often the directory renews its lease |
-| `leaseExpiry` | 30 s | when an unrenewed lease counts as expired: a crashed writer's lock can be taken, a crashed reader's files freed |
+| `leaseExpiry` | 30 s | when this directory's unrenewed lease counts as expired: a crashed writer's lock can be taken, a crashed reader's files freed. Stored in the lease; must exceed `leaseRenewInterval` |
 | `reclaimInterval` | 10 s | how often the writer frees deleted files no reader has open |
 | `reclaimBatch` | 64 | objects freed per transaction |
 | `writeBufferSize` | 1 MiB | bytes an output buffers before appending to Aspen |
 | `blockSize` | 64 KiB | unit of reading and caching |
 | `readAheadBlocks` | 8 | blocks loaded ahead of sequential and merge reads |
 | `blockCache` | `BlockCache.shared` (256 MiB per JVM) | the cache of blocks read |
-| `ioTimeout` | 60 s | the longest any call waits before failing with an `IOException` |
+| `ioTimeout` | 60 s | the bound on each Aspen step before it fails with an `IOException`; calls of several steps wait a small multiple |
 | `holder` | the host name | names the instance in its lease, for operators |
 
-Use the same `leaseExpiry` for every directory of an index, and pass it to `AspenIndex.delete` (`options`). Hosts'
-clocks must agree within `leaseExpiry - leaseRenewInterval`; see "Operational requirements" in the design document.
+Each lease is judged by the `leaseExpiry` its own directory stored in it, so directories of one index may use
+different expiries, and `AspenIndex.delete` judges them the same way whatever its `options`. Hosts' clocks must agree
+within `leaseExpiry - leaseRenewInterval`; see "Operational requirements" in the design document.
 
 ## Building
 

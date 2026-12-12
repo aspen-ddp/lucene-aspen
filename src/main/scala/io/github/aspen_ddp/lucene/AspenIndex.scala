@@ -114,7 +114,7 @@ object AspenIndex:
     yield index
 
   /** Deletes the index `name` and frees everything it holds. Fails `NoSuchIndex` if there is none and `IndexInUse`
-    * while unexpired leases exist (judged with `options.leaseExpiry`), unless `force`. It first marks the index
+    * while unexpired leases exist (each judged by its own stored expiry), unless `force`. It first marks the index
     * `Deleting`, after which `open` fails `NoSuchIndex` and no directory can start on it, then frees its fences, file
     * chunks and readers objects, trees and root in batched transactions, and removes the name last. If it fails or
     * crashes midway, calling it again resumes; a resume too fails `IndexInUse` while unexpired leases exist (unless

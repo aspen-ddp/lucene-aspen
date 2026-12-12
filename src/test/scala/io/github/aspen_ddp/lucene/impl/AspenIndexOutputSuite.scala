@@ -11,8 +11,8 @@ import scala.util.Random
 class AspenIndexOutputSuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(ioTimeout = 10.seconds, writeBufferSize = 1024, holder = "test")
 
-  private def output(index: AspenIndex, t: FileTable, name: String, fence: () => Option[FenceHolder] = () => None) =
-    t.create(name, fence()).map(e => new AspenIndexOutput(name, e, t, index, fence, opts)(using executionContext))
+  private def output(index: AspenIndex, t: FileTable, name: String, fence: Option[FenceHolder] = None) =
+    t.create(name, fence).map(e => new AspenIndexOutput(name, e, t, index, fence, opts)(using executionContext))
 
   /** Writes `bytes` in odd-sized slices */
   private def writeAll(out: AspenIndexOutput, bytes: Array[Byte]): Unit =
@@ -138,7 +138,7 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       lm = new LeaseManager(index, opts)
       _ <- lm.start()
       h <- Fence.obtain(index, "write.lock", lm, opts)
-      out <- output(index, t, "a", () => Some(h))
+      out <- output(index, t, "a", Some(h))
       _ <- blockingly(new AspenLock(h, index, lm, opts).close())
       lm2 = new LeaseManager(index, opts)
       _ <- lm2.start()
@@ -159,3 +159,22 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       r._3.isDefined should be (true)
       (elapsed < 8.seconds) should be (true)
       e.state should be (FileState.Writing)
+
+  atest("an output cannot complete another file later created under its name"):
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      writing <- output(index, t, "a")
+      _ <- t.delete("a", None)
+      a2 <- t.create("a", None)
+      failedWriting <- blockingly(writing.close()).failed
+      afterWriting <- t.lookup("a", client).map(_.get)
+      complete <- output(index, t, "c")
+      _ <- t.delete("c", None)
+      c2 <- output(index, t, "c")
+      _ <- blockingly(c2.close())
+      failedComplete <- blockingly(complete.close()).failed
+    yield
+      failedWriting shouldBe a [java.nio.file.NoSuchFileException]
+      afterWriting should be (a2)
+      failedComplete shouldBe a [java.nio.file.NoSuchFileException]

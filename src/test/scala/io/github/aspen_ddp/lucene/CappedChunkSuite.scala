@@ -26,7 +26,7 @@ class CappedChunkSuite extends LuceneAspenSuite:
         IndexConfig(poolAllocatorId, poolAllocatorId))(using executionContext)
       t = new FileTable(index, opts)(using executionContext)
       e <- t.create("big", None)
-      out = new AspenIndexOutput("big", e, t, index, () => None, opts)(using executionContext)
+      out = new AspenIndexOutput("big", e, t, index, None, opts)(using executionContext)
       _ <- blockingly:
         out.writeBytes(bytes, 0, bytes.length)
         out.close()

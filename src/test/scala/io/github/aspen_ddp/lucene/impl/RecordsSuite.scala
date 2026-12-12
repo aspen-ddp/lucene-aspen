@@ -38,8 +38,10 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     val f = FenceState(42, UUID.randomUUID(), false)
     FenceState.fromArray(f.toArray) shouldBe f
     FenceState.fromArray(FenceState.Initial.toArray) shouldBe FenceState.Initial
-    val l = LeaseState(UUID.randomUUID(), "host-1", HLCTimestamp(123456789L), 77L)
+    val l = LeaseState(UUID.randomUUID(), "host-1", HLCTimestamp(123456789L), 77L, scala.concurrent.duration.Duration(30, "s"))
     LeaseState.fromArray(l.toArray) shouldBe l
+    // A lease without its holder's expiry cannot be judged
+    an [IOException] should be thrownBy LeaseState.fromArray(codec.LeaseState.parseFrom(l.toArray).withLeaseExpiryMillis(0).toByteArray)
 
   test("chunk keys sort by index and fall in the file's range"):
     val id = UUID.randomUUID()
@@ -78,3 +80,13 @@ class RecordsSuite extends AnyFunSuite with Matchers:
       codec.PendingEntry(1, Some(FileEntry(UUID.randomUUID(), FileState.Complete, 1, 1, 1, kvp).toMessage),
         codec.ReclaimPhase.Unrecognized(99)).toByteArray)
     an [IOException] should be thrownBy IndexState.fromProto(codec.IndexState.Unrecognized(99))
+
+  test("IndexState is stored as a versioned record: a bare enum byte is rejected"):
+    for s <- IndexState.values do IndexState.fromArray(s.toArray) shouldBe s
+    an [IOException] should be thrownBy IndexState.fromArray(Array[Byte](1))
+    an [IOException] should be thrownBy IndexState.fromArray(Array[Byte](0))
+
+  test("DirectoryOptions requires leaseRenewInterval < leaseExpiry"):
+    import scala.concurrent.duration.*
+    an [IllegalArgumentException] should be thrownBy
+      io.github.aspen_ddp.lucene.DirectoryOptions(leaseRenewInterval = 30.seconds, leaseExpiry = 30.seconds)
