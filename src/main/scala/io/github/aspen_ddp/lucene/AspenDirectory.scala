@@ -19,7 +19,7 @@ import scala.util.control.NonFatal
   * See docs/Design.md
   */
 final class AspenDirectory private (val index: AspenIndex, val options: DirectoryOptions)
-                                   (using ExecutionContext) extends Directory with Logging:
+                                   (using ec: ExecutionContext) extends Directory with Logging:
 
   private val leases = new LeaseManager(index, options)
   private val table = new FileTable(index, options)
@@ -40,6 +40,12 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   private[lucene] val tempCounter = new AtomicLong(java.util.concurrent.ThreadLocalRandom.current().nextLong())
 
   private def fence: Option[FenceHolder] = writerFence.get()
+
+  /** The fence of the `write.lock` while this instance holds it */
+  private[lucene] def heldWriterFence: Option[FenceHolder] = fence
+
+  /** The context this directory runs its Aspen work on */
+  private[lucene] def executionContext: ExecutionContext = ec
 
   private def await[T](f: scala.concurrent.Future[T], what: String, scale: Int = 1): T =
     Blocking.await(f, options.ioTimeout * scale, s"$what in ${index.name}")

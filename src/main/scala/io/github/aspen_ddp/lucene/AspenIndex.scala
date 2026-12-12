@@ -36,6 +36,14 @@ object AspenIndex:
   /** Preferred size of the nodes of the index's trees, reduced to the metadata allocator's limit */
   private val PreferredNodeSize = 64 * 1024
 
+  /** The root value of an empty tree of the index: unsigned byte order, nodes on `metadata` at the preferred size
+    * reduced to its limit
+    */
+  private[lucene] def emptyTreeValue(metadata: ObjectAllocator): Value =
+    val nodeSize = NodeAllocator.fittingNodeSize(PreferredNodeSize,
+      NodeAllocator.nodeSizeLimit(metadata, TreeKind.KeyValueObjects))
+    Value(Root(0, ByteArrayKeyOrdering, None, new NodeAllocator(metadata.client, List(metadata.allocatorId -> nodeSize))).encode())
+
   /** Creates the index `name`. Fails `IndexNameInUse` if the name is taken (by a racing create too) and
     * `UnsupportedContentIda` if the content allocator cannot append and range-read. The stored chunk size is
     * `config.chunkSize` capped at the content allocator's `maxObjectSize`. Each Aspen step is bounded by
@@ -48,10 +56,7 @@ object AspenIndex:
     def createAll(record: IndexConfigRecord, metadata: ObjectAllocator): Future[KeyValueObjectPointer] =
       client.transact: tx =>
         given Transaction = tx
-        val nodeSize = NodeAllocator.fittingNodeSize(PreferredNodeSize,
-          NodeAllocator.nodeSizeLimit(metadata, TreeKind.KeyValueObjects))
-        val emptyTree = Value(Root(0, ByteArrayKeyOrdering, None,
-          new NodeAllocator(client, List(metadata.allocatorId -> nodeSize))).encode())
+        val emptyTree = emptyTreeValue(metadata)
         val content = Map(
           Keys.RootConfig -> Value(record.toArray),
           Keys.RootState -> Value(IndexState.Active.toArray),

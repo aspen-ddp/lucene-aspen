@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
-import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyAlreadyExists, Value}
@@ -45,17 +45,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
     * until the timeout
     */
   private[impl] def guarded[T](fence: Option[FenceHolder])(attempt: => Future[T]): Future[T] =
-    attempt.recoverWith:
-      case aborted: TransactionAborted =>
-        fence match
-          case None => Future.failed(aborted)
-          case Some(h) =>
-            client.settledReaderBy(options.ioTimeout.fromNow).read(h.pointer).transformWith:
-              case scala.util.Success(st) if st.revision != h.revision =>
-                Future.failed(StopRetrying(new WriterFenced("The writer lock was taken over by another writer")))
-              case scala.util.Failure(i: InvalidObject) if i.provesDeletion =>
-                Future.failed(StopRetrying(new WriterFenced("The writer lock's fence was freed: the index was deleted")))
-              case _ => Future.failed(aborted)
+    FileTable.guarded(client, options, fence)(attempt)
 
   /** Creates the file `name` in state `Writing`, with its own empty readers object. Fails `FileAlreadyExistsException`
     * if the name exists
@@ -256,3 +246,30 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
                   Value(PendingEntry(entry, ReclaimPhase.Pending).toArray), requireDoesNotExist = true)), Nil)
               _ <- tree(Keys.FilesTree, timed).prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
             yield ()).map(_ => entry.fileId)
+
+object FileTable:
+  /** `FileTable.guarded` for any caller: an attempt that ends aborted while `fence` has moved on or was freed ends the
+    * retrying with `WriterFenced`
+    */
+  private[impl] def guarded[T](client: AspenClient, options: DirectoryOptions, fence: Option[FenceHolder])
+                              (attempt: => Future[T])(using ExecutionContext): Future[T] =
+    attempt.recoverWith:
+      case aborted: TransactionAborted =>
+        fence match
+          case None => Future.failed(aborted)
+          case Some(h) =>
+            fencedBy(client, options, h).flatMap:
+              case Some(fenced) => Future.failed(StopRetrying(fenced))
+              case None => Future.failed(aborted)
+
+  /** `WriterFenced` if the fence has moved on since `holder` took it, or was freed (a forced index delete); `None` if
+    * it is still the holder's, or cannot be read
+    */
+  private[impl] def fencedBy(client: AspenClient, options: DirectoryOptions, holder: FenceHolder)
+                            (using ExecutionContext): Future[Option[WriterFenced]] =
+    client.settledReaderBy(options.ioTimeout.fromNow).read(holder.pointer).transform:
+      case scala.util.Success(st) if st.revision != holder.revision =>
+        scala.util.Success(Some(new WriterFenced("The writer lock was taken over by another writer")))
+      case scala.util.Failure(i: InvalidObject) if i.provesDeletion =>
+        scala.util.Success(Some(new WriterFenced("The writer lock's fence was freed: the index was deleted")))
+      case _ => scala.util.Success(None)
