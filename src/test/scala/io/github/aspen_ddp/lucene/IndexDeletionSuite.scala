@@ -352,3 +352,22 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       _ <- nameIsFree(testName)
     yield gone should be (true)
 
+  Seq(false, true).foreach: force =>
+    atest(s"a delete overtaken by another, after which the name is used again, leaves the new index alone (force = $force)"):
+      @volatile var recreated: Option[AspenIndex] = None
+      for
+        (_, objects) <- populated()
+        // This call read the old root; another call deletes that index completely and a new one takes the name
+        _ <- IndexDeletion.run(client, testName, force, opts, afterRootRead = once(() =>
+          for
+            _ <- AspenIndex.delete(client, testName)
+            fresh <- newIndex(testName)
+          yield recreated = Some(fresh)))
+        gone <- allGone(objects)
+        opened <- AspenIndex.open(client, testName)
+        state <- client.read(opened.root)
+      yield
+        gone should be (true)
+        opened.root should be (recreated.get.root)
+        impl.IndexState.fromArray(state.contents(impl.Keys.RootState).value.bytes) should be (impl.IndexState.Active)
+

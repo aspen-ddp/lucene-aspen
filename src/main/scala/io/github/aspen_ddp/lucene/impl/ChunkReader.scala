@@ -60,10 +60,6 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
       val to = math.min(end, start + data.length)
       System.arraycopy(data, (from - start).toInt, dst, off + (from - pos).toInt, (to - from).toInt)
 
-  /** Copies the file's bytes `[pos, pos + len)` into `dst` from `off`, once all of them have loaded */
-  def read(pos: Long, dst: Array[Byte], off: Int, len: Int): Future[Unit] =
-    blocks(pos, len).map(copy(_, pos, dst, off, len))
-
   /** Starts loading the blocks covering `[pos, pos + len)`, clipped to the file, that are not cached */
   def prefetch(pos: Long, len: Long): Unit =
     val from = math.max(0L, pos)

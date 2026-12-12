@@ -14,6 +14,7 @@ import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, IndexInUse, NoS
 import java.io.IOException
 import java.util.UUID
 import scala.concurrent.duration.Deadline
+import scala.util.{Failure, Success}
 import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
@@ -33,17 +34,30 @@ private[lucene] object IndexDeletion:
     * confirmation is sent.
     *
     * Another call may complete the deletion while this one runs, freeing what this one reads. A read that Aspen proves
-    * freed makes this call start over once: it then finds what the other left (the name alone, which it removes) or
-    * nothing, and succeeds, as a resume does
+    * freed makes this call start over once, for the index it first resolved: if the name is gone, or now names another
+    * index (created after the other call removed the name), that index is gone and this call succeeds without touching
+    * the new one; otherwise it finds what the other left (the name alone, which it removes) and succeeds, as a resume
+    * does. The restart shares the first attempt's deadline for the change to `Deleting`
     */
   def run(client: AspenClient, name: String, force: Boolean, options: DirectoryOptions, until: Phase = Phase.Done,
           afterCheck: () => Future[Unit] = () => Future.unit, afterRootRead: () => Future[Unit] = () => Future.unit,
           beforeConfirm: () => Future[Unit] = () => Future.unit)(using ExecutionContext): Future[Unit] =
+    val deletion = new Run(client, name, options, beforeConfirm)
+    // The index the first attempt resolved the name to: a restart deletes only that one
+    @volatile var resolved: Option[UUID] = None
+
     def steps(): Future[Unit] =
-      val deletion = new Run(client, name, options, beforeConfirm)
+      client.getRegisteredId(AspenIndex.RegistryNamespace, name).transformWith:
+        case Failure(_: NoSuchElementException) =>
+          if resolved.isDefined then Future.unit else Future.failed(new NoSuchIndex(name))
+        case Failure(e) => Future.failed(e)
+        case Success(uuid) if resolved.exists(_ != uuid) => Future.unit // the name now names a new index
+        case Success(uuid) =>
+          resolved = Some(uuid)
+          stepsFor(uuid)
+
+    def stepsFor(uuid: UUID): Future[Unit] =
       for
-        uuid <- client.getRegisteredId(AspenIndex.RegistryNamespace, name).recoverWith:
-          case _: NoSuchElementException => Future.failed(new NoSuchIndex(name))
         root <- client.getRegisteredKeyValueObject(uuid).map(Some(_)).recover:
           case _: NoSuchElementException => None // only the name is left: a crash between two of its removals
         state <- root.fold(Future.successful(None))(deletion.readRoot)
@@ -57,9 +71,8 @@ private[lucene] object IndexDeletion:
       yield ()
     steps().recoverWith:
       case e if provesFreed(e) =>
-        // Freed under this call: by another call completing the deletion. Gone altogether is success
-        steps().recover:
-          case _: NoSuchIndex => ()
+        // Freed under this call: by another call completing the deletion of the index it resolved
+        steps()
     .recoverWith:
       case e: IOException => Future.failed(e)
       case e => Future.failed(new IOException(s"Deleting index $name failed: $e", e))
@@ -77,7 +90,8 @@ private[lucene] object IndexDeletion:
     private def settled(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
 
     /** The change to `Deleting`, with its lease checks and every confirmation, mark and resume it cycles through, is
-      * bounded by one `ioTimeout` from its start. A revert, which only undoes this call's mark, has its own
+      * bounded by one `ioTimeout` from its start, shared by the restart `run` may make. A revert, which only undoes this
+      * call's mark, has its own
       */
     private var markingBy: Option[Deadline] = None
 
@@ -126,7 +140,9 @@ private[lucene] object IndexDeletion:
                 refuseIfInUse(index).recoverWith:
                   case e: IndexInUse =>
                     // A directory came up between the check and the mark: it keeps the index. If a confirmation won
-                    // instead, the confirming call frees it, and this call still fails
+                    // instead, the confirming call frees it, and this call fails IndexInUse; unless the confirming
+                    // call freed the root before this revert (or this check) read it: then this call starts over
+                    // (see `run`), finds the index gone and succeeds
                     revert(index, mark).flatMap(_ => Future.failed(e))
           yield ()
 

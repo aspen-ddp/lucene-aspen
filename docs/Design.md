@@ -236,10 +236,13 @@ depends on it: an unreleased lock or lease expires.
 and everything it holds. It fails `NoSuchIndex` for an unknown name. Every transaction contains a pin (a refcount change
 or a write at a required revision) and is retried by `LeaseManager.retrying`, re-reading first, so an attempt of unknown
 outcome that committed is recognised. A failure surfaces as an `IOException`. The change to `Deleting` (step 1, with its
-lease checks and every mark, confirmation and resume it cycles through) is bounded by one `ioTimeout` from its start; a
-revert has its own. Two deletes may run at once: one that finds an object it reads freed by the other (Aspen proves it
-deleted) starts over once, and finds what the other left (the name alone, which it removes) or nothing, and succeeds, as
-a resume does.
+lease checks and every mark, confirmation and resume it cycles through) is bounded by one `ioTimeout` from its start,
+across the restart below; a revert has its own. Two deletes may run at once: one that finds an object it reads freed by
+the other (Aspen proves it deleted) starts over once, for the index it first resolved the name to. If the name is gone,
+or now names another index (created after the other call removed the name), that index is gone: the call succeeds and
+leaves the new index alone. Otherwise it finds what the other left (the name alone, which it removes) and succeeds, as a
+resume does. So a marker whose revert, or whose second lease check, finds the root already freed by a confirming call
+succeeds rather than failing `IndexInUse`: the index it meant to keep is gone either way.
 
 1. **Mark or confirm `Deleting`.** A call frees only after its own transaction wrote `state = Deleting`, either as
    the *mark* (`Active` to `Deleting`, under the key's revision as read) or as a *confirmation* (`Deleting` rewritten
@@ -255,12 +258,12 @@ a resume does.
      marker's second check is clean it frees without confirming, as only it can revert `R1`.
    - *Resuming a `Deleting` index* (found so at the start, or marked by another call meanwhile) always confirms, and
      never reverts: finding an unexpired lease, it fails `IndexInUse` and leaves the index `Deleting`.
-   A confirmation and a revert both require the key at the revision they read, so they exclude each other: if the
-   revert wins, the confirmation aborts and its retry finds `Active` and takes the marking path; if the confirmation
-   wins, the revert aborts and that call fails `IndexInUse` while the confirming call frees the index. So no revert can
-   bring back a half-freed index. Mark, confirmation and revert recognise their own commits of unknown outcome by the
-   key being at one of their attempts' revisions. From the mark on, `AspenIndex.open` fails `NoSuchIndex` and no
-   directory can start on the index.
+   A confirmation and a revert both require the key at the revision they read, so they exclude each other: if the revert
+   wins, the confirmation aborts and its retry finds `Active` and takes the marking path; if the confirmation wins, the
+   revert aborts and that call fails `IndexInUse` while the confirming call frees the index (or succeeds, if the root
+   was freed before its revert read it; see above). So no revert can bring back a half-freed index. Mark, confirmation
+   and revert recognise their own commits of unknown outcome by the key being at one of their attempts' revisions. From
+   the mark on, `AspenIndex.open` fails `NoSuchIndex` and no directory can start on the index.
 2. **Fences.** Every lock's fence object is freed, first, so a writer left open by a forced delete can change no
    metadata: its transactions share a lock on the fence, which fails once the fence is freed, and a freed fence cannot
    be obtained.

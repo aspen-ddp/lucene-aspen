@@ -448,10 +448,12 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
     cache.get(BlockKey(entry.fileId, 0, 512, 512), second.future)
     val chunks = new ChunkReader(entry, Vector(null), null, cache, 512)(using executionContext)
     val dst = new Array[Byte](1024)
-    val read = chunks.read(0, dst, 0, 1024)
+    // As AspenIndexInput reads: wait for the blocks, then copy them on this thread
+    val reading = blockingly(Blocking.await(chunks.blocks(0, 1024), 10.seconds, "bulk read"))
+      .map(loaded => chunks.copy(loaded, 0, dst, 0, 1024))
     first.failure(new IOException("boom"))
     for
-      failure <- read.failed
+      failure <- reading.failed
       _ = second.success(Array.fill[Byte](512)(7))
       _ <- second.future
       _ <- blockingly(Thread.sleep(100))
