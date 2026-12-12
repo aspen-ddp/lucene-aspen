@@ -390,3 +390,34 @@ class IndexDeletionSuite extends LuceneAspenSuite:
         opened.root should be (recreated.get.root)
         impl.IndexState.fromArray(state.contents(impl.Keys.RootState).value.bytes) should be (impl.IndexState.Active)
 
+
+  atest("delete frees every log segment and the logs tree"):
+    for
+      index <- newIndex()
+      // Two logs of 1000-byte records in 4096-byte segments: several segments each
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            for name <- Seq("ops", "other") do
+              val log = new AspenLog(dir, name, "h1")
+              (0 until 15).foreach(i => impl.Blocking.await(log.append(Array.fill[Byte](1000)(i.toByte)), 30.seconds,
+                "append"))
+          finally lock.close()
+        finally dir.close()
+      segments <- Future.sequence(Seq("ops", "other").map(name =>
+        new impl.LogStore(index, name, opts)(using executionContext).segments(0, Long.MaxValue, client)))
+      logNodes <- nodes(index.tree(Keys.RootLogs))
+      objects <- allObjects(index)
+      _ <- AspenIndex.delete(client, testName)
+      segmentsGone <- allGone(segments.flatten.map(_.pointer).toVector)
+      nodesGone <- allGone(logNodes)
+      gone <- allGone(objects)
+      _ <- nameIsFree(testName)
+    yield
+      all(segments.map(_.size)) should be >= 3
+      logNodes should not be empty
+      segmentsGone should be (true)
+      nodesGone should be (true)
+      gone should be (true)

@@ -241,7 +241,7 @@ private[lucene] object IndexDeletion:
       values(index, Keys.LocksTree).flatMap(vs => freeAll(vs.map(v => DataObjectPointer(v.value.bytes))))
 
     /** Every chunk, then every readers object (of the files, and of the pending deletions not yet `Freeing`) and the
-      * NRT checkpoint object, if one was published
+      * NRT checkpoint object, if one was published, then every segment of every log, if the root has `logs`
       */
     private def freeFiles(index: AspenIndex): Future[Unit] =
       for
@@ -255,14 +255,28 @@ private[lucene] object IndexDeletion:
             .collect { case pe if pe.phase == ReclaimPhase.Pending => pe.entry.readers }
         checkpoint = root.contents.get(Keys.RootNrt).map(vs => DataObjectPointer(vs.value.bytes))
         _ <- freeAll(readers ++ checkpoint)
+        segments <- if root.contents.contains(Keys.RootLogs) then logSegments(index) else Future.successful(Vector.empty)
+        _ <- freeAll(segments)
       yield ()
 
+    /** The pointer of every segment of every log: the `logs` tree's segment keys (its state keys hold no pointer) */
+    private def logSegments(index: AspenIndex): Future[Vector[ObjectPointer]] =
+      val found = ArrayBuffer.empty[ObjectPointer]
+      index.tree(Keys.RootLogs, Some(settled())).foreach: (_, k, vs) =>
+        if Keys.isLogSegmentKey(k) then
+          found.synchronized(found += DataObjectPointer(vs.value.bytes))
+        Future.unit
+      .map(_ => found.synchronized(found.toVector))
+
     /** Deletes every tree's entries and nodes, then clears its root (Aspen's `deleteTree`, which resumes a tree left
-      * half deleted). The objects the entries name were freed already
+      * half deleted): the five every index has, then `logs` if the root has it. The objects the entries name were freed
+      * already
       */
     private def freeTrees(index: AspenIndex): Future[Unit] =
-      TreeKeys.foldLeft(Future.unit): (acc, key) =>
-        acc.flatMap(_ => retrying(_ => index.tree(key).deleteTree(None)))
+      settled().read(index.root).flatMap: root =>
+        val keys = if root.contents.contains(Keys.RootLogs) then TreeKeys :+ Keys.RootLogs else TreeKeys
+        keys.foldLeft(Future.unit): (acc, key) =>
+          acc.flatMap(_ => retrying(_ => index.tree(key).deleteTree(None)))
 
     private def values(index: AspenIndex, key: Key): Future[Vector[ValueState]] =
       val found = ArrayBuffer.empty[ValueState]

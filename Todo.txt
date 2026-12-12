@@ -9,14 +9,15 @@ replicas; these items are what it lacks.
 
 1. Durable translog in Aspen
    OpenSearch acknowledges a write only once its operation is in the remote translog, so acknowledged
-   writes survive the loss of every node and a promoted primary replays them. Here only committed data
-   survives a writer crash. Lucene has no translog, so this is a component beside AspenDirectory, for the
-   Solr and OpenSearch adapters and for applications: an append-only operation log per index, stored in Aspen
-   (appended DataObjects, rolled at the chunk size), written under the write.lock fence so a fenced writer
-   cannot append, and replayed by the next writer from the generation its last commit recorded. A commit can
-   record the generation it covers and trim the log behind it in the same transaction that renames
-   segments_N, which OpenSearch cannot do atomically. Needs its own spec: durability modes (per request,
-   per interval), batching appends of concurrent requests, and how adapters map their own translog API to it.
+   writes survive the loss of every node and a promoted primary replays them.
+   Done in this project: the core log, AspenLog (docs/Design.md, "Durable operation log"): an append-only
+   operation log per index in Aspen, appended in fenced batches under write.lock (group commit), read and
+   replayed by the next writer from the position its last commit recorded (AspenLog.commitData), trimmed
+   and reset to a new history by the owner.
+   Next: the OpenSearch TranslogManager over it, in ../lucene-aspen-opensearch (spec
+   docs/superpowers/specs/2026-12-12-durable-translog-design.md), keeping no local translog files.
+   Later: record the log position and trim the log in the transaction that renames segments_N, which
+   OpenSearch cannot do atomically; today the commit and the trim are separate transactions.
 
 2. Faster writer failover
    A crashed writer's lock can be taken only once its lease expires (leaseExpiry, 30 s); OpenSearch promotes

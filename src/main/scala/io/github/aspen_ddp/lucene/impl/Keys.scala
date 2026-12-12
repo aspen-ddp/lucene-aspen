@@ -79,6 +79,12 @@ object Keys:
   def logSegmentRange(name: String): (Key, Key) =
     (logSegmentKey(name, 0), Key(logNameBytes(name) :+ 0x02.toByte))
 
+  /** True for a segment key of any log, false for a state key: a log name holds no byte below 0x20, so the byte nine
+    * from a state key's end (a name byte, or none) is never the 0x01 that byte is in a segment key
+    */
+  def isLogSegmentKey(k: Key): Boolean =
+    k.bytes.length > 1 + java.lang.Long.BYTES && k.bytes(k.bytes.length - 1 - java.lang.Long.BYTES) == 0x01.toByte
+
   def segmentNumberOf(k: Key): Long = ByteBuffer.wrap(k.bytes).getLong(k.bytes.length - java.lang.Long.BYTES)
 
   /** A log name is a key prefix: it must not be empty or hold a character that could pass for the separator bytes */

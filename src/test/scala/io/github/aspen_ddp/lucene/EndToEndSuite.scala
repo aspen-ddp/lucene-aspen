@@ -516,3 +516,48 @@ class EndToEndSuite extends LuceneAspenSuite:
           b.close()
     yield res should be ((ids("a", 0 until 10), true, true, true, ids("a", 0 until 10), true,
       ids("a", 0 until 5) ++ ids("b", 0 until 5)))
+
+  atest("acknowledged operations survive a writer crash and are replayed by the next writer"):
+    val utf8 = java.nio.charset.StandardCharsets.UTF_8
+    for
+      index <- newIndex()
+      res <- blockingly:
+        // Writer A logs each operation, and applies it only once the log acknowledged it
+        val a = open(index, fast)
+        val wa = new IndexWriter(a, config())
+        val logA = new AspenLog(a, "ops", "h1")
+        for i <- 0 until 200 do
+          await(logA.append(s"add $i".getBytes(utf8)))
+          wa.addDocument(doc(i.toString, "doc"))
+          if i == 99 then
+            wa.setLiveCommitData(Map(AspenLog.commitData("ops", logA.end)).asJava.entrySet())
+            wa.commit()
+        val b = open(index, fast)
+        a.stopLeaseRenewal() // A crashes: its writer, log and directory are dropped, nothing closed
+        try
+          // B takes over once A's lease expired, and replays the log from the position its last commit recorded
+          val (wb, refused) = takeOver(b, 20.seconds)
+          try
+            val from = AspenLog.committedPosition(wb.getLiveCommitData.asScala.map(e => e.getKey -> e.getValue).toMap
+              .asJava, "ops").get
+            val committed =
+              val r = DirectoryReader.open(wb)
+              try storedIds(r) finally r.close()
+            val logB = new AspenLog(b, "ops", "h1")
+            val applied = mutable.ArrayBuffer.empty[Int]
+            val cursor = logB.read(from)
+            try
+              cursor.foreach: (_, record) =>
+                val id = new String(record, utf8).stripPrefix("add ").toInt
+                if !committed.contains(id.toString) then
+                  wb.addDocument(doc(id.toString, "doc"))
+                  applied += id
+            finally cursor.close()
+            wb.setLiveCommitData(Map(AspenLog.commitData("ops", logB.end)).asJava.entrySet())
+            wb.commit()
+            val r = DirectoryReader.open(b)
+            val (docs, ids) = try (r.numDocs(), storedIds(r)) finally r.close()
+            (refused > 0, committed.size, applied.toVector, docs, ids == (0 until 200).map(_.toString).toSet)
+          finally wb.close()
+        finally b.close()
+    yield res should be ((true, 100, (100 until 200).toVector, 200, true))
