@@ -75,7 +75,7 @@ message NrtCheckpoint {
   uint32 format_version = 1;
   uint64 epoch = 2;              // the write.lock fence epoch of the publishing writer
   uint64 version = 3;            // SegmentInfos.getVersion()
-  uint64 base_generation = 4;    // SegmentInfos.getLastGeneration(): the newest commit this point builds on
+  int64 base_generation = 4;     // SegmentInfos.getLastGeneration(): the newest commit this point builds on (-1: none)
   bytes segment_infos = 5;       // SegmentInfos.write(IndexOutput) bytes
   repeated NamedFile files = 6;  // every file of SegmentInfos.files(true) except the segments file
 }
