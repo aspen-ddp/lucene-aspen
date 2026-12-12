@@ -296,3 +296,50 @@ class ReclaimerSuite extends LuceneAspenSuite:
     yield
       firstFreed should be (true)
       secondFreed should be (false)
+
+  atest("a registration of an instance whose lease began after the pass read the leases pins the file"):
+    @volatile var registered: Option[(LeaseManager, Registration)] = None
+    for
+      s <- setup()
+      entry <- write(s, "f", 5000)
+      _ <- s.table.delete("f", None)
+      // The new instance's lease and registration both commit after the pass read the leases
+      report <- s.reclaimer.runOnce(Int.MaxValue, afterLeases = () =>
+        for
+          lm <- started(s.index, opts)
+          r <- lm.register(entry)
+        yield registered = Some(lm -> r))
+      readersGone <- gone(entry.readers)
+      (lm, r) = registered.get
+      _ <- lm.unregister(r)
+      freed <- s.reclaimer.runOnce()
+      _ <- lm.stop()
+      _ <- s.stop()
+    yield
+      report should be (ReclaimReport(filesFreed = 0, filesPinned = 1, leasesRemoved = 0))
+      readersGone should be (false)
+      freed.filesFreed should be (1)
+
+  atest("a reader that is not lost by its own clock reads a chunk freed under its removed lease as LeaseLost"):
+    // The reader's monotonic clock stands still, so it never counts itself lost; its lease still expires by HLC
+    for
+      s <- setup()
+      _ <- write(s, "f", 10000)
+      reader = new LeaseManager(s.index, unrenewed, () => 0L)
+      _ <- reader.start()
+      in <- open(s, reader, "f", unrenewed)
+      _ <- s.table.delete("f", None)
+      _ <- blockingly(Thread.sleep(1500))
+      // The reader renews once the file is freed: its lease is gone by then, so the renewal bumps its generation
+      report <- s.reclaimer.runOnce(Int.MaxValue, afterFiles = () => reader.renewNow())
+      lost = reader.isLost
+      failure <- blockingly:
+        try { in.seek(9000); in.readByte(); None } catch case e: IOException => Some(e)
+      _ <- blockingly(in.close())
+      _ <- reader.stop()
+      _ <- s.stop()
+    yield
+      report.filesFreed should be (1)
+      lost should be (false)
+      reader.generation should be (1L)
+      failure.get shouldBe a [LeaseLost]

@@ -133,8 +133,12 @@ Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
 ## Deletion and reader leases
 
 `deleteFile` removes the name at once and moves the entry to pending deletions. A file's content is freed only
-when no instance has it open, decided by transactions colliding rather than by clocks; time only decides that a
-crashed instance's lease has expired.
+when no instance has it open, decided by transactions colliding rather than by clocks. Time is used only to judge
+that a lease has expired, and that judgement assumes clocks roughly agree: it compares the reclaimer's HLC with the
+`renewedAt` the reader's own clock wrote. A reader whose clock lags by more than `leaseExpiry - leaseRenewInterval`
+(25 s by default) can have its live lease judged expired, and files it is reading freed. Its reads of the freed chunks
+then fail with a plain `IOException` until its next renewal finds the lease gone and bumps its generation, and with
+`LeaseLost` after that. They never return wrong data.
 
 **Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt,
 openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval`

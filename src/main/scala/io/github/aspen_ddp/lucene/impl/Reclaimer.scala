@@ -16,6 +16,7 @@ import java.util.concurrent.{Executors, ScheduledExecutorService, ScheduledFutur
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
+import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
 
 /** What one pass did: files whose pending entry it removed, files a live registration kept, leases it removed */
@@ -75,7 +76,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     if !stopped.get() then
       val run =
         try runOnce()
-        catch case e: Throwable => Future.failed(e)
+        catch case NonFatal(e) => Future.failed(e)
       run.onComplete: r =>
         r match
           case Success(report) => logger.debug(s"Reclaim pass of ${index.name}: $report")
@@ -91,16 +92,22 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     */
   def runOnce(): Future[ReclaimReport] = runOnce(Int.MaxValue)
 
-  private[impl] def runOnce(batchLimit: Int): Future[ReclaimReport] =
+  /** `afterLeases` runs once the pass has read the leases it judges registrations by, `afterFiles` once every file was
+    * taken: tests change the leases there
+    */
+  private[impl] def runOnce(batchLimit: Int, afterLeases: () => Future[Unit] = () => Future.unit,
+                            afterFiles: () => Future[Unit] = () => Future.unit): Future[ReclaimReport] =
     // Taken before the leases are read, so a lease judged expired was expired when it was read
     val now = HLCTimestamp.now
     for
       all <- LeaseManager.readAll(index, settled())
       removed <- removeExpired(all, now)
       leases <- LeaseManager.readAll(index, settled())
+      _ <- afterLeases()
       entries <- pendingEntries()
       ctx = new Pass(leases, now)
       _ <- entries.foldLeft(Future.unit)((acc, e) => acc.flatMap(_ => reclaimFile(ctx, e._1, e._2, batchLimit)))
+      _ <- afterFiles()
     yield ReclaimReport(ctx.freed, ctx.pinned, removed)
 
   /** The leases snapshot of one pass and its counts. Passes run their files one at a time */
