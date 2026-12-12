@@ -18,8 +18,10 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
 
-/** What one pass did: files whose pending entry it removed, files a live registration kept, leases it removed */
-final case class ReclaimReport(filesFreed: Int, filesPinned: Int, leasesRemoved: Int)
+/** What one pass did: files whose pending entry it removed, files a live registration kept, leases it removed, and
+  * files whose step failed (logged, and left for the next pass)
+  */
+final case class ReclaimReport(filesFreed: Int, filesPinned: Int, leasesRemoved: Int, filesFailed: Int = 0)
 
 /** Frees deleted files once no live reader has them open, in the writer's instance. Every transaction is guarded by the
   * writer's fence, so a writer that was taken over stops at once with `WriterFenced`. See "Deletion and reader leases"
@@ -36,6 +38,9 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
   private var next: Option[ScheduledFuture[?]] = None
 
   private def settled(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
+
+  /** For walks of whole trees: every page read is settled and bounded by `ioTimeout` of its own */
+  private val walking: ObjectReader = new SettledPerRead(client, options.ioTimeout)
 
   private def tree(key: Key, reader: ObjectReader): TieredKeyValueList =
     index.tree(key, Some(reader))
@@ -108,24 +113,25 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     // Taken before the leases are read, so a lease judged expired was expired when it was read
     val now = HLCTimestamp.now
     for
-      all <- LeaseManager.readAll(index, settled())
+      all <- LeaseManager.readAll(index, walking)
       removed <- removeExpired(all, now)
-      leases <- LeaseManager.readAll(index, settled())
+      leases <- LeaseManager.readAll(index, walking)
       _ <- afterLeases()
       entries <- pendingEntries()
       ctx = new Pass(leases, now)
       _ <- entries.foldLeft(Future.unit)((acc, e) => acc.flatMap(_ => reclaimFile(ctx, e._1, e._2, batchLimit)))
       _ <- afterFiles()
-    yield ReclaimReport(ctx.freed, ctx.pinned, removed)
+    yield ReclaimReport(ctx.freed, ctx.pinned, removed, ctx.failed)
 
   /** The leases snapshot of one pass and its counts. Passes run their files one at a time */
   private final class Pass(@volatile var leases: Map[UUID, LeaseState], val now: HLCTimestamp):
     @volatile var freed = 0
     @volatile var pinned = 0
+    @volatile var failed = 0
 
   private def pendingEntries(): Future[Vector[(Key, PendingEntry)]] =
     val found = ArrayBuffer.empty[(Key, PendingEntry)]
-    tree(Keys.PendingTree, settled()).foreach: (_, k, vs) =>
+    tree(Keys.PendingTree, walking).foreach: (_, k, vs) =>
       found.synchronized(found += k -> PendingEntry.fromArray(vs.value.bytes))
       Future.unit
     .map(_ => found.synchronized(found.toVector).sortWith((a, b) => ByteArrayKeyOrdering.compare(a._1, b._1) < 0))
@@ -142,7 +148,9 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       case Settled.Freeing =>
         freeChunks(key, pe.entry, batchLimit).map(done => if done then ctx.freed += 1)
     .recover:
-      case e if !isFenced(e) => logger.warn(s"Reclaiming file ${pe.entry.fileId} of ${index.name} failed, retrying next pass: $e")
+      case e if !isFenced(e) =>
+        ctx.failed += 1
+        logger.warn(s"Reclaiming file ${pe.entry.fileId} of ${index.name} failed, retrying next pass: $e")
 
   private def isFenced(e: Throwable): Boolean = e match
     case _: WriterFenced => true
@@ -181,7 +189,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     if state.contents.keysIterator.forall(k => ctx.leases.contains(Keys.parseReaderKey(k)._1)) then
       Future.successful(ctx.leases)
     else
-      LeaseManager.readAll(index, settled()).map: fresh =>
+      LeaseManager.readAll(index, walking).map: fresh =>
         ctx.leases = fresh
         fresh
 
@@ -192,12 +200,14 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
 
   /** Removes the stale registrations of a `Pending` file; if none is left, frees its readers object and moves the
     * entry to `Freeing` in one transaction. Every attempt re-reads, so after an unknown outcome it finds the entry in
-    * `Freeing` (the free committed) or the stale keys gone (the removal committed)
+    * `Freeing` (the free committed) or the stale keys gone (the removal committed). After removing stale keys it
+    * looks again, as after a collision; the whole is bounded by `ioTimeout`, after which the file waits for the next
+    * pass
     */
   private def settlePending(ctx: Pass, key: Key, entry: FileEntry): Future[Settled] =
-    retrying(_ => pendingStep(ctx, key, entry)).flatMap:
-      case Some(s) => Future.successful(s)
-      case None => settlePending(ctx, key, entry) // stale keys were removed: look again
+    LeaseManager.retryingUntil(client, options.ioTimeout.fromNow, s"settling pending file ${entry.fileId}",
+      _ == Reclaimer.LookAgain): _ =>
+      pendingStep(ctx, key, entry).map(_.getOrElse(throw Reclaimer.LookAgain))
 
   /** One look at the file: `None` after removing stale keys, else what it settled at */
   private def pendingStep(ctx: Pass, key: Key, entry: FileEntry): Future[Option[Settled]] =
@@ -265,7 +275,7 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
       tree(Keys.PendingTree, reader).get(key).flatMap:
         case None => Future.successful(true)
         case Some(pvs) =>
-          remainingChunks(entry.fileId, reader).flatMap: chunks =>
+          remainingChunks(entry.fileId).flatMap: chunks =>
             val batch = chunks.take(options.reclaimBatch)
             val last = chunks.length <= options.reclaimBatch
             Future.sequence(batch.map((_, vs) => Reclaimer.refcountOf(DataObjectPointer(vs.value.bytes), reader))).flatMap: refcounts =>
@@ -285,15 +295,18 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
                   else Future.unit
               .map(_ => last)
 
-  private def remainingChunks(fileId: UUID, reader: ObjectReader): Future[Vector[(Key, ValueState)]] =
+  private def remainingChunks(fileId: UUID): Future[Vector[(Key, ValueState)]] =
     val (lo, hi) = Keys.chunkRange(fileId)
     val found = ArrayBuffer.empty[(Key, ValueState)]
-    tree(Keys.ChunksTree, reader).foreachInRange(lo, hi, (_, k, vs) =>
+    tree(Keys.ChunksTree, walking).foreachInRange(lo, hi, (_, k, vs) =>
       found.synchronized(found += k -> vs)
       Future.unit
     ).map(_ => found.synchronized(found.toVector).sortWith((a, b) => ByteArrayKeyOrdering.compare(a._1, b._1) < 0))
 
 object Reclaimer:
+  /** A `Pending` file's stale registrations were removed: look at it again */
+  private object LookAgain extends Exception("stale registrations removed") with scala.util.control.NoStackTrace
+
   /** The name of the timer thread below, which outlives every directory (crash-only: nothing stops it) */
   val ThreadName = "lucene-aspen-reclaimer"
 

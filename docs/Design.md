@@ -189,24 +189,26 @@ passes never overlap; it stops when that lock is closed (directory close closes 
 next runs as usual, except that a pass failing `WriterFenced` stops the passes (the writer lost the lock for good).
 Every reclaimer transaction is guarded by the lock's fence, so a writer that was taken over fails `WriterFenced` at its
 next transaction; nothing depends on `stop` running. A pass (`runOnce`, returning `ReclaimReport(filesFreed,
-filesPinned, leasesRemoved)`):
+filesPinned, leasesRemoved, filesFailed)`) walks whole trees with settled reads each bounded by `ioTimeout` of its own,
+so a large tree does not run out of time:
 
 1. Reads every lease (settled) and deletes each one expired at the time taken before the read, at the revision read;
    a lease renewed meanwhile is kept. Leases are removed before registrations are judged, so a slow instance whose
    registrations are removed always finds its lease gone, bumps its generation and reports `LeaseLost` rather than a
    bare error. (The spec ordered this last; doing it first changes nothing else.)
-2. Re-reads the leases, then takes each pending entry, oldest first. A file whose step fails is logged and left for
-   the next pass; `WriterFenced` ends the pass.
-3. Phase `Pending`: reads the readers object (settled). A key is stale (`Reclaimer.staleRegistration`) when its
-   instance has no lease, its lease is expired, or its sequence is below the lease's open floor. A key naming an
-   instance missing from the pass's leases makes it read the leases again, after the readers object, since a new
-   instance inserts its lease before it registers. Stale keys are deleted, each requiring its revision. If live keys
-   remain the file is *pinned* and waits for a later pass. If none remain, one transaction takes a `FullContentLock`
-   on the empty content, sets the readers object's refcount to 0 and moves the entry to `Freeing` (requiring its
-   revision). Aspen allows one content update and one refcount update of an object in a transaction (its TKVL frees
-   empty nodes the same way), so no extra Aspen operation was needed. A registration that got in first makes the
-   free abort, and the re-read finds the file pinned; one that comes after finds the object gone and fails
-   `NoSuchFileException`. So an open either keeps the file or fails; it never gets a freed file.
+2. Re-reads the leases, then takes each pending entry, oldest first. A file whose step fails is logged, counted in
+   `filesFailed` and left for the next pass; `WriterFenced` ends the pass.
+3. Phase `Pending`: reads the readers object (settled). A key is stale (`Reclaimer.staleRegistration`) when its instance
+   has no lease, its lease is expired, or its sequence is below the lease's open floor. A key naming an instance missing
+   from the pass's leases makes it read the leases again, after the readers object, since a new instance inserts its
+   lease before it registers. Stale keys are deleted, each requiring its revision, and the file is looked at again (all
+   of it within one `ioTimeout`, else it fails for this pass). If live keys remain the file is *pinned* and waits for a
+   later pass. If none remain, one transaction takes a `FullContentLock` on the empty content, sets the readers object's
+   refcount to 0 and moves the entry to `Freeing` (requiring its revision). Aspen allows one content update and one
+   refcount update of an object in a transaction (its TKVL frees empty nodes the same way), so no extra Aspen operation
+   was needed. A registration that got in first makes the free abort, and the re-read finds the file pinned; one that
+   comes after finds the object gone and fails `NoSuchFileException`. So an open either keeps the file or fails; it
+   never gets a freed file.
 4. Phase `Freeing`: frees the chunks in transactions of `reclaimBatch` (default 64): each sets the batch's refcounts
    to 0 (with `deferAllocationRelease`) and deletes their chunk keys at the revisions read; the batch that frees the
    last ones also deletes the pending entry. A crash resumes at the recorded phase and the chunk keys left.

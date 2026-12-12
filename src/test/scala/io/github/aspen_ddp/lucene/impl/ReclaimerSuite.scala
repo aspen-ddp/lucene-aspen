@@ -392,3 +392,23 @@ class ReclaimerSuite extends LuceneAspenSuite:
       _ = s.reclaimer.stop()
       _ <- s.stop()
     yield stopped should be (true)
+
+  atest("a file that cannot be reclaimed is counted failed and left for the next pass"):
+    for
+      s <- setup()
+      broken <- write(s, "broken", 100)
+      _ <- write(s, "fine", 100)
+      _ <- s.table.delete("broken", None)
+      _ <- s.table.delete("fine", None)
+      // The readers object of a Pending file is gone: only the reclaimer's own free may remove it, so this one is stuck
+      st <- client.read(broken.readers)
+      _ <- client.transact: tx =>
+        tx.setRefcount(broken.readers, st.refcount, st.refcount.update(0))
+        Future.unit
+      report <- s.reclaimer.runOnce()
+      left <- pending(s.index)
+      _ <- s.stop()
+    yield
+      report should be (ReclaimReport(filesFreed = 1, filesPinned = 0, leasesRemoved = 0, filesFailed = 1))
+      left.map(_.entry.fileId) should be (List(broken.fileId))
+
