@@ -5,7 +5,7 @@ import io.github.aspen_ddp.aspen.client.{AspenClient, GroupObjectAllocatorId, Ob
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, NodeAllocator, Root, TieredKeyValueList, TreeKind}
 import io.github.aspen_ddp.aspen.common.ida.{IDA, RandomAccessReedSolomon, Replication}
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, Key, KeyAlreadyExists, KeyValueObjectPointer, Value}
-import io.github.aspen_ddp.lucene.impl.{IndexConfigRecord, IndexState, Keys}
+import io.github.aspen_ddp.lucene.impl.{IndexConfigRecord, IndexDeletion, IndexState, Keys}
 
 import java.util.UUID
 import scala.concurrent.{ExecutionContext, Future}
@@ -112,6 +112,16 @@ object AspenIndex:
         case IndexState.Active => Future.successful(new AspenIndex(client, name, ptr, config))
         case IndexState.Deleting => Future.failed(new NoSuchIndex(name))
     yield index
+
+  /** Deletes the index `name` and frees everything it holds. Fails `NoSuchIndex` if there is none and `IndexInUse`
+    * while unexpired leases exist (judged with `options.leaseExpiry`), unless `force`. It first marks the index
+    * `Deleting`, after which `open` fails `NoSuchIndex` and no directory can start on it, then frees its fences, file
+    * chunks and readers objects, trees and root in batched transactions, and removes the name last. If it fails or
+    * crashes midway, calling it again resumes. Directories still open on a forcibly deleted index fail from then on
+    */
+  def delete(client: AspenClient, name: String, force: Boolean = false, options: DirectoryOptions = DirectoryOptions())
+            (using ExecutionContext): Future[Unit] =
+    IndexDeletion.run(client, name, force, options)
 
   /** Fails `UnsupportedContentIda` when the allocator's IDA is known and is not Replication or RandomAccessReedSolomon.
     * A group whose IDA is not fixed is not checked here: the first append fails if its IDA cannot append

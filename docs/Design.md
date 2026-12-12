@@ -5,10 +5,8 @@ deletions work, the trade-offs behind those choices, the workloads it suits, and
 date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** being built. A section or subsection describing the approved design
-(`docs/superpowers/specs/2026-12-11-lucene-aspen-design.md`) is marked *(planned)* until its part is built. Implemented
-so far: index creation and opening (Storage model, "Indexes"), locks and output, remote reading, deletion and reader
-leases. `AspenDirectory` passes Lucene's `BaseDirectoryTestCase` (Operational requirements).
+**Status:** implemented, except the local mirror reader mode, which is marked *(planned)*. `AspenDirectory` passes
+Lucene's `BaseDirectoryTestCase` (Operational requirements).
 
 ## What it is
 
@@ -41,7 +39,7 @@ read byte ranges: its IDA must be Replication or RandomAccessReedSolomon, else c
 at creation; for a group without a fixed IDA it is only discovered by the first append. Separate allocators let file
 metadata and file content live on different hosts or media.
 
-### Files and chunks *(planned)*
+### Files and chunks
 
 A file's content is a sequence of chunk DataObjects on the content allocator. Metadata, on the metadata allocator:
 
@@ -57,7 +55,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
 chunk except a file's last is full, so the chunk for an offset is a division.
 
-## Writing and committing *(locks and output built)*
+## Writing and committing
 
 - `createOutput` inserts a `Writing` entry (must not exist). Writes are buffered (1 MiB) and appended to the current
   chunk; a new chunk is allocated in the transaction that adds it to the chunk map. `close` marks the entry `Complete`,
@@ -146,7 +144,10 @@ openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews 
 revision (the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as
 expired) it is re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An
 instance is *lost* when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock. `stop` deletes
-the key, best effort.
+the key, best effort. A lease insert (at `start`, or a renewal's re-insert) reads the root's `state` and fails
+`NoSuchIndex` if the index is `Deleting` or freed; otherwise it guards the `state` key at the revision it read
+(`Transaction.guardKeys`, a shared guard that folds into the root update the first insert into the empty `leases` tree
+makes). So no directory starts on an index being deleted (see "Closing and deleting an index").
 
 **Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence
 numbers are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local
@@ -198,20 +199,109 @@ registrations removed. Reads that fail because a chunk is gone (Aspen `InvalidOb
 when the instance is lost or the input's registration is of an earlier lease generation, else as an `IOException`
 naming the chunk; never as other data. The application reopens its `DirectoryReader`.
 
+## Closing and deleting an index
+
+`Directory.close()` closes the held `write.lock` (stopping the reclaimer) and deletes the lease, best effort. Nothing
+depends on it: an unreleased lock or lease expires.
+
+`AspenIndex.delete(client, name, force = false, options = DirectoryOptions())` (`impl.IndexDeletion`) deletes an index
+and everything it holds. It fails `NoSuchIndex` for an unknown name. Every transaction contains a pin (a refcount
+change or a write at a required revision) and is retried by `LeaseManager.retrying`, re-reading first, so an attempt of
+unknown outcome that committed is recognised. A failure surfaces as an `IOException`.
+
+1. **Mark `Deleting`.** Unless `force`, it settled-reads the leases and fails `IndexInUse(name, liveLeases)` if any is
+   unexpired (`LeaseManager.isExpired` with `options.leaseExpiry`, the reclaimer's judgement, against an HLC taken
+   before the read). It then writes `state = Deleting` under the key's revision as read. Every lease insert guards that
+   key as `Active` at its revision, so an insert racing the change aborts and its retry fails `NoSuchIndex`. An insert
+   that committed between the check and the change is seen by a second check after the change; finding one, `delete`
+   writes `Active` back (only if the key is still at its own change's revision) and fails `IndexInUse`, so a directory
+   that came up first keeps the index. From the change on, `AspenIndex.open` fails `NoSuchIndex` and no directory can
+   start on the index. A change of unknown outcome is recognised by the key being at that attempt's revision.
+2. **Fences.** Every lock's fence object is freed, first, so a writer left open by a forced delete can change no
+   metadata: its transactions share a lock on the fence, which fails once the fence is freed, and a freed fence cannot
+   be obtained.
+3. **Files.** Every chunk named in the chunk map, then every readers object of the file table and of the pending
+   deletions still `Pending` (those in `Freeing` were freed by the reclaimer). Each batch of `reclaimBatch` objects is
+   one transaction setting their refcounts to 0 (`deferAllocationRelease`); each attempt re-reads the refcounts and
+   skips objects already freed.
+4. **Trees.** Aspen's `TieredKeyValueList.deleteTree` on `files`, `chunks`, `pending`, `leases` and `locks`: it
+   deletes the entries and nodes and then clears the tree's root, and resumes a tree left half deleted.
+5. **Root and name.** One transaction frees the root and deletes the index's object registration and its name from
+   Aspen's registries (the Radicle trees under `Radicle.ObjectRegistryKey` and `NamespacedRegistryKey`, which Aspen
+   documents for such removals), each key at its revision as read; the name only while it names this index. So the
+   name goes last, and with the root.
+
+A crash or failure at any point leaves the name registered and the index `Deleting` (or, after step 5, nothing), and
+calling `delete` again resumes: a `Deleting` index skips step 1 and every later step re-reads what is left. No sweeper
+is needed. A forced delete frees files that directories still open on the index are reading: their reads fail with an
+`IOException` (never other data), and closing them is best effort. A directory left open and writing without
+`write.lock` (Lucene's `IndexWriter` always holds it) could insert entries after step 3 read the trees; the objects
+those name would not be freed. Should a concurrent `delete` resume an index while another reverts it in step 1, it
+frees an `Active` index's objects, with the same effect as a forced delete.
+
 ## Key trade-offs
 
-*(Filled in as parts are implemented.)*
+- **Remote reads on cache misses.** Readers keep nothing on local disk: every block not in the block cache is an Aspen
+  range read (a network round trip and an IDA decode), so a search touching cold parts of a large index is bounded by
+  Aspen's read latency. The shared 256 MiB cache, 64 KiB blocks and read-ahead for sequential and merge reads soften
+  it; the planned mirror mode, which reads from local copies, removes it at the price of local disk and download time.
+- **Commit-level visibility.** Remote readers see changes when the writer commits and they reopen
+  (`DirectoryReader.openIfChanged`); flushed but uncommitted segments are visible only in the writer's own process.
+  Near-real-time publishing is kept possible (Open work), not built.
+- **One writer per index.** `write.lock` is a fence: a writer that lost it can change nothing, but a crashed writer's
+  lock can only be taken once its lease expires (`leaseExpiry`, 30 s), so writer failover takes up to that long. A
+  closed writer releases the lock at once.
+- **Lease timing.** Freeing files under readers is decided by colliding transactions, not clocks; only lease expiry
+  uses time. It assumes clocks agree within `leaseExpiry - leaseRenewInterval` (25 s) and that a reader is not paused
+  past `leaseExpiry`. Breaking either never yields wrong data, but a reader can find files it reads freed (`LeaseLost`
+  or `IOException`) and must reopen.
+- **Content IDA.** Files are built by appends and read by byte ranges, so the content allocator must be Replication or
+  RandomAccessReedSolomon; classic ReedSolomon cannot be used for content.
+- **Object size and chunk count.** A chunk is one Aspen object, at most the content allocator's `maxObjectSize` (about
+  10 MiB by default), so the chunk size defaults to 8 MiB. A file has one chunk-map entry per chunk, and opening an
+  input reads every chunk pointer of the file: a 10 GiB segment file is 1,280 entries read at open. Each file also costs
+  a readers object and a few metadata transactions, so many tiny files cost more than few large ones.
+- **Deferred space reclamation.** A deleted file's storage is freed only once no live reader has it open, and only by
+  the reclaimer of the instance holding `write.lock`: readers on old commits keep their files, and with no writer open
+  nothing is reclaimed.
 
 ## Ideal use cases
 
-*(Filled in as parts are implemented.)*
+- Search services that run many reader processes, on any hosts, over one shared index, with no index copies to ship or
+  keep in sync: readers start by opening the index and refresh at each commit.
+- Indexes that must survive the loss of hosts without a replication layer of their own: the index is as durable as the
+  Aspen pools it lives in, and the writer can move to any host.
+- Moderate update rates with periodic commits (seconds to minutes apart), and query loads whose working set fits the
+  block cache.
 
 ## Where it is not appropriate
 
-*(Filled in as parts are implemented.)*
+- Latency-critical search over indexes much larger than the block cache, where cache misses dominate (until the mirror
+  mode is built, local `MMapDirectory` is faster).
+- Near-real-time search across hosts, or very frequent commits: each commit is several Aspen transactions and creates
+  and later frees files.
+- Several concurrent writers to one index (Lucene does not allow it; shard instead), or writers that must fail over in
+  well under `leaseExpiry`.
+- Hosts whose clocks are not kept in sync, or processes prone to pauses longer than `leaseExpiry`.
+- Aspen systems with only classic ReedSolomon pools.
 
 ## Operational requirements
 
+- **Aspen.** A running Aspen system and an `AspenClient` connected to it. The index's content allocator must be a pool
+  (or allocation group) with a Replication or RandomAccessReedSolomon IDA; the metadata allocator may be any.
+- **Clocks and pauses.** Hosts' clocks agree well within `leaseExpiry - leaseRenewInterval` (25 s by default, e.g. via
+  NTP), and instances are not paused longer than `leaseExpiry` (30 s). Both can be raised through `DirectoryOptions`;
+  all instances of an index, and `AspenIndex.delete`, should use the same `leaseExpiry`.
+- **A writer for reclamation.** Deleted files are freed only while an instance holds `write.lock`. An index that is
+  only read accumulates no garbage; an index whose writer was closed for good keeps the files deleted by its last
+  commits until a writer opens again (or the index is deleted).
+- **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`); pass another
+  `BlockCache` in `DirectoryOptions.blockCache` to change it. Each output buffers `writeBufferSize` (1 MiB).
+- **Crash-only.** Nothing depends on `close`: leases and locks of crashed instances expire, half-written files are
+  deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, and an interrupted `AspenIndex.delete`
+  resumes when called again.
+- **Bounded calls.** Every blocking call waits at most `ioTimeout` (60 s; operations of several steps a small multiple)
+  and fails with an `IOException` rather than hang when Aspen is unavailable.
 - **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
   10.6.1) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
   chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:
@@ -225,8 +315,6 @@ naming the chunk; never as other data. The application reopens its `DirectoryRea
   expired, after which its commit (and any retry) fails and only the new writer's `segments_N` exists; and a crashed
   writer whose half-written file is deleted by the next writer's `IndexFileDeleter` and fully freed once its lease
   expired. A crash is simulated by stopping the lease's renewal without removing it or its registrations.
-
-*(Further requirements are filled in as parts are implemented.)*
 
 ## Open work
 

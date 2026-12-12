@@ -1,0 +1,195 @@
+package io.github.aspen_ddp.lucene
+
+import io.github.aspen_ddp.aspen.client.InvalidObject
+import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
+import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.lucene.impl.{FileEntry, IndexDeletion, PendingEntry}
+import org.apache.lucene.document.{Document, Field, StringField}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig}
+
+import scala.collection.mutable.ArrayBuffer
+import scala.concurrent.Future
+import scala.concurrent.duration.*
+
+class IndexDeletionSuite extends LuceneAspenSuite:
+  private val opts = DirectoryOptions(ioTimeout = 20.seconds, holder = "test")
+
+  private def doc(id: Int): Document =
+    val d = new Document()
+    d.add(new StringField("id", id.toString, Field.Store.YES))
+    d
+
+  /** Two commits and a merge, so the index has files of several chunks, pending deletions and the write.lock fence */
+  private def populate(dir: AspenDirectory): Unit =
+    val w = new IndexWriter(dir, new IndexWriterConfig())
+    try
+      (0 until 50).foreach(i => w.addDocument(doc(i)))
+      w.commit()
+      (50 until 100).foreach(i => w.addDocument(doc(i)))
+      w.commit()
+      w.forceMerge(1)
+      w.commit()
+    finally w.close()
+
+  private def values(tree: TieredKeyValueList): Future[Vector[ValueState]] =
+    val found = ArrayBuffer.empty[ValueState]
+    tree.foreach: (_, _, vs) =>
+      found.synchronized(found += vs)
+      Future.unit
+    .map(_ => found.synchronized(found.toVector))
+
+  private def nodes(tree: TieredKeyValueList): Future[Vector[ObjectPointer]] =
+    val found = ArrayBuffer.empty[ObjectPointer]
+    tree.foreachNode: (_, p) =>
+      found.synchronized(found += p)
+      Future.unit
+    .map(_ => found.synchronized(found.toVector))
+
+  /** Every object the index holds: its root, every tree node, chunk, readers object and fence */
+  private def allObjects(index: AspenIndex): Future[Vector[ObjectPointer]] =
+    for
+      treeNodes <- Future.sequence(List(index.files, index.chunks, index.pending, index.leases, index.locks).map(nodes))
+      chunks <- values(index.chunks)
+      files <- values(index.files)
+      pending <- values(index.pending)
+      fences <- values(index.locks)
+    yield
+      Vector(index.root) ++ treeNodes.flatten ++
+        chunks.map(vs => DataObjectPointer(vs.value.bytes)) ++
+        files.map(vs => FileEntry.fromArray(vs.value.bytes).readers) ++
+        pending.map(vs => PendingEntry.fromArray(vs.value.bytes).entry.readers) ++
+        fences.map(vs => DataObjectPointer(vs.value.bytes))
+
+  private def isGone(p: ObjectPointer): Future[Boolean] =
+    client.readMetadata(p).map(_ => false).recover:
+      case i: InvalidObject => i.provesDeletion
+
+  private def allGone(ps: Vector[ObjectPointer]): Future[Boolean] =
+    Future.sequence(ps.map(isGone)).map(_.forall(identity))
+
+  /** The name resolves to nothing and can be used again */
+  private def nameIsFree(name: String): Future[Unit] =
+    for
+      e <- AspenIndex.open(client, name).failed
+      names <- client.listRegisteredIds(AspenIndex.RegistryNamespace)
+      again <- newIndex(name)
+    yield
+      e shouldBe a [NoSuchIndex]
+      names.map(_._1) should not contain name
+      again.name should be (name)
+
+  atest("delete refuses while a directory is open"):
+    for
+      index <- newIndex()
+      dir <- blockingly(AspenDirectory.open(index, opts)(using executionContext))
+      e <- AspenIndex.delete(client, testName).failed
+      reopened <- AspenIndex.open(client, testName)
+      _ <- blockingly(dir.close())
+    yield
+      e shouldBe an [IndexInUse]
+      e.asInstanceOf[IndexInUse].liveLeases should be (1)
+      reopened.root should be (index.root)
+
+  atest("delete after close frees everything and the name becomes free"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          populate(dir)
+          // An open reader leaves a registration in each of its files' readers objects until it closes
+          DirectoryReader.open(dir).close()
+        finally dir.close()
+      objects <- allObjects(index)
+      uuid <- client.getRegisteredId(AspenIndex.RegistryNamespace, testName)
+      _ <- AspenIndex.delete(client, testName)
+      gone <- allGone(objects)
+      registered <- client.getRegisteredObject(uuid).failed
+      _ <- nameIsFree(testName)
+    yield
+      objects.size should be > 20
+      gone should be (true)
+      registered shouldBe a [NoSuchElementException]
+
+  atest("an expired lease does not block delete"):
+    val short = opts.copy(leaseRenewInterval = 200.millis, leaseExpiry = 1.second)
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, short)(using executionContext)
+        populate(dir)
+        // A crashed reader: its lease and registrations stay behind
+        DirectoryReader.open(dir)
+        dir.stopLeaseRenewal()
+        Thread.sleep(1500)
+      objects <- allObjects(index)
+      _ <- AspenIndex.delete(client, testName, options = short)
+      gone <- allGone(objects)
+      _ <- nameIsFree(testName)
+    yield gone should be (true)
+
+  atest("force delete succeeds with a live lease"):
+    for
+      index <- newIndex()
+      dir <- blockingly:
+        val d = AspenDirectory.open(index, opts)(using executionContext)
+        populate(d)
+        d
+      objects <- allObjects(index)
+      _ <- AspenIndex.delete(client, testName, force = true)
+      gone <- allGone(objects)
+      // Its lease and lock are gone with the index: closing is best effort and does not throw
+      _ <- blockingly(dir.close())
+      _ <- nameIsFree(testName)
+    yield gone should be (true)
+
+  atest("delete resumes after interruption"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try populate(dir) finally dir.close()
+      objects <- allObjects(index)
+      chunks <- values(index.chunks).map(_.map(vs => DataObjectPointer(vs.value.bytes)))
+      // Interrupted once the files were freed: the trees, the root and the name are left
+      _ <- IndexDeletion.run(client, testName, force = false, opts, until = IndexDeletion.Phase.Files)
+      chunksGone <- allGone(chunks)
+      rootGone <- isGone(index.root)
+      opened <- AspenIndex.open(client, testName).failed
+      stillRegistered <- client.getRegisteredId(AspenIndex.RegistryNamespace, testName)
+      _ <- AspenIndex.delete(client, testName)
+      gone <- allGone(objects)
+      _ <- nameIsFree(testName)
+    yield
+      chunksGone should be (true)
+      rootGone should be (false)
+      opened shouldBe a [NoSuchIndex]
+      gone should be (true)
+
+  atest("a directory cannot open on an index being deleted"):
+    for
+      index <- newIndex()
+      _ <- IndexDeletion.run(client, testName, force = false, opts, until = IndexDeletion.Phase.Marked)
+      e <- blockingly(AspenDirectory.open(index, opts)(using executionContext)).failed
+      _ <- AspenIndex.delete(client, testName)
+    yield e shouldBe a [NoSuchIndex]
+
+  atest("a directory that opens while delete changes the state makes delete fail IndexInUse"):
+    @volatile var dir: Option[AspenDirectory] = None
+    for
+      index <- newIndex()
+      // The directory comes up after delete checked the leases and before it marks the index Deleting
+      e <- IndexDeletion.run(client, testName, force = false, opts,
+        afterCheck = () => blockingly { dir = Some(AspenDirectory.open(index, opts)(using executionContext)) }).failed
+      reopened <- AspenIndex.open(client, testName)
+      _ <- blockingly(dir.foreach(_.close()))
+      _ <- AspenIndex.delete(client, testName)
+      _ <- nameIsFree(testName)
+    yield
+      e shouldBe an [IndexInUse]
+      reopened.root should be (index.root)
+
+  atest("delete of an unknown name fails NoSuchIndex"):
+    AspenIndex.delete(client, "nope").failed.map: e =>
+      e shouldBe a [NoSuchIndex]

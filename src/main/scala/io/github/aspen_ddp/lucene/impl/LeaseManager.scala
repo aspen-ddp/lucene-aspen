@@ -4,8 +4,8 @@ import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TKVLInsert, T
 import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, Key, KeyValueObjectPointer, Value}
-import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions}
+import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, NoSuchIndex}
 import scribe.Logging
 
 import java.nio.file.NoSuchFileException
@@ -131,12 +131,24 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
         case Some(_) => Future.unit // an earlier attempt of unknown outcome committed
         case None => insertLeaseKey(leases)
 
+  /** Inserts the lease key while the index is `Active`; fails `NoSuchIndex` once it is `Deleting` or freed. The insert
+    * guards the `state` key at the revision read, which the change to `Deleting` writes: an insert racing that change
+    * aborts, and the retry reads `Deleting`. One that commits first is seen by the delete's check after its change
+    */
   private def insertLeaseKey(leases: TieredKeyValueList): Future[Unit] =
-    client.transact: tx =>
-      given Transaction = tx
-      // A lease insert replayed after `stop` leaves a lease that nothing renews, which expires
-      tx.replaySafe("a lease replayed after stop is never renewed and expires")
-      leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requireDoesNotExist = true)), Nil)
+    reader.read(index.root).recoverWith:
+      case i: InvalidObject if i.provesDeletion => Future.failed(StopRetrying(new NoSuchIndex(index.name)))
+    .flatMap: root =>
+      val state = root.contents(Keys.RootState)
+      if IndexState.fromArray(state.value.bytes) == IndexState.Deleting then
+        Future.failed(StopRetrying(new NoSuchIndex(index.name)))
+      else
+        client.transact: tx =>
+          given Transaction = tx
+          // A lease insert replayed after `stop` leaves a lease that nothing renews, which expires
+          tx.replaySafe("a lease replayed after stop is never renewed and expires")
+          tx.guardKeys(index.root, None, List(SharedKeyGuard.Item.Present(Keys.RootState, state.revision)))
+          leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requireDoesNotExist = true)), Nil)
 
   /** Renews the lease key now. A renewal that follows another waits for it */
   def renewNow(): Future[Unit] =
