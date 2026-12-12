@@ -49,6 +49,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 | Structure | Key | Value |
 |---|---|---|
 | root `config`, `state` | | allocators, chunk size; `Active`/`Deleting` |
+| root `nrt` (once published) | | pointer to the NRT checkpoint DataObject (below) |
 | locks | lock name | pointer to the lock's fence DataObject (epoch, owner instance, released) |
 | file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count, readers object |
 | chunk map | file id + chunk index | chunk pointer |
@@ -57,6 +58,17 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 
 Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
 chunk except a file's last is full, so the chunk for an offset is a division.
+
+Near-real-time checkpoint (storage implemented; the publisher and reader manager are planned): the root may also hold
+`nrt`, the pointer of one DataObject on the metadata allocator holding the latest `NrtCheckpoint` record
+(`impl.Checkpoints`): the publishing writer's fence epoch, the `SegmentInfos` version and the generation of the commit
+it builds on, the `SegmentInfos` bytes, and the full file entry of every file they name, so readers open those files by
+id. The first publish allocates the object and inserts the key (`DoesNotExist`, replay-safe like a lock's first use; a
+racing first publish aborts, re-reads and overwrites the winner's object); later publishes overwrite the object at the
+revision read. Every publish shares the lock on the writer's fence, so a taken-over writer fails `WriterFenced`. The
+root key is written once, so publishes do not collide with lease inserts. A record larger than the metadata
+allocator's `maxObjectSize` (roughly 100 bytes per file) fails the publish with an `IOException`, leaving the previous
+record. A record of an unknown format version reads as no checkpoint.
 
 ## Writing and committing
 
@@ -368,7 +380,8 @@ succeeds rather than failing `IndexInUse`: the index it meant to keep is gone ei
    metadata: its transactions share a lock on the fence, which fails once the fence is freed, and a freed fence cannot
    be obtained.
 3. **Files.** Every chunk named in the chunk map, then every readers object of the file table and of the pending
-   deletions still `Pending` (those in `Freeing` were freed by the reclaimer). Each batch of `reclaimBatch` objects is
+   deletions still `Pending` (those in `Freeing` were freed by the reclaimer), and the NRT checkpoint object if the
+   root has `nrt`. Each batch of `reclaimBatch` objects is
    one transaction setting their refcounts to 0 (`deferAllocationRelease`); each attempt re-reads the refcounts and
    skips objects already freed.
 4. **Trees.** Aspen's `TieredKeyValueList.deleteTree` on `files`, `chunks`, `pending`, `leases` and `locks`: it

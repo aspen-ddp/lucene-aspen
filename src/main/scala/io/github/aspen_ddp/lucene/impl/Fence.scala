@@ -14,8 +14,8 @@ import scala.jdk.CollectionConverters.*
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future}
 
-/** A held lock: the fence object and the revision the holder's takeover left it at */
-final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevision):
+/** A held lock: the fence object, the revision the holder's takeover left it at, and the epoch it wrote */
+final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevision, epoch: Long):
   /** Makes `tx` commit only while the fence is still at the holder's revision: a holder that was taken over aborts */
   def guard(tx: Transaction): Unit = tx.sharedLockRevision(pointer, revision)
 
@@ -68,7 +68,7 @@ object Fence extends Logging:
         settled.read(ptr).flatMap: state =>
           val current = FenceState.fromArray(state.data.getByteArray)
           if sent.contains(state.revision) then
-            Future.successful(FenceHolder(ptr, state.revision))
+            Future.successful(FenceHolder(ptr, state.revision, current.epoch))
           else
             canTake(current).flatMap: allowed =>
               if !allowed then
@@ -79,7 +79,7 @@ object Fence extends Logging:
                   val next = FenceState(current.epoch + 1, leases.instanceId, released = false)
                   tx.overwrite(ptr, state.revision, DataBuffer(next.toArray))
                   sent.add(tx.revision)
-                  Future.successful(FenceHolder(ptr, tx.revision))
+                  Future.successful(FenceHolder(ptr, tx.revision, next.epoch))
 
     def canTake(current: FenceState): Future[Boolean] =
       if current.released || (reclaimOwn && current.owner == leases.instanceId) then

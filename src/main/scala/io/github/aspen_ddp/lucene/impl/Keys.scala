@@ -20,6 +20,8 @@ object Uuids:
 object Keys:
   val RootConfig: Key = Key("config")
   val RootState: Key = Key("state")
+  /** The pointer of the NRT checkpoint object, inserted by the first publish and never changed */
+  val RootNrt: Key = Key("nrt")
   val FilesTree: Key = Key("files")
   val ChunksTree: Key = Key("chunks")
   val PendingTree: Key = Key("pending")

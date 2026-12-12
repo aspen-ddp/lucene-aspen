@@ -141,3 +141,27 @@ object MirrorManifest:
     val m = codec.MirrorManifest.parseFrom(arr)
     checkVersion(m.formatVersion, "MirrorManifest")
     MirrorManifest(uuidFrom(m.indexId))
+
+/** A writer's latest near-real-time point: the `SegmentInfos` bytes and the entry of every file they name, so a reader
+  * opens the files by id. Equality compares `segmentInfos` by content
+  */
+case class NrtCheckpoint(epoch: Long, version: Long, baseGeneration: Long, segmentInfos: Array[Byte],
+                         files: Vector[(String, FileEntry)]):
+  def toArray: Array[Byte] =
+    codec.NrtCheckpoint(FormatVersion, epoch, version, baseGeneration, ByteString.copyFrom(segmentInfos),
+      files.map((n, e) => codec.NamedFile(n, Some(e.toMessage)))).toByteArray
+
+  override def equals(other: Any): Boolean = other match
+    case o: NrtCheckpoint =>
+      epoch == o.epoch && version == o.version && baseGeneration == o.baseGeneration &&
+        java.util.Arrays.equals(segmentInfos, o.segmentInfos) && files == o.files
+    case _ => false
+
+  override def hashCode: Int = (epoch, version, baseGeneration, java.util.Arrays.hashCode(segmentInfos), files).hashCode
+
+object NrtCheckpoint:
+  def fromArray(arr: Array[Byte]): NrtCheckpoint =
+    val m = codec.NrtCheckpoint.parseFrom(arr)
+    checkVersion(m.formatVersion, "NrtCheckpoint")
+    NrtCheckpoint(m.epoch, m.version, m.baseGeneration, m.segmentInfos.toByteArray,
+      m.files.map(f => f.name -> FileEntry.fromMessage(f.getEntry)).toVector)

@@ -50,6 +50,13 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     val e = intercept[IOException](MirrorManifest.fromArray(bad))
     e.getMessage shouldBe "Unsupported MirrorManifest format version 2"
 
+  test("NrtCheckpoint round-trips and rejects another format version"):
+    val c = NrtCheckpoint(3, 17, -1, Array[Byte](9, 8, 7), Vector("_0.cfs" -> entry(FileState.Complete),
+      "_0.si" -> entry(FileState.Complete)))
+    NrtCheckpoint.fromArray(c.toArray) shouldBe c
+    val bad = codec.NrtCheckpoint.parseFrom(c.toArray).withFormatVersion(2).toByteArray
+    an [IOException] should be thrownBy NrtCheckpoint.fromArray(bad)
+
   test("chunk keys sort by index and fall in the file's range"):
     val id = UUID.randomUUID()
     val other = UUID.randomUUID()

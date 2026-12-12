@@ -240,17 +240,21 @@ private[lucene] object IndexDeletion:
     private def freeFences(index: AspenIndex): Future[Unit] =
       values(index, Keys.LocksTree).flatMap(vs => freeAll(vs.map(v => DataObjectPointer(v.value.bytes))))
 
-    /** Every chunk, then every readers object: of the files, and of the pending deletions not yet `Freeing` */
+    /** Every chunk, then every readers object (of the files, and of the pending deletions not yet `Freeing`) and the
+      * NRT checkpoint object, if one was published
+      */
     private def freeFiles(index: AspenIndex): Future[Unit] =
       for
         chunks <- values(index, Keys.ChunksTree)
         _ <- freeAll(chunks.map(vs => DataObjectPointer(vs.value.bytes)))
         files <- values(index, Keys.FilesTree)
         pending <- values(index, Keys.PendingTree)
+        root <- settled().read(index.root)
         readers = files.map(vs => FileEntry.fromArray(vs.value.bytes).readers) ++
           pending.map(vs => PendingEntry.fromArray(vs.value.bytes))
             .collect { case pe if pe.phase == ReclaimPhase.Pending => pe.entry.readers }
-        _ <- freeAll(readers)
+        checkpoint = root.contents.get(Keys.RootNrt).map(vs => DataObjectPointer(vs.value.bytes))
+        _ <- freeAll(readers ++ checkpoint)
       yield ()
 
     /** Deletes every tree's entries and nodes, then clears its root (Aspen's `deleteTree`, which resumes a tree left

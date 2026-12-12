@@ -4,7 +4,8 @@ import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.client.tkvl.TieredKeyValueList
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer}
-import io.github.aspen_ddp.lucene.impl.{FileEntry, IndexDeletion, PendingEntry}
+import io.github.aspen_ddp.lucene.impl.{Checkpoints, Fence, FileEntry, FileTable, IndexDeletion, Keys, LeaseManager,
+  NrtCheckpoint, PendingEntry}
 import org.apache.lucene.document.{Document, Field, StringField}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig}
 
@@ -111,6 +112,24 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       objects.size should be > 20
       gone should be (true)
       registered shouldBe a [NoSuchElementException]
+
+  atest("delete frees the checkpoint object"):
+    for
+      index <- newIndex()
+      writer = new LeaseManager(index, opts)
+      _ <- writer.start()
+      fence <- Fence.obtain(index, "write.lock", writer, opts)
+      _ <- new Checkpoints(index, new FileTable(index, opts), opts)
+        .publish(NrtCheckpoint(fence.epoch, 1, -1, Array[Byte](1), Vector.empty), fence)
+      root <- client.read(index.root)
+      checkpoint = DataObjectPointer(root.contents(Keys.RootNrt).value.bytes)
+      _ <- writer.stop()
+      present <- isGone(checkpoint)
+      _ <- AspenIndex.delete(client, testName)
+      gone <- isGone(checkpoint)
+    yield
+      present should be (false)
+      gone should be (true)
 
   atest("an expired lease does not block delete"):
     val short = opts.copy(leaseRenewInterval = 200.millis, leaseExpiry = 1.second)
