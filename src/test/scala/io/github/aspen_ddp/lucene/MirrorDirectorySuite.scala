@@ -1,0 +1,396 @@
+package io.github.aspen_ddp.lucene
+
+import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, Blocking, LeaseManager, LocalIndexInput}
+import org.apache.lucene.document.{Document, Field, StringField}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos, SerialMergeScheduler, Term}
+import org.apache.lucene.search.{IndexSearcher, TermQuery}
+import org.apache.lucene.store.IOContext
+import org.scalatest.concurrent.Eventually.*
+import org.scalatest.time.{Millis, Seconds, Span}
+
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
+import scala.concurrent.duration.*
+import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
+
+/** Mirror reader mode end to end: real `IndexWriter`s and `DirectoryReader`s over mirror and remote directories on one
+  * Aspen system. Directories run on the global context, because tests block in the mirror's download hooks
+  */
+class MirrorDirectorySuite extends LuceneAspenSuite:
+  private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
+    reclaimInterval = 1.hour, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "mirror")
+
+  private given PatienceConfig = PatienceConfig(timeout = Span(30, Seconds), interval = Span(50, Millis))
+
+  private val global = ExecutionContext.global
+
+  private def mirrorOpts(root: os.Path): DirectoryOptions = opts.copy(mirror = Some(MirrorOptions(root)))
+
+  private def remote(index: AspenIndex): AspenDirectory = AspenDirectory.open(index, opts)(using global)
+
+  private def mirrored(index: AspenIndex, root: os.Path): AspenDirectory =
+    AspenDirectory.open(index, mirrorOpts(root))(using global)
+
+  private def mirrorOf(d: AspenDirectory) = d.localMirror.get
+
+  private def doc(id: String, kind: String): Document =
+    val d = new Document()
+    d.add(new StringField("id", id, Field.Store.YES))
+    d.add(new StringField("kind", kind, Field.Store.NO))
+    d
+
+  private def config(): IndexWriterConfig = new IndexWriterConfig().setMergeScheduler(new SerialMergeScheduler())
+
+  /** Adds `n` docs of `kind` and commits */
+  private def commit(w: IndexWriter, kind: String, n: Int): Unit =
+    for i <- 0 until n do w.addDocument(doc(s"$kind-$i", kind))
+    w.commit()
+
+  private def count(r: DirectoryReader, kind: String): Int =
+    new IndexSearcher(r).count(new TermQuery(new Term("kind", kind)))
+
+  private def segmentsIn(names: Array[String]): Set[String] = names.filter(_.startsWith("segments_")).toSet
+
+  private def generation(d: AspenDirectory): Long = mirrorOf(d).shown.map(_.generation).getOrElse(-1L)
+
+  /** The files of the newest commit, as `SegmentInfos` reads them from `d` */
+  private def commitFiles(d: AspenDirectory): Set[String] =
+    SegmentInfos.readLatestCommit(d).files(true).asScala.toSet
+
+  /** A gate for the mirror's downloads: every file waits in `beforeFile` until `open` */
+  private class Gate:
+    private val latch = new CountDownLatch(1)
+    def hook: UUID => Unit = _ =>
+      if !latch.await(30, TimeUnit.SECONDS) then throw new IOException("gate never opened")
+    def open(): Unit = latch.countDown()
+
+  private def withDirs[T](dirs: AspenDirectory*)(body: => T): T =
+    try body
+    finally dirs.foreach(d => try d.close() catch case _: Throwable => ())
+
+  atest("empty index: open returns at once and listAll has no segments_N"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val d = mirrored(index, root)
+        withDirs(d):
+          segmentsIn(d.listAll()) should be (empty)
+          mirrorOf(d).shown should be (None)
+          mirrorOf(d).downloadsStarted should be (0L)
+
+  atest("open blocks until the newest commit is local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 5)
+          commit(w, "b", 5)
+          commit(w, "c", 5)
+          w.close()
+          val d = mirrored(index, root)
+          withDirs(d):
+            val shown = mirrorOf(d).shown.get
+            shown.files.keySet should be (commitFiles(r))
+            shown.files.values.foreach(id => mirrorOf(d).store.isLocal(id) should be (true))
+            val reader = DirectoryReader.open(d)
+            try reader.numDocs should be (15)
+            finally reader.close()
+
+  atest("a new commit stays hidden until its files are local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 3)
+          val d = mirrored(index, root)
+          val gate = new Gate
+          withDirs(d):
+            try
+              val before = segmentsIn(d.listAll())
+              val reader = DirectoryReader.open(d)
+              try
+                mirrorOf(d).beforeFile = gate.hook
+                commit(w, "b", 4)
+                segmentsIn(d.listAll()) should be (before)
+                DirectoryReader.openIfChanged(reader) should be (null)
+                gate.open()
+                val next = eventually:
+                  val n = DirectoryReader.openIfChanged(reader)
+                  n should not be (null)
+                  n
+                try next.numDocs should be (7)
+                finally next.close()
+              finally reader.close()
+            finally
+              gate.open()
+              w.close()
+
+  atest("the shown commit survives its remote deletion"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 3)
+          val d = mirrored(index, root)
+          val gate = new Gate
+          withDirs(d):
+            try
+              val shownName = mirrorOf(d).shown.get.segmentsName
+              mirrorOf(d).beforeFile = gate.hook
+              commit(w, "b", 4)
+              r.listAll() should not contain (shownName)
+              d.listAll() should contain (shownName)
+              val reader = DirectoryReader.open(d)
+              try
+                reader.numDocs should be (3)
+                count(reader, "a") should be (3)
+              finally reader.close()
+            finally
+              gate.open()
+              w.close()
+
+  atest("a commit whose file is deleted mid-download is abandoned for a newer one"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 3)
+          val d = mirrored(index, root)
+          val gate = new Gate
+          withDirs(d):
+            try
+              val n = generation(d)
+              mirrorOf(d).beforeFile = gate.hook
+              commit(w, "b", 3)
+              d.listAll() // starts the download of N+1, which waits at the gate
+              for i <- 0 until 3 do w.addDocument(doc(s"c-$i", "c"))
+              w.forceMerge(1) // deletes N+1's segment files with commit N+2
+              w.commit()
+              r.reclaimNow()
+              d.listAll()
+              gate.open()
+              eventually:
+                d.listAll()
+                generation(d) should be (n + 2)
+              val reader = DirectoryReader.open(d)
+              try reader.numDocs should be (9)
+              finally reader.close()
+            finally
+              gate.open()
+              w.close()
+
+  atest("read-your-writes"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val d = mirrored(index, root)
+        withDirs(d):
+          val w = new IndexWriter(d, config())
+          commit(w, "a", 5)
+          for i <- 0 until 3 do w.addDocument(doc(s"x-$i", "x"))
+          w.close()
+          val reader = DirectoryReader.open(d)
+          try reader.numDocs should be (8)
+          finally reader.close()
+          mirrorOf(d).downloadsStarted should be (0L)
+
+  atest("under write.lock nothing is hidden"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          commit(w, "a", 3)
+          val d = mirrored(index, root)
+          val gate = new Gate
+          withDirs(d):
+            try
+              mirrorOf(d).beforeFile = gate.hook
+              commit(w, "b", 4)
+              w.close()
+              val mine = new IndexWriter(d, config().setOpenMode(IndexWriterConfig.OpenMode.APPEND))
+              try mine.getDocStats.maxDoc should be (7)
+              finally mine.rollback()
+            finally gate.open()
+
+  atest("openInput is local for shown files and remote otherwise"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          commit(w, "a", 3)
+          w.close()
+          val d = mirrored(index, root)
+          withDirs(d):
+            val shownName = mirrorOf(d).shown.get.segmentsName
+            val local = d.openInput(shownName, IOContext.DEFAULT)
+            try local shouldBe a [LocalIndexInput]
+            finally local.close()
+            val out = r.createOutput("remote.bin", IOContext.DEFAULT)
+            out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+            out.close()
+            val in = d.openInput("remote.bin", IOContext.DEFAULT)
+            try
+              in shouldBe an [AspenIndexInput]
+              in.readByte() should be (1.toByte)
+            finally in.close()
+
+  atest("restart downloads only missing files"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            mirrored(index, root).close()
+            val d = mirrored(index, root)
+            withDirs(d):
+              mirrorOf(d).downloadsStarted should be (0L)
+              val old = commitFiles(r)
+              commit(w, "b", 3)
+              val added = commitFiles(r) -- old
+              d.listAll()
+              eventually:
+                d.listAll()
+                generation(d) should be (SegmentInfos.readLatestCommit(r).getGeneration)
+              mirrorOf(d).downloadsStarted should be (added.size.toLong)
+          finally w.close()
+
+  atest("a truncated local file is downloaded again at open"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          commit(w, "a", 3)
+          w.close()
+          val first = mirrored(index, root)
+          val shown = mirrorOf(first).shown.get
+          first.close()
+          val id = shown.files(shown.segmentsName)
+          val file = root / index.id.toString / id.toString
+          val bytes = os.read.bytes(file)
+          os.write.over(file, bytes.take(bytes.length / 2))
+          val d = mirrored(index, root)
+          withDirs(d):
+            mirrorOf(d).downloadsStarted should be (1L)
+            os.read.bytes(file).toSeq should be (bytes.toSeq)
+
+  atest("a second directory on the same path and index fails MirrorInUse; another index on the path opens"):
+    for
+      index <- newIndex()
+      other <- newIndex(name = testName + "-other")
+      result <- blockingly:
+        val root = os.temp.dir()
+        val d = mirrored(index, root)
+        withDirs(d):
+          a [MirrorInUse] should be thrownBy mirrored(index, root)
+          val o = mirrored(other, root)
+          o.close()
+          succeed
+    yield result
+
+  atest("a failed open releases its lease and mirror lock"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          commit(w, "a", 3)
+          w.close()
+          var failed: AspenDirectory = null
+          val thrown = new AtomicBoolean(false)
+          an [IOException] should be thrownBy:
+            AspenDirectory.open(index, mirrorOpts(root), d =>
+              failed = d
+              d.localMirror.get.beforeFile = _ =>
+                if thrown.compareAndSet(false, true) then throw new IllegalStateException("injected"))(using global)
+          thrown.get should be (true)
+          val d = mirrored(index, root)
+          withDirs(d):
+            val leases = Blocking.await(LeaseManager.readAll(index, client)(using global), 20.seconds, "leases")
+            leases.keySet should not contain (failed.leaseInstanceId)
+            leases.keySet should contain (d.leaseInstanceId)
+
+  atest("a local failure during a download keeps the commit hidden and is retried"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            withDirs(d):
+              val shownName = mirrorOf(d).shown.get.segmentsName
+              val n = generation(d)
+              mirrorOf(d).beforeTempWrite = () => throw new IOException("disk full (injected)")
+              commit(w, "b", 4)
+              d.listAll()
+              // The failed target is dropped; every listAll retries and fails again while the hook is set
+              Thread.sleep(500)
+              segmentsIn(d.listAll()) should be (Set(shownName))
+              val reader = DirectoryReader.open(d)
+              try reader.numDocs should be (3)
+              finally reader.close()
+              mirrorOf(d).beforeTempWrite = () => ()
+              eventually:
+                d.listAll()
+                generation(d) should be > (n)
+              val after = DirectoryReader.open(d)
+              try after.numDocs should be (7)
+              finally after.close()
+          finally w.close()
+
+  atest("concurrent listAll starts one download per file"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            val gate = new Gate
+            withDirs(d):
+              try
+                val old = commitFiles(r)
+                val atOpen = mirrorOf(d).downloadsStarted
+                mirrorOf(d).beforeFile = gate.hook
+                commit(w, "b", 3)
+                val added = commitFiles(r) -- old
+                val start = new CountDownLatch(1)
+                val callers = (0 until 16).map: _ =>
+                  Future {
+                    start.await()
+                    for _ <- 0 until 5 do d.listAll()
+                  }(using global)
+                start.countDown()
+                callers.foreach(f => Blocking.await(f, 30.seconds, "listAll callers"))
+                gate.open()
+                eventually:
+                  d.listAll()
+                  generation(d) should be (SegmentInfos.readLatestCommit(r).getGeneration)
+                mirrorOf(d).downloadsStarted - atOpen should be (added.size.toLong)
+              finally gate.open()
+          finally w.close()

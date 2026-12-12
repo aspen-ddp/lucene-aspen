@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, AspenIndexOutput, AspenLock, Blocking, Fence, FenceHolder,
-  FileTable, LeaseManager, ReclaimReport, Reclaimer}
+  FileTable, LeaseManager, LocalMirror, ReclaimReport, Reclaimer}
 import org.apache.lucene.index.IndexFileNames
 import org.apache.lucene.store.{AlreadyClosedException, Directory, IOContext, IndexInput, IndexOutput, Lock, LockObtainFailedException}
 import scribe.Logging
@@ -23,6 +23,8 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   private val leases = new LeaseManager(index, options)
   private val table = new FileTable(index, options)
+  /** The local mirror in mirror mode; `None` in remote mode */
+  private val mirror = options.mirror.map(m => new LocalMirror(index, table, leases, options, m))
   private val closed = new AtomicBoolean(false)
   /** The fence of the `write.lock` while this instance holds it: set on obtain, cleared when that lock is closed */
   private val writerFence = new AtomicReference[Option[FenceHolder]](None)
@@ -40,18 +42,44 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   private def await[T](f: scala.concurrent.Future[T], what: String, scale: Int = 1): T =
     Blocking.await(f, options.ioTimeout * scale, s"$what in ${index.name}")
 
-  private[lucene] def start(): Unit = await(leases.start(), "starting the lease", 2)
+  /** Starts the lease, then in mirror mode blocks until the newest commit is local. If the mirror fails to start,
+    * the mirror is closed and the lease stopped before the failure is thrown
+    */
+  private[lucene] def start(): Unit =
+    await(leases.start(), "starting the lease", 2)
+    mirror.foreach: m =>
+      try m.start()
+      catch
+        case e: Throwable =>
+          m.close()
+          try Blocking.await(leases.stop(), options.ioTimeout * 2, "stopping the lease")
+          catch case NonFatal(s) => logger.warn(s"Could not stop the lease of ${index.name} after a failed open: $s")
+          e match
+            case io: java.io.IOException => throw io
+            case NonFatal(other) => throw new java.io.IOException(s"Opening the mirror of ${index.name} failed: $other", other)
+            case fatal => throw fatal
+
+  /** Whether this instance holds `write.lock`: the mirror hides nothing then */
+  private def locked: Boolean = heldLock.get().isDefined
 
   override protected def ensureOpen(): Unit =
     if closed.get() then throw new AlreadyClosedException(s"AspenDirectory(${index.name}) is closed")
 
   override def listAll(): Array[String] =
     ensureOpen()
-    await(table.list(), "listing files", 2).map(_._1).sorted.toArray
+    mirror match
+      case Some(m) => m.listAll(locked)
+      case None => await(table.list(), "listing files", 2).map(_._1).sorted.toArray
 
   override def deleteFile(name: String): Unit =
     ensureOpen()
-    await(table.delete(name, fence), s"deleting $name", 2)
+    mirror match
+      case None => await(table.delete(name, fence), s"deleting $name", 2)
+      case Some(m) =>
+        val id = await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)), s"looking up $name")
+          .map(_.fileId)
+        await(table.delete(name, fence), s"deleting $name", 2)
+        id.foreach(m.fileDeleted)
 
   override def fileLength(name: String): Long =
     ensureOpen()
@@ -64,7 +92,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     val entry = await(table.create(name, held), s"creating $name", 2)
     // The output keeps the fence held now: after this lock is released or taken over it fails WriterFenced, and it
     // never completes unfenced
-    new AspenIndexOutput(name, entry, table, index, held, options)
+    new AspenIndexOutput(name, entry, table, index, held, options, mirror.map(_.store))
 
   override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
     ensureOpen()
@@ -85,7 +113,8 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   override def openInput(name: String, context: IOContext): IndexInput =
     ensureOpen()
-    AspenIndexInput.open(name, index, table, leases, options, context)
+    mirror.flatMap(_.openInput(name, context, locked))
+      .getOrElse(AspenIndexInput.open(name, index, table, leases, options, context))
 
   /** Fails `LockObtainFailedException` at once if this directory holds the lock already. Otherwise it may take over a
     * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`)
@@ -144,6 +173,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
       heldLock.get().foreach: lock =>
         try lock.close()
         catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name} on close: $e")
+      mirror.foreach(_.close())
       try Blocking.await(leases.stop(), options.ioTimeout * 2, "stopping the lease")
       catch case NonFatal(e) => logger.warn(s"Could not stop the lease of ${index.name} on close: $e")
 
@@ -152,6 +182,12 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   /** Tests: runs before each lock's release, so a test can make the release fail */
   @volatile private[lucene] var beforeLockRelease: () => Unit = () => ()
+
+  /** Tests: the local mirror, in mirror mode */
+  private[lucene] def localMirror: Option[LocalMirror] = mirror
+
+  /** Tests: the id of this instance's lease */
+  private[lucene] def leaseInstanceId: java.util.UUID = leases.instanceId
 
   /** Tests: stops renewing this instance's lease without removing it or its registrations, as a crash does */
   private[lucene] def stopLeaseRenewal(): Unit = leases.stopRenewing()
@@ -166,8 +202,16 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 object AspenDirectory:
   val WriteLock = "write.lock"
 
-  /** Opens a directory on `index` and starts its lease; blocks until the lease is in place */
+  /** Opens a directory on `index` and starts its lease; blocks until the lease is in place. In mirror mode it also
+    * blocks until the index's newest commit is local, and fails `MirrorInUse` if another directory holds the mirror
+    */
   def open(index: AspenIndex, options: DirectoryOptions = DirectoryOptions())(using ExecutionContext): AspenDirectory =
+    open(index, options, _ => ())
+
+  /** Tests: `prepare` runs on the new directory before its lease and mirror start */
+  private[lucene] def open(index: AspenIndex, options: DirectoryOptions, prepare: AspenDirectory => Unit)
+                          (using ExecutionContext): AspenDirectory =
     val d = new AspenDirectory(index, options)
+    prepare(d)
     d.start()
     d

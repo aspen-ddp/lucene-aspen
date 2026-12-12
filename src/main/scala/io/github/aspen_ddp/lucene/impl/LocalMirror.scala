@@ -1,0 +1,348 @@
+package io.github.aspen_ddp.lucene.impl
+
+import com.github.blemale.scaffeine.{Cache, Scaffeine}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, MirrorOptions}
+import org.apache.lucene.index.{IndexFileNames, SegmentInfos}
+import org.apache.lucene.store.{Directory, FilterIndexInput, IOContext, IndexInput, IndexOutput, Lock, RandomAccessInput}
+import scribe.Logging
+
+import java.io.IOException
+import java.nio.file.NoSuchFileException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.{Optional, UUID}
+import scala.concurrent.duration.Duration
+import scala.concurrent.{Await, ExecutionContext, Future, blocking}
+import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
+import scala.util.{Failure, Success}
+
+/** The commit a mirror directory shows: its `segments_N`, generation, and the file id of every name it uses
+  * (`segments_N` included)
+  */
+final case class ShownCommit(segmentsName: String, generation: Long, files: Map[String, UUID])
+
+/** A file the parse view would have to download while only local files may be read */
+private[impl] final class NotLocal(name: String) extends IOException(s"$name is not local")
+
+/** The local mirror of an `AspenDirectory` in mirror mode: which commit the directory shows, the blocking sync at
+  * open, background downloads of the newest commit (one target at a time), and local inputs. See "Local mirror mode"
+  * in docs/Design.md
+  */
+final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManager, options: DirectoryOptions,
+                        mirror: MirrorOptions)(using ExecutionContext) extends Logging:
+
+  // Created by start(): the store takes the OS lock on the mirror directory
+  @volatile private var storeRef: LocalStore = null
+  @volatile private var downloaderRef: Downloader = null
+
+  /** Tests: forwarded to the Downloader's `beforeFile`, read at every file */
+  @volatile private[lucene] var beforeFile: UUID => Unit = _ => ()
+
+  /** Tests: forwarded to the LocalStore's `beforeTempWrite`, read at every local write */
+  @volatile private[lucene] var beforeTempWrite: () => Unit = () => ()
+
+  /** Tests: files whose download began; 0 before start */
+  private[lucene] def downloadsStarted: Long =
+    val d = downloaderRef
+    if d == null then 0L else d.downloadsStarted
+
+  def store: LocalStore =
+    val s = storeRef
+    if s == null then throw new IllegalStateException("The mirror is not started")
+    s
+
+  def downloader: Downloader =
+    val d = downloaderRef
+    if d == null then throw new IllegalStateException("The mirror is not started")
+    d
+
+  private val closed = new AtomicBoolean(false)
+
+  /** Parsed commits: the names of a commit's files, by the file id of its `segments_N` */
+  private val parsed: Cache[UUID, Vector[String]] = Scaffeine().maximumSize(64).build[UUID, Vector[String]]()
+
+  /** Open local inputs, by file id */
+  private val opens = new ConcurrentHashMap[UUID, Integer]()
+
+  // Which commit is shown and which is downloading. Guarded by `state`; no I/O and no waiting while it is held
+  private val state = new Object
+  @volatile private var shownCommit: Option[ShownCommit] = None
+  /** The target being downloaded */
+  private var running: Option[Target] = None
+  /** The newest commit wanted while an older target runs: started when that one ends */
+  private var wanted: Option[(String, Long, Map[String, FileEntry])] = None
+
+  def shown: Option[ShownCommit] = shownCommit
+
+  private def list(): Vector[(String, FileEntry)] =
+    Blocking.await(table.list(), options.ioTimeout * 2, s"listing files of ${index.name}")
+
+  /** Waits for a download. Not bounded as a whole: every Aspen step of a download is bounded by `ioTimeout` */
+  private def waitFor[T](f: Future[T], what: String): T =
+    try Await.result(f, Duration.Inf)
+    catch
+      case e: InterruptedException =>
+        Thread.currentThread().interrupt()
+        throw new IOException(s"Interrupted: $what", e)
+
+  /** The generation of a `segments_N` name; None for any other name */
+  private def segmentsGeneration(name: String): Option[Long] =
+    if name.startsWith(IndexFileNames.SEGMENTS + "_") then
+      scala.util.Try(SegmentInfos.generationFromSegmentsFileName(name)).toOption
+    else None
+
+  private def isSegments(name: String): Boolean = segmentsGeneration(name).isDefined
+
+  /** The newest `segments_N` of a listing and its generation */
+  private def newest(listing: Iterable[String]): Option[(String, Long)] =
+    listing.flatMap(n => segmentsGeneration(n).map(n -> _)).maxByOption(_._2)
+
+  private def generationOf(c: Option[ShownCommit]): Long = c.fold(-1L)(_.generation)
+
+  /** Parses commit `name` through a view of `listing`. `localOnly`: fails `NotLocal` instead of downloading. A name
+    * of the commit missing from the listing is `NoSuchFileException`
+    */
+  private def parse(name: String, generation: Long, listing: Map[String, FileEntry], localOnly: Boolean): ShownCommit =
+    val segments = listing.getOrElse(name, throw new NoSuchFileException(name))
+    val names = parsed.getIfPresent(segments.fileId).getOrElse:
+      val files = SegmentInfos.readCommit(new ParseView(listing, localOnly), name).files(true).asScala.toVector
+      parsed.put(segments.fileId, files)
+      files
+    val ids = names.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n)).fileId).toMap
+    ShownCommit(name, generation, ids)
+
+  private def entries(c: ShownCommit, listing: Map[String, FileEntry]): Seq[(String, FileEntry)] =
+    c.files.keys.toSeq.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n)))
+
+  /** Blocks until the newest commit is local. Drops local files whose length differs from their entry first */
+  def start(): Unit =
+    val s = LocalStore.open(mirror.path, index.id)
+    s.beforeTempWrite = () => beforeTempWrite()
+    storeRef = s
+    val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism)
+    d.beforeFile = id => beforeFile(id)
+    downloaderRef = d
+    var listing = list()
+    val dropped = s.dropMismatched(listing.collect {
+      case (_, e) if e.state == FileState.Complete => e.fileId -> e.length
+    }.toMap)
+    if dropped.nonEmpty then
+      logger.info(s"Mirror of ${index.name}: ${dropped.size} local files had the wrong length and were dropped")
+    var failedBefore: Option[String] = None
+    var done = false
+    while !done do
+      newest(listing.map(_._1)) match
+        case None => done = true
+        case Some((name, generation)) =>
+          val map = listing.toMap
+          try
+            val c = parse(name, generation, map, localOnly = false)
+            waitFor(d.ensureLocal(entries(c, map)), s"downloading $name of ${index.name}")
+            state.synchronized { shownCommit = Some(c) }
+            done = true
+          catch
+            case e: NoSuchFileException if !failedBefore.contains(name) =>
+              // The writer moved on: start again with the then-newest commit. The same commit failing twice is real
+              logger.info(s"Mirror of ${index.name}: $name lost a file while it downloaded (${e.getMessage}), retrying")
+              failedBefore = Some(name)
+              listing = list()
+
+  /** The table's names, sorted. Not `locked`: every `segments_N` but the shown one is hidden, and the shown commit's
+    * names are listed even if they are gone from the table. Either way, the newest commit is made shown if it is
+    * complete locally, or else downloaded in the background
+    */
+  def listAll(locked: Boolean): Array[String] =
+    val listing = list()
+    advance(listing.toMap)
+    val names = listing.map(_._1)
+    if locked then names.sorted.toArray
+    else
+      val c = shownCommit
+      val visible = names.filter(n => !isSegments(n) || c.exists(_.segmentsName == n))
+      (visible ++ c.toSeq.flatMap(_.files.keys)).distinct.sorted.toArray
+
+  private def advance(listing: Map[String, FileEntry]): Unit =
+    if !closed.get() then
+      newest(listing.keys).filter(_._2 > generationOf(shownCommit)).foreach: (name, generation) =>
+        completeLocally(name, generation, listing) match
+          case Some(c) => show(c)
+          case None => want(name, generation, listing)
+
+  private def completeLocally(name: String, generation: Long, listing: Map[String, FileEntry]): Option[ShownCommit] =
+    try
+      val c = parse(name, generation, listing, localOnly = true)
+      if c.files.values.forall(store.isLocal) then Some(c) else None
+    catch
+      case _: NotLocal | _: NoSuchFileException => None
+      case NonFatal(e) =>
+        logger.warn(s"Mirror of ${index.name}: could not check whether $name is local: $e")
+        None
+
+  /** Makes `c` shown if it is newer. A running target older than it is cancelled */
+  private def show(c: ShownCommit): Unit =
+    val cancel = state.synchronized:
+      if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+      if wanted.exists(_._2 <= c.generation) then wanted = None
+      running.filter(_.generation < c.generation)
+    cancel.foreach(_.cancel())
+
+  private def want(name: String, generation: Long, listing: Map[String, FileEntry]): Unit =
+    val (start, cancel) = state.synchronized:
+      running match
+        case Some(t) if t.generation >= generation => (None, None)
+        case Some(t) =>
+          val changed = !wanted.exists(_._2 >= generation)
+          if changed then wanted = Some((name, generation, listing))
+          (None, Option.when(changed)(t))
+        case None =>
+          val t = new Target(generation)
+          running = Some(t)
+          (Some(t), None)
+    cancel.foreach(_.cancel())
+    start.foreach(runTarget(name, _, listing))
+
+  /** A target download. Cancelling it stops the files not yet begun of every download call made so far, its own
+    * included, and fails a call it makes afterwards
+    */
+  private final class Target(val generation: Long):
+    @volatile private var cancelled = false
+    def cancel(): Unit =
+      cancelled = true
+      downloader.cancelPending()
+    /** Makes a download call; if the target was cancelled meanwhile, that call is cancelled too */
+    def call(files: Seq[(String, FileEntry)]): Future[Unit] =
+      val f = downloader.ensureLocal(files)
+      if cancelled then downloader.cancelPending()
+      f
+
+  /** Downloads target commit `name`; `running` is set to it already */
+  private def runTarget(name: String, target: Target, listing: Map[String, FileEntry]): Unit =
+    val generation = target.generation
+    val done =
+      Future(blocking(parse(name, generation, listing, localOnly = false))).flatMap: c =>
+        target.call(entries(c, listing)).map(_ => c)
+    done.onComplete: result =>
+      result match
+        case Success(_) => ()
+        case Failure(_: Cancelled) =>
+          logger.debug(s"Mirror of ${index.name}: the download of $name was cancelled for a newer commit")
+        case Failure(e) =>
+          logger.warn(s"Mirror of ${index.name}: the download of $name failed, it stays hidden: $e")
+      val next = state.synchronized:
+        running = None
+        result.foreach: c =>
+          if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+        val n = wanted.filter(w => !closed.get() && w._2 > generationOf(shownCommit))
+        wanted = None
+        n.map((name, g, l) =>
+          val t = new Target(g)
+          running = Some(t)
+          (name, t, l))
+      next.foreach((n, t, l) => runTarget(n, t, l))
+
+  /** A local input for `name`, or `None` to read it remotely. Not `locked`: a name of the shown commit opens its local
+    * file with no Aspen access. Otherwise the name is looked up; it opens locally if its file id is local
+    */
+  def openInput(name: String, context: IOContext, locked: Boolean): Option[IndexInput] =
+    val fromShown =
+      if locked then None
+      else shownCommit.flatMap(_.files.get(name)).flatMap(id => openLocal(name, id, context))
+    fromShown.orElse:
+      val entry = Blocking.await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)),
+        options.ioTimeout, s"looking up ${index.name}/$name").getOrElse(throw new NoSuchFileException(name))
+      if store.isLocal(entry.fileId) then openLocal(name, entry.fileId, context)
+      else None
+
+  /** None if the local file is gone (removed meanwhile) or cannot be opened: the caller falls back, in the end to a
+    * remote read. A local failure is logged, never thrown
+    */
+  private def openLocal(name: String, id: UUID, context: IOContext): Option[IndexInput] =
+    opens.merge(id, 1, (a, b) => a + b)
+    try Some(new LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, context), () => release(id)))
+    catch
+      case _: NoSuchFileException | _: java.io.FileNotFoundException =>
+        release(id)
+        None
+      case NonFatal(e) =>
+        release(id)
+        logger.warn(s"Mirror of ${index.name}: could not open the local copy of $name, reading it remotely: $e")
+        None
+
+  private def release(id: UUID): Unit =
+    opens.computeIfPresent(id, (_, n) => if n <= 1 then null else n - 1)
+
+  /** After `deleteFile`: removes the local copy unless an input has it open or the shown commit uses it (the sweep
+    * removes those later)
+    */
+  def fileDeleted(id: UUID): Unit =
+    if !opens.containsKey(id) && !shownCommit.exists(_.files.values.exists(_ == id)) then
+      try store.remove(id)
+      catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
+
+  /** Idempotent. Stops starting downloads; files in flight finish on their own */
+  def close(): Unit =
+    if closed.compareAndSet(false, true) then
+      val d = downloaderRef
+      if d != null then d.cancelPending()
+      val s = storeRef
+      if s != null then s.close()
+
+  /** The directory `SegmentInfos.readCommit` parses a commit through: `openInput` makes the file local (downloading
+    * it, unless `localOnly`) and opens the local copy. Nothing else is supported
+    */
+  private final class ParseView(listing: Map[String, FileEntry], localOnly: Boolean) extends Directory:
+    override def openInput(name: String, context: IOContext): IndexInput =
+      val entry = listing.getOrElse(name, throw new NoSuchFileException(name))
+      if !store.isLocal(entry.fileId) then
+        if localOnly then throw new NotLocal(name)
+        waitFor(downloader.ensureLocal(Seq(name -> entry)), s"downloading $name of ${index.name}")
+      store.openInput(entry.fileId, context)
+
+    private def unsupported = new UnsupportedOperationException("the mirror's parse view only opens inputs")
+    override def listAll(): Array[String] = throw unsupported
+    override def deleteFile(name: String): Unit = throw unsupported
+    override def fileLength(name: String): Long = throw unsupported
+    override def createOutput(name: String, context: IOContext): IndexOutput = throw unsupported
+    override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput = throw unsupported
+    override def sync(names: java.util.Collection[String]): Unit = throw unsupported
+    override def syncMetaData(): Unit = throw unsupported
+    override def rename(source: String, dest: String): Unit = throw unsupported
+    override def obtainLock(name: String): Lock = throw unsupported
+    override def close(): Unit = ()
+    override def getPendingDeletions(): java.util.Set[String] = throw unsupported
+
+/** A master input over a local file. Its `close` releases the directory's count of open inputs for the file once.
+  * Clones and slices are the delegate's, and share its lifetime
+  */
+final class LocalIndexInput private[impl] (desc: String, delegate: IndexInput, onClose: () => Unit)
+  extends FilterIndexInput(desc, delegate):
+  private val released = new AtomicBoolean(false)
+
+  override def close(): Unit =
+    try delegate.close()
+    finally if released.compareAndSet(false, true) then onClose()
+
+  override def clone(): IndexInput = delegate.clone()
+  override def slice(sliceDescription: String, offset: Long, length: Long): IndexInput =
+    delegate.slice(sliceDescription, offset, length)
+  override def slice(sliceDescription: String, offset: Long, length: Long, context: IOContext): IndexInput =
+    delegate.slice(sliceDescription, offset, length, context)
+  override def randomAccessSlice(offset: Long, length: Long): RandomAccessInput = delegate.randomAccessSlice(offset, length)
+  override def prefetch(offset: Long, length: Long): Unit = delegate.prefetch(offset, length)
+  override def updateIOContext(context: IOContext): Unit = delegate.updateIOContext(context)
+  override def isLoaded(): Optional[java.lang.Boolean] = delegate.isLoaded()
+  override def skipBytes(numBytes: Long): Unit = delegate.skipBytes(numBytes)
+  override def readBytes(b: Array[Byte], offset: Int, len: Int, useBuffer: Boolean): Unit =
+    delegate.readBytes(b, offset, len, useBuffer)
+  override def readShort(): Short = delegate.readShort()
+  override def readInt(): Int = delegate.readInt()
+  override def readLong(): Long = delegate.readLong()
+  override def readVInt(): Int = delegate.readVInt()
+  override def readVLong(): Long = delegate.readVLong()
+  override def readZInt(): Int = delegate.readZInt()
+  override def readZLong(): Long = delegate.readZLong()
+  override def readGroupVInt(dst: Array[Int], offset: Int): Unit = delegate.readGroupVInt(dst, offset)
+  override def readInts(dst: Array[Int], offset: Int, length: Int): Unit = delegate.readInts(dst, offset, length)
+  override def readLongs(dst: Array[Long], offset: Int, length: Int): Unit = delegate.readLongs(dst, offset, length)
+  override def readFloats(dst: Array[Float], offset: Int, length: Int): Unit = delegate.readFloats(dst, offset, length)
