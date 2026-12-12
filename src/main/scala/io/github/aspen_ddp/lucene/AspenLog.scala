@@ -28,8 +28,10 @@ trait LogCursor extends Iterator[(LogPosition, Array[Byte])] with java.io.Closea
 /** The log `name` of the directory's index: an append-only sequence of opaque records, appended only under the
   * directory's `write.lock`. Construction touches nothing in Aspen. The log binds at its first operation, which
   * requires the directory to hold `write.lock` then (else `IllegalStateException`): it creates the log on first use,
-  * reads its end, and keeps that lock's fence for its life. Every append is guarded by the fence, so once another writer
-  * takes the lock over (or the lock is released) appends fail `WriterFenced`.
+  * starts a new, empty history if the log holds another than `historyId` (freeing the old one's records), frees
+  * segments a crash left below the start, reads its end, and keeps that lock's fence for its life. Every append is
+  * guarded by the fence, so once another writer takes the lock over (or the lock is released) appends fail
+  * `WriterFenced`.
   *
   * Appends are batched, one batch in flight; each batch is one Aspen transaction, so a log never holds part of one.
   * An attempt of unknown outcome is recognised by the state it leaves before it is retried. A batch that fails, or whose
@@ -113,11 +115,13 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
     val steps =
       for
         _ <- store.ensureTree(holder)
-        (state, revision) <- store.ensureState(holder, historyId)
-        _ <-
-          if state.historyId == historyId then Future.unit
-          else Future.failed(new IllegalStateException(
-            s"Log $name holds history ${state.historyId}, not $historyId"))
+        (stored, storedRevision) <- store.ensureState(holder, historyId)
+        // Another history: start a new, empty one after every segment of the old
+        (state, revision) <-
+          if stored.historyId == historyId then Future.successful((stored, storedRevision))
+          else store.resetHistory(holder, historyId)
+        // Segments below the start: the old history's, or left by a crash between a trim's two steps
+        _ <- store.freeBelow(holder, state.start.segment)
         last <- store.lastSegment(state.start.segment)
       yield lock.synchronized:
         fence = holder
@@ -272,7 +276,7 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
             appendAt = None
           else
             appendAt = committed.tail
-          committed.stateRevision.foreach(r => stateRevision = Some(r))
+          committed.state.foreach(heldState)
           committedCount += 1
           inFlight = false
         batch.joined.foreach(_.trySuccess(()))
@@ -355,11 +359,37 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
 
   // --- trimming
 
-  /** Frees the records before `position`. Not built yet */
+  /** Frees the records before `position`, which should be a record's position or the end: one transaction moves the
+    * start to it (a position not after the start does nothing), then the segments wholly before it are freed. A
+    * partly trimmed segment stays until it is wholly behind the start. A position after the end fails
+    * `IllegalArgumentException`. A cursor over the trimmed range fails `IOException` once it reaches a freed segment;
+    * the owner does not trim what it is still reading. A failed trim does not break the log
+    */
   def trimBefore(position: LogPosition): Future[Unit] =
     lock.synchronized(broken) match
       case Some(e) => Future.failed(e)
-      case None => Future.failed(new UnsupportedOperationException(s"Trimming log $name is not supported yet"))
+      case None =>
+        bindFuture().flatMap: _ =>
+          val (holder, upTo) = lock.synchronized((fence, durableEnd))
+          if Ordering[LogPosition].gt(position, upTo) then
+            Future.failed(new IllegalArgumentException(s"Position $position is after log $name's end $upTo"))
+          else
+            for
+              (state, revision) <- store.moveStart(holder, position)
+              _ = lock.synchronized:
+                startPosition = Ordering[LogPosition].max(startPosition, state.start)
+                heldState((state.toArray, revision))
+              _ <- store.freeBelow(holder, state.start.segment)
+            yield ()
+        .transform(identity, asReported)
+
+  /** Under `lock`: the state key's bytes and revision as a transaction of this log left them. Batches and trims may
+    * report theirs out of order; a pair that is not the latest makes the next batch that pins on it read the state
+    * again (`LogStore.commitBatch`)
+    */
+  private def heldState(state: (Array[Byte], ObjectRevision)): Unit =
+    stateBytes = state._1
+    stateRevision = Some(state._2)
 
   /** Failures as callers see them: `IOException`s, and `IllegalStateException` / `IllegalArgumentException` for misuse */
   private def asReported(e: Throwable): Throwable = e match
@@ -367,3 +397,26 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
     case other => new IOException(s"Log $name of ${index.name} failed: $other", other)
 
   override def toString: String = s"AspenLog(${index.name}/$name)"
+
+object AspenLog:
+  private val CommitKeyPrefix = "aspen.log."
+
+  /** The commit user data entry recording `position` of the log `name`, for an application that commits with Lucene
+    * directly: key `aspen.log.<name>`, value `<segment>:<offset>`
+    */
+  def commitData(name: String, position: LogPosition): (String, String) =
+    (CommitKeyPrefix + name, s"${position.segment}:${position.offset}")
+
+  /** The position of the log `name` recorded by `commitData` in a commit's user data, `None` if it records none.
+    * `IOException` if the value is malformed
+    */
+  def committedPosition(userData: java.util.Map[String, String], name: String): Option[LogPosition] =
+    Option(userData.get(CommitKeyPrefix + name)).map: value =>
+      def malformed = new IOException(s"Commit user data ${CommitKeyPrefix + name} holds a malformed position: $value")
+      value.split(":", -1) match
+        case Array(segment, offset) if segment.nonEmpty && offset.nonEmpty &&
+                                       segment.forall(_.isDigit) && offset.forall(_.isDigit) =>
+          (segment.toLongOption, offset.toIntOption) match
+            case (Some(s), Some(o)) => LogPosition(s, o)
+            case _ => throw malformed
+        case _ => throw malformed

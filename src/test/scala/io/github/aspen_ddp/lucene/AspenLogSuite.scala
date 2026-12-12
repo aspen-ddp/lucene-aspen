@@ -1,8 +1,10 @@
 package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.aspen.TestNetwork
-import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
-import io.github.aspen_ddp.lucene.impl.{Blocking, Keys}
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, RefcountUpdate, TransactionDescription}
+import io.github.aspen_ddp.aspen.client.InvalidObject
+import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
+import io.github.aspen_ddp.lucene.impl.{Blocking, Keys, LogFrames, LogSegment, LogStore}
 import org.apache.lucene.store.{Lock, LockObtainFailedException}
 
 import scala.concurrent.duration.*
@@ -43,15 +45,28 @@ class AspenLogSuite extends LuceneAspenSuite:
       case kv: KeyValueUpdate => kv.requirements.exists(_.key.bytes.startsWith(prefix))
       case _ => false
 
+  /** A transaction rewriting the state key of log `name` and freeing nothing: a trim's state move or a reset */
+  private def isStateMoveOf(name: String)(txd: TransactionDescription): Boolean =
+    val key = Keys.logStateKey(name).bytes
+    !txd.requirements.exists(_.isInstanceOf[RefcountUpdate]) && txd.requirements.exists:
+      case kv: KeyValueUpdate => kv.requirements.exists(_.key.bytes.sameElements(key))
+      case _ => false
+
+  /** A transaction freeing objects: here, segments */
+  private def isFree(txd: TransactionDescription): Boolean = txd.requirements.exists(_.isInstanceOf[RefcountUpdate])
+
   /** Runs `f` with the first batch transaction of log `name` committing but reported unknown, as FileTableSuite's
     * `reportedUnknown` does; waits for `f` and checks that the report was used up
     */
-  private def reportedUnknown[T](name: String)(f: => Future[T]): T =
+  private def reportedUnknown[T](name: String)(f: => Future[T]): T = reportedUnknownWhere(isBatchOf(name))(f)
+
+  /** Runs `f` with the first transaction matching each of `matching` committing but reported unknown */
+  private def reportedUnknownWhere[T](matching: (TransactionDescription => Boolean)*)(f: => Future[T]): T =
     val retried = new java.util.concurrent.atomic.AtomicInteger(0)
     tclient.beforeRetry = _ =>
       retried.incrementAndGet()
       Future.unit
-    net.reportCommitAsUnknown(isBatchOf(name))
+    matching.foreach(m => net.reportCommitAsUnknown(m))
     try
       val r = await(f)
       net.pendingUnknownCommits should be (0)
@@ -61,6 +76,37 @@ class AspenLogSuite extends LuceneAspenSuite:
 
   /** The failure of `f`, as it failed */
   private def failureOf(f: Future[?]): Throwable = Try(Await.result(f, 60.seconds)).failed.get
+
+  private def storeOf(index: AspenIndex, name: String): LogStore = new LogStore(index, name, opts)(using executionContext)
+
+  /** The segments of log `name`, as a settled read lists them */
+  private def segmentsOf(index: AspenIndex, name: String): Vector[LogSegment] =
+    val store = storeOf(index, name)
+    await(store.segments(0, Long.MaxValue, store.settled()))
+
+  /** True iff a read of `p` proves the object deleted */
+  private def gone(p: ObjectPointer): Boolean =
+    await(client.readMetadata(p).transform(r => scala.util.Success(r.failed.toOption.exists:
+      case i: InvalidObject => i.provesDeletion
+      case _ => false))(using executionContext))
+
+  /** Appends one record that fills the end's segment exactly, so that the next batch only starts a segment: it has no
+    * tail, and pins on the state key. The end must be in a segment that holds records
+    */
+  private def fillSegment(log: AspenLog, segmentSize: Int): Unit =
+    val room = segmentSize - log.end.offset - LogFrames.FrameHeaderBytes
+    if room >= 0 then
+      await(log.append(record(room, room)))
+      log.end.offset should be (segmentSize)
+
+  /** `count` records of 100 to 149 bytes appended in batches of 20, with their positions */
+  private def appendMany(log: AspenLog, count: Int): Vector[(LogPosition, Array[Byte])] =
+    val records = (0 until count).map(i => record(i, 100 + i % 50))
+    val positions = records.grouped(20).toVector.flatMap(g => await(log.append(g)))
+    positions.zip(records)
+
+  private def asVectors(rs: Seq[(LogPosition, Array[Byte])]): Seq[(LogPosition, Vector[Byte])] =
+    rs.map((p, r) => p -> r.toVector)
 
   /** Takes `write.lock` on `dir`, waiting while another instance's lease keeps it */
   private def takeLock(dir: AspenDirectory): Lock =
@@ -280,25 +326,29 @@ class AspenLogSuite extends LuceneAspenSuite:
     for
       index <- newIndex()
       res <- blockingly:
-        val dir = open(index)
+        val a = open(index, fast)
+        val b = open(index, fast)
         try
-          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          a.obtainLock(AspenDirectory.WriteLock)
+          new AspenLog(a, "tlog", "h1").end
+          a.stopLeaseRenewal()
+          val lock = takeLock(b)
           try
-            new AspenLog(dir, "tlog", "h1").end
-            // Another history: Task 3 fails its bind with IllegalStateException
-            val other = new AspenLog(dir, "tlog", "h2")
+            // Another history: its bind's reset is fenced, as is the next bind's
+            val other = new AspenLog(a, "tlog", "h2")
             val once = new java.util.concurrent.atomic.AtomicBoolean(false)
             @volatile var raced: Option[Future[LogPosition]] = None
             // Runs after the failed bind took its waiting appends and before its own future fails: the window
             other.afterBindFailed = () =>
               if once.compareAndSet(false, true) then raced = Some(other.append(Array[Byte](2)))
-            Try(Await.result(other.append(Array[Byte](1)), 60.seconds)).failed.get shouldBe an [IllegalStateException]
+            failureOf(other.append(Array[Byte](1))).isInstanceOf[WriterFenced] should be (true)
             raced.isDefined should be (true)
-            Try(Await.result(raced.get, 30.seconds)).failed.get shouldBe an [IllegalStateException]
+            failureOf(raced.get).isInstanceOf[WriterFenced] should be (true)
           finally lock.close()
-        finally dir.close()
+        finally
+          a.close()
+          b.close()
     yield res
-
 
   atest("concurrent appends share transactions"):
     for
@@ -475,3 +525,226 @@ class AspenLogSuite extends LuceneAspenSuite:
           a.close()
           b.close()
     yield res
+
+  atest("trimBefore frees whole segments before the position and reads start there"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            val appended = appendMany(log, 200)
+            appended.last._1.segment should be >= 4L
+            val before = segmentsOf(index, "tlog")
+            // A record in segment 3 that does not start it
+            val i = appended.indexWhere(_._1.segment == 3) + 1
+            val p = appended(i)._1
+            p.segment should be (3L)
+            await(log.trimBefore(p))
+            log.start should be (p)
+            val after = segmentsOf(index, "tlog")
+            after.map(_.number) should be (before.map(_.number).filter(_ >= 3))
+            before.filter(_.number < 3).foreach(s => gone(s.pointer) should be (true))
+            after.foreach(s => gone(s.pointer) should be (false))
+            asVectors(readAll(log, LogPosition.Zero)) should be (asVectors(appended.drop(i)))
+            readAll(log, log.start).head._1 should be (p)
+            // Trimming to the start or before it does nothing
+            await(log.trimBefore(appended.head._1))
+            await(log.trimBefore(p))
+            log.start should be (p)
+            segmentsOf(index, "tlog") should be (after)
+            // Appends go on after the trim, including a batch that only starts a segment
+            fillSegment(log, index.config.chunkSize)
+            val endSegment = log.end.segment
+            val q = await(log.append(record(1000, 10)))
+            q.segment should be (endSegment + 1)
+            val fresh = new AspenLog(dir, "tlog", "h1")
+            fresh.start should be (p)
+            fresh.end should be (log.end)
+            readAll(fresh, LogPosition.Zero).last._1 should be (q)
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("segments left below start by a crash are freed at the next bind"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            val appended = appendMany(log, 200)
+            val before = segmentsOf(index, "tlog")
+            val i = appended.indexWhere(_._1.segment == 3)
+            val p = appended(i)._1
+            // The state move alone, as a crash before the frees leaves it
+            await(storeOf(index, "tlog").moveStart(dir.heldWriterFence.get, p))
+            segmentsOf(index, "tlog") should be (before)
+            val next = new AspenLog(dir, "tlog", "h1")
+            next.start should be (p)
+            next.end should be (log.end)
+            segmentsOf(index, "tlog").map(_.number) should be (before.map(_.number).filter(_ >= 3))
+            before.filter(_.number < 3).foreach(s => gone(s.pointer) should be (true))
+            asVectors(readAll(next, LogPosition.Zero)) should be (asVectors(appended.drop(i)))
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("a new history id empties the log and keeps numbering segments upwards"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            appendMany(log, 100)
+            val last = log.end.segment
+            val before = segmentsOf(index, "tlog")
+            val reset = new AspenLog(dir, "tlog", "h2")
+            reset.start should be (LogPosition(last + 1, 0))
+            reset.end should be (LogPosition(last + 1, 0))
+            readAll(reset, LogPosition.Zero) shouldBe empty
+            segmentsOf(index, "tlog") shouldBe empty
+            before.foreach(s => gone(s.pointer) should be (true))
+            // The new history's first batch only starts a segment: it pins on the state key the reset rewrote
+            val q = await(reset.append(record(7, 70)))
+            q.segment should be (last + 1)
+            asVectors(readAll(reset, LogPosition.Zero)) should be (Seq(q -> record(7, 70).toVector))
+            val again = new AspenLog(dir, "tlog", "h2")
+            again.start should be (LogPosition(last + 1, 0))
+            again.end should be (reset.end)
+            // Trimmed to its end and reset once more, the numbering still rises
+            await(again.trimBefore(again.end))
+            again.start should be (again.end)
+            segmentsOf(index, "tlog").map(_.number) should be (Vector(last + 1))
+            val third = new AspenLog(dir, "tlog", "h3")
+            third.start should be (LogPosition(last + 2, 0))
+            segmentsOf(index, "tlog") shouldBe empty
+            // A log that never had a segment starts its new history at zero
+            new AspenLog(dir, "empty", "h1").end should be (LogPosition.Zero)
+            val fresh = new AspenLog(dir, "empty", "h2")
+            fresh.start should be (LogPosition.Zero)
+            fresh.end should be (LogPosition.Zero)
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("a trim and a history reset reported unknown are recognised by what is left"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            val appended = appendMany(log, 200)
+            val before = segmentsOf(index, "tlog")
+            val i = appended.indexWhere(_._1.segment == 3)
+            val p = appended(i)._1
+            reportedUnknownWhere(isStateMoveOf("tlog"), isFree)(log.trimBefore(p))
+            log.start should be (p)
+            segmentsOf(index, "tlog").map(_.number) should be (before.map(_.number).filter(_ >= 3))
+            before.filter(_.number < 3).foreach(s => gone(s.pointer) should be (true))
+            asVectors(readAll(log, LogPosition.Zero)) should be (asVectors(appended.drop(i)))
+            val last = log.end.segment
+            val left = segmentsOf(index, "tlog")
+            val reset = new AspenLog(dir, "tlog", "h2")
+            reportedUnknownWhere(isStateMoveOf("tlog"), isFree)(Future(reset.end)(using ExecutionContext.global)) should be (
+              LogPosition(last + 1, 0))
+            reset.start should be (LogPosition(last + 1, 0))
+            segmentsOf(index, "tlog") shouldBe empty
+            left.foreach(s => gone(s.pointer) should be (true))
+            val q = await(reset.append(record(9, 90)))
+            asVectors(readAll(new AspenLog(dir, "tlog", "h2"), LogPosition.Zero)) should be (Seq(q -> record(9, 90).toVector))
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("trimBefore past end fails IllegalArgumentException"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            await(log.append(record(1, 100)))
+            val end = log.end
+            failureOf(log.trimBefore(LogPosition(end.segment, end.offset + 1))) shouldBe an [IllegalArgumentException]
+            failureOf(log.trimBefore(LogPosition(end.segment + 1, 0))) shouldBe an [IllegalArgumentException]
+            log.start should be (LogPosition.Zero)
+            // Trimming to the end is allowed and leaves nothing to read; the log goes on appending
+            await(log.trimBefore(end))
+            log.start should be (end)
+            readAll(log, LogPosition.Zero) shouldBe empty
+            val q = await(log.append(record(2, 10)))
+            readAll(log, LogPosition.Zero).map(_._1) should be (Vector(q))
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("trimBefore racing batches that rewrite the state breaks nothing and loses no record"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            val appended = scala.collection.mutable.ArrayBuffer.empty[(LogPosition, Array[Byte])]
+            def add(p: LogPosition, r: Array[Byte]): Unit = appended.synchronized(appended += (p -> r))
+            val first = record(0, 10)
+            add(await(log.append(first)), first)
+            @volatile var done = false
+            val trimmer = Future {
+              var trims = 0
+              var last = LogPosition.Zero
+              while !done do
+                val target = appended.synchronized(if appended.size > 3 then Some(appended(appended.size - 3)._1) else None)
+                target.filter(t => Ordering[LogPosition].gt(t, last)).foreach: t =>
+                  await(log.trimBefore(t))
+                  last = t
+                  trims += 1
+                Thread.sleep(1)
+              (trims, last)
+            }(using ExecutionContext.global)
+            try
+              for i <- 1 to 15 do
+                fillSegment(log, index.config.chunkSize)
+                val r = record(i, 20)
+                // Only starts a segment: its pin rewrites the state key, as a trim does
+                add(await(log.append(r)), r)
+            finally done = true
+            val (trims, last) = await(trimmer)
+            trims should be >= 1
+            log.start should be (last)
+            val live = appended.synchronized(appended.toVector).filter(r => Ordering[LogPosition].gteq(r._1, last))
+            val all = readAll(log, LogPosition.Zero)
+            // The fills' records are not in `appended`: keep the ones it holds
+            asVectors(all.filter(r => live.exists(_._1 == r._1))) should be (asVectors(live))
+            val fresh = new AspenLog(dir, "tlog", "h1")
+            fresh.start should be (last)
+            fresh.end should be (log.end)
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  test("commitData and committedPosition round-trip"):
+    val (key, value) = AspenLog.commitData("tlog", LogPosition(12, 345))
+    key should be ("aspen.log.tlog")
+    value should be ("12:345")
+    AspenLog.committedPosition(java.util.Map.of(key, value), "tlog") should be (Some(LogPosition(12, 345)))
+    AspenLog.committedPosition(java.util.Map.of(key, value), "other") should be (None)
+    AspenLog.committedPosition(java.util.Map.of(), "tlog") should be (None)
+    for bad <- Seq("", "12", "12:", ":3", "a:3", "1:2:3", "-1:3", "1:-3", "1:99999999999", " 1:3") do
+      an [java.io.IOException] should be thrownBy AspenLog.committedPosition(java.util.Map.of(key, bad), "tlog")
+    succeed

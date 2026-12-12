@@ -16,10 +16,11 @@ import scala.concurrent.{ExecutionContext, Future}
 final case class LogSegment(number: Long, pointer: DataObjectPointer)
 
 /** What a committed batch left: the tail segment's append position if the batch appended to it, the segments it
-  * created, and the state key's revision if the batch rewrote the state key (its pin when it appended nothing)
+  * created, and the state key's bytes and revision if the batch rewrote the state key (its pin when it appended
+  * nothing)
   */
 final case class BatchCommitted(tail: Option[AppendPosition], segments: Seq[LogSegment],
-                                stateRevision: Option[ObjectRevision])
+                                state: Option[(Array[Byte], ObjectRevision)])
 
 /** The Aspen side of the log `name` of an index: the `logs` tree under the root, the log's state key, its segment keys
   * and segment objects. Every transaction is guarded by the writer's fence, so a writer that was taken over fails
@@ -111,11 +112,12 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
 
   /** Commits one batch laid out by `LogFrames.layout`: one transaction, guarded by `fence`, appending `layout.tail` at
     * `tail` (required exactly when the tail is not empty), allocating each new segment on the content allocator with
-    * its bytes and inserting its segment key. A batch that appends nothing rewrites the state key at `stateRevision`
-    * with the bytes it holds, as its pin. Aborted attempts and attempts of unknown outcome are retried until
-    * `ioTimeout`; one that aborted because the fence moved ends `WriterFenced`. Before each retry, an earlier attempt
-    * that committed is recognised by the revision its transaction left (`committedEarlier`), so a batch is never
-    * written twice
+    * its bytes and inserting its segment key. A batch that appends nothing rewrites the state key with the bytes it
+    * holds, at their revision, as its pin: `state` at `stateRevision` on the first attempt, the state read again on
+    * each retry (a trim or reset by the same writer may have rewritten it; one that finds the key at another revision
+    * retries, unless the fence moved). Aborted attempts and attempts of unknown outcome are retried until `ioTimeout`;
+    * one that aborted because the fence moved ends `WriterFenced`. Before each retry, an earlier attempt that committed
+    * is recognised by the revision its transaction left (`committedEarlier`), so a batch is never written twice
     */
   def commitBatch(fence: FenceHolder, layout: Layout, tail: Option[AppendPosition], state: Array[Byte],
                   stateRevision: ObjectRevision): Future[BatchCommitted] =
@@ -126,35 +128,38 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
     val sent = new ConcurrentHashMap[ObjectRevision, BatchCommitted]()
     val firstKey = Keys.logSegmentKey(name, layout.newSegments.headOption.map(_._1).getOrElse(0L))
     index.contentAllocator.flatMap: content =>
-      retrying(_.isInstanceOf[InitialNodeAlreadyExists]): n =>
+      retrying(e => e == LookAgain || e.isInstanceOf[InitialNodeAlreadyExists]): n =>
         val earlier = if n == 1 then Future.successful(None) else committedEarlier(fence, tail, firstKey, sent)
         earlier.flatMap:
           case Some(committed) => Future.successful(committed)
           case None =>
-            guarded(fence)(client.transact: tx =>
-              given Transaction = tx
-              fence.guard(tx)
-              // The append at the revision held is the pin when there is one
-              val appended = tail.map(at => tx.append(at, DataBuffer(layout.tail)))
-              val pin = Option.when(appended.isEmpty)(
-                TKVLInsert(stateKey, Value(state), requiredRevision = Some(stateRevision)))
-              for
-                created <- allocateAll(content, layout.newSegments)
-                inserts = created.map(s => TKVLInsert(Keys.logSegmentKey(name, s.number), Value(s.pointer.toArray),
-                  requireDoesNotExist = true)).toList ++ pin
-                _ <- logs(timed).prepareUpdates(inserts, Nil)
-              yield
-                val committed = BatchCommitted(appended, created, pin.map(_ => tx.revision))
-                sent.put(tx.revision, committed)
-                committed)
+            val pinState: Future[Option[(Array[Byte], ObjectRevision)]] =
+              if tail.nonEmpty then Future.successful(None)
+              else if n == 1 then Future.successful(Some((state, stateRevision)))
+              else readState().map((s, r) => Some((s.toArray, r)))
+            pinState.flatMap: held =>
+              guarded(fence)(client.transact: tx =>
+                given Transaction = tx
+                fence.guard(tx)
+                // The append at the revision held is the pin when there is one
+                val appended = tail.map(at => tx.append(at, DataBuffer(layout.tail)))
+                val pin = held.map((bytes, revision) => TKVLInsert(stateKey, Value(bytes), requiredRevision = Some(revision)))
+                for
+                  created <- allocateAll(content, layout.newSegments)
+                  inserts = created.map(s => TKVLInsert(Keys.logSegmentKey(name, s.number), Value(s.pointer.toArray),
+                    requireDoesNotExist = true)).toList ++ pin
+                  _ <- logs(timed).prepareUpdates(inserts, Nil)
+                yield
+                  val committed = BatchCommitted(appended, created, held.map((bytes, _) => (bytes, tx.revision)))
+                  sent.put(tx.revision, committed)
+                  committed)
             .recoverWith:
               case e: AppendNotSupported => Future.failed(StopRetrying(new UnsupportedContentIda(e.ida.toString)))
               // Only another writer adds segments: one that took the fence over, unless the log is damaged
               case e: KeyAlreadyExists => fencedOr(fence, new IOException(
                 s"Log $name already holds a segment this batch creates", e))
-              // Only another writer rewrites the state: one that took the fence over, unless the log is damaged
-              case e: KeyNotAtRevision => fencedOr(fence, new IOException(
-                s"The state of log $name changed under a batch", e))
+              // A trim or reset by this writer rewrote the state, unless another writer took the fence over
+              case _: KeyNotAtRevision => lookAgainUnlessFenced(fence)
 
   /** The batch an earlier attempt of `commitBatch` committed, if one did. A batch with a tail is recognised by the tail
     * segment's revision being one an attempt sent (as `AspenIndexOutput.append` does), one without by its first new
@@ -191,5 +196,99 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
       acc.flatMap: done =>
         content.allocateDataObject(DataBuffer(seg._2)).map(ptr => done :+ LogSegment(seg._1, ptr))
 
-  /** The state key became visible between a read and an insert: read again */
-  private object LookAgain extends Exception("log state inserted meanwhile") with scala.util.control.NoStackTrace
+  /** The log's state and the state key's revision, as a settled read finds them */
+  private def readState(): Future[(LogState, ObjectRevision)] =
+    logs(settled()).get(stateKey).flatMap:
+      case Some(vs) => Future.successful((LogState.fromArray(vs.value.bytes), vs.revision))
+      case None => Future.failed(new IOException(s"Log $name has no state"))
+
+  /** Moves the state's `start` to `position`, never backwards: a position not after the stored start leaves the state
+    * as it is. Returns the state as left and the state key's revision. The segments now below `start` are not freed:
+    * `freeBelow` does that (a crash between the two leaves them for the next bind or trim)
+    */
+  def moveStart(fence: FenceHolder, position: LogPosition): Future[(LogState, ObjectRevision)] =
+    rewriteState(fence): state =>
+      Future.successful(Option.when(Ordering[LogPosition].lt(state.start, position))(state.copy(start = position)))
+
+  /** Starts the history `historyId` if the log holds another: the state becomes `LogState(historyId, LogPosition(n,
+    * 0))`, where `n` is after every segment the log holds and not before its start, so positions are never reused
+    * across histories (zero for a log that never had a segment). Returns the state as left and its revision. The old
+    * history's segments, now below `start`, are freed by `freeBelow`
+    */
+  def resetHistory(fence: FenceHolder, historyId: String): Future[(LogState, ObjectRevision)] =
+    rewriteState(fence): state =>
+      if state.historyId == historyId then Future.successful(None)
+      else
+        segments(0, Long.MaxValue, settled()).map: found =>
+          val next = found.lastOption.fold(0L)(_.number + 1) max state.start.segment
+          Some(LogState(historyId, LogPosition(next, 0)))
+
+  /** Rewrites the state key with what `change` makes of the state read, at the revision read, in one transaction
+    * guarded by `fence`; `change` giving `None` leaves it. Each attempt reads the state again, so an earlier attempt of
+    * unknown outcome that committed is recognised by `change` finding nothing left to do. The same writer's batches
+    * also rewrite the state key (a batch with no tail pins on it): an attempt that finds the key at another revision
+    * reads it again and retries, unless the fence moved (`WriterFenced`)
+    */
+  private def rewriteState(fence: FenceHolder)(change: LogState => Future[Option[LogState]])
+      : Future[(LogState, ObjectRevision)] =
+    retrying(_ == LookAgain): _ =>
+      readState().flatMap: (state, revision) =>
+        change(state).flatMap:
+          case None => Future.successful((state, revision))
+          case Some(next) =>
+            guarded(fence)(client.transact: tx =>
+              given Transaction = tx
+              fence.guard(tx)
+              // The rewrite at the revision read is the pin
+              logs(timed).prepareUpdates(
+                List(TKVLInsert(stateKey, Value(next.toArray), requiredRevision = Some(revision))), Nil)
+                .map(_ => (next, tx.revision)))
+            .recoverWith:
+              case _: KeyNotAtRevision => lookAgainUnlessFenced(fence)
+
+  /** Frees the log's segments numbered below `segment`, `reclaimBatch` per transaction, lowest first. Each transaction,
+    * guarded by `fence`, sets their refcounts to 0 (releasing their space once it commits) and deletes their segment
+    * keys at the revisions read. Each attempt lists and reads the segments again, so what an earlier attempt of unknown
+    * outcome freed is not freed twice; a segment whose object is already freed only has its key deleted
+    */
+  def freeBelow(fence: FenceHolder, segment: Long): Future[Unit] =
+    def nextBatch(): Future[Boolean] =
+      retrying(_ == LookAgain): _ =>
+        val reader = settled()
+        val listed = ArrayBuffer.empty[(Key, ObjectRevision, DataObjectPointer)]
+        val walked =
+          if segment <= 0 then Future.unit
+          else
+            logs(reader).foreachInRange(Keys.logSegmentKey(name, 0), Keys.logSegmentKey(name, segment), (_, k, vs) =>
+              listed.synchronized(listed += ((k, vs.revision, DataObjectPointer(vs.value.bytes))))
+              Future.unit)
+        walked.flatMap: _ =>
+          val batch = listed.synchronized(listed.toVector).sortBy(s => Keys.segmentNumberOf(s._1)).take(options.reclaimBatch)
+          if batch.isEmpty then Future.successful(false)
+          else
+            Future.sequence(batch.map(s => Reclaimer.refcountOf(s._3, reader))).flatMap: refcounts =>
+              guarded(fence)(client.transact: tx =>
+                given Transaction = tx
+                fence.guard(tx)
+                // Each refcount change, and each key delete at its revision, is a pin; each segment is its own object
+                batch.zip(refcounts).foreach:
+                  case ((_, _, pointer), Some(rc)) => tx.setRefcount(pointer, rc, rc.update(0))
+                  case (_, None) => () // freed already: only its key is left
+                if refcounts.exists(_.isDefined) then tx.deferAllocationRelease()
+                logs(timed).prepareUpdates(Nil, Nil, deletesAtRevision = batch.map(s => s._1 -> s._2).toList))
+              .recoverWith:
+                // Another trim of the same writer deleted a key meanwhile, unless the fence moved
+                case _: KeyNotAtRevision => lookAgainUnlessFenced(fence)
+              .map(_ => true)
+
+    def loop(): Future[Unit] = nextBatch().flatMap(more => if more then loop() else Future.unit)
+    loop()
+
+  /** Retries with a fresh read (`LookAgain`) unless the fence moved, which ends in `WriterFenced` */
+  private def lookAgainUnlessFenced[T](fence: FenceHolder): Future[T] =
+    FileTable.fencedBy(client, options, fence).flatMap:
+      case Some(fenced) => Future.failed(StopRetrying(fenced))
+      case None => Future.failed(LookAgain)
+
+  /** The state key became visible, or changed, between a read and a write: read again */
+  private object LookAgain extends Exception("log state changed meanwhile") with scala.util.control.NoStackTrace
