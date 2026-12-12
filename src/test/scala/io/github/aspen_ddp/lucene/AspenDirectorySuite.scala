@@ -5,6 +5,8 @@ import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig,
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
 import org.apache.lucene.store.{AlreadyClosedException, IOContext, LockObtainFailedException}
 
+import io.github.aspen_ddp.lucene.impl.{Blocking, FileTable}
+
 import scala.concurrent.duration.*
 
 class AspenDirectorySuite extends LuceneAspenSuite:
@@ -126,3 +128,48 @@ class AspenDirectorySuite extends LuceneAspenSuite:
         finally
           d1.close(); d2.close()
     yield succeed
+
+  atest("holding write.lock reclaims deleted files: once on obtain, then every reclaimInterval, until the lock closes"):
+    val o = opts.copy(reclaimInterval = 200.millis)
+    val reader = client.withReadTimeout(5.seconds)
+    def readersOf(dir: AspenDirectory, name: String) =
+      Blocking.await(new FileTable(dir.index, o)(using executionContext).lookup(name, reader), 10.seconds, "lookup").get.readers
+    def freedWithin(p: io.github.aspen_ddp.aspen.common.objects.ObjectPointer, d: FiniteDuration): Boolean =
+      val deadline = d.fromNow
+      def gone = try { Blocking.await(reader.readMetadata(p), 10.seconds, "read"); false }
+                 catch case e: java.io.IOException => e.getCause match
+                   case i: io.github.aspen_ddp.aspen.client.InvalidObject => i.provesDeletion
+                   case _ => throw e
+      var g = gone
+      while !g && !deadline.isOverdue() do
+        Thread.sleep(50)
+        g = gone
+      g
+    for
+      index <- newIndex()
+      res <- blockingly:
+        // Only the pass made on obtain can free "before" within the test: the next one is an hour later
+        val first = AspenDirectory.open(index, o.copy(reclaimInterval = 1.hour))(using executionContext)
+        val onObtain =
+          try
+            first.createOutput("before", IOContext.DEFAULT).close()
+            val before = readersOf(first, "before")
+            first.deleteFile("before")
+            val lock = first.obtainLock("write.lock")
+            try freedWithin(before, 5.seconds)
+            finally lock.close()
+          finally first.close()
+        val dir = AspenDirectory.open(index, o)(using executionContext)
+        try
+          Seq("during", "after").foreach(n => dir.createOutput(n, IOContext.DEFAULT).close())
+          val readers = Seq("during", "after").map(n => n -> readersOf(dir, n)).toMap
+          val lock = dir.obtainLock("write.lock")
+          dir.deleteFile("during")
+          val periodic = freedWithin(readers("during"), 5.seconds)
+          lock.close()
+          Thread.sleep(300)
+          dir.deleteFile("after")
+          val afterClose = freedWithin(readers("after"), 1.second)
+          (onObtain, periodic, afterClose)
+        finally dir.close()
+    yield res should be ((true, true, false))

@@ -7,7 +7,8 @@ where they and this document differ, this document and the code are current.
 
 **Status:** being built. A section or subsection describing the approved design
 (`docs/superpowers/specs/2026-12-11-lucene-aspen-design.md`) is marked *(planned)* until its part is built. Implemented
-so far: index creation and opening (Storage model, "Indexes").
+so far: index creation and opening (Storage model, "Indexes"), locks and output, remote reading, deletion and reader
+leases.
 
 ## What it is
 
@@ -129,43 +130,69 @@ commit, then reads them through `MMapDirectory`. The writer writes through to it
 
 Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
 
-## Deletion and reader leases *(planned)*
-
-*Built so far: instance leases, per-file registrations (`LeaseManager`) and the `LeaseLost` reporting of reads
-(`AspenIndexInput`, see "Reading"). The reclaimer and `deleteFile` are still planned, so this section stays planned
-until the reclaimer lands.*
-
-**Implemented.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt,
-openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval`;
-renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision (the
-pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as expired) it is
-re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is
-*lost* when no renewal began within `leaseExpiry` on the monotonic clock. `stop` deletes the key, best effort.
-
-A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence numbers are per
-instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local count, with
-`register` and `unregister` of a file id run one at a time): the first open inserts it (`DoesNotExist`, marked
-replay-safe because a replay after the close is below the open floor), the last close deletes it under its key
-revision. The sequence is in the in-memory open set before its insert is sent and leaves it only after its delete
-committed; the renewal computes `openFloor` (lowest open sequence, else the next unused one) from that set under the
-same lock, so the floor never rises above a key that may exist. If an insert fails with an unknown outcome or a delete
-fails, the sequence stays in the open set (the floor stays low) rather than risk that. Registering in a readers
-object that has been freed fails `NoSuchFileException`.
-
-**Planned.** The rest, as described below.
+## Deletion and reader leases
 
 `deleteFile` removes the name at once and moves the entry to pending deletions. A file's content is freed only
-when no instance has it open, decided by transactions colliding rather than by clocks:
+when no instance has it open, decided by transactions colliding rather than by clocks; time only decides that a
+crashed instance's lease has expired.
 
-- Opening a file inserts the instance's key (instance id + open sequence) into the file's readers object; the
-  last close removes it. Nothing per file is renewed.
-- Each instance renews one lease key every 5 s (expiry 30 s), carrying its open floor: registrations below it are
-  closed, so a replayed registration cannot pin a file.
-- The writer's reclaimer removes registrations of expired leases or below their floor, then, if the readers object
-  is empty, frees it under a `FullContentLock` on its empty content. A reader that registered first makes that
-  fail; one that tries afterwards finds the object gone and gets `NoSuchFileException`, which Lucene retries.
-  The chunks are then freed in batches.
-- A reader whose lease expired reports reads of reclaimed chunks as errors, never as other data.
+**Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt,
+openFloor)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval`
+(default 5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read
+revision (the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as
+expired) it is re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An
+instance is *lost* when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock. `stop` deletes
+the key, best effort.
+
+**Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence
+numbers are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local
+count, with `register` and `unregister` of a file id run one at a time): the first open inserts it (`DoesNotExist`,
+marked replay-safe because a replay after the close is below the open floor), the last close deletes it under its key
+revision. Nothing per file is renewed. The sequence is in the in-memory open set before its insert is sent and leaves
+it only after its delete committed; the renewal computes `openFloor` (lowest open sequence, else the next unused one)
+from that set under the same lock, so the floor never rises above a key that may exist. If an insert fails with an
+unknown outcome or a delete fails, the sequence stays in the open set (the floor stays low) rather than risk that.
+Registering in a readers object that has been freed fails `NoSuchFileException`, which Lucene's commit loading
+retries.
+
+**Deleting.** `FileTable.delete` removes the file-table entry and inserts it under `pendingKey(deletedAt, fileId)` in
+phase `Pending`, in one fenced transaction. `getPendingDeletions()` is empty: the name is gone at once.
+
+**Reclaimer** (`Reclaimer`). It runs in the instance holding `write.lock`, the only writer: `AspenDirectory` starts it
+when it obtains that lock, with a pass at once and then one `reclaimInterval` (default 10 s) after each pass ends, so
+passes never overlap; it stops when that lock is closed (directory close closes it). A failed pass is logged and the
+next runs as usual. Every reclaimer transaction is guarded by the lock's fence, so a writer that was taken over fails
+`WriterFenced` at its next transaction; nothing depends on `stop` running. A pass (`runOnce`, returning
+`ReclaimReport(filesFreed, filesPinned, leasesRemoved)`):
+
+1. Reads every lease (settled) and deletes each one expired at the time taken before the read, at the revision read;
+   a lease renewed meanwhile is kept. Leases are removed before registrations are judged, so a slow instance whose
+   registrations are removed always finds its lease gone, bumps its generation and reports `LeaseLost` rather than a
+   bare error. (The spec ordered this last; doing it first changes nothing else.)
+2. Re-reads the leases, then takes each pending entry, oldest first. A file whose step fails is logged and left for
+   the next pass; `WriterFenced` ends the pass.
+3. Phase `Pending`: reads the readers object (settled). A key is stale (`Reclaimer.staleRegistration`) when its
+   instance has no lease, its lease is expired, or its sequence is below the lease's open floor. A key naming an
+   instance missing from the pass's leases makes it read the leases again, after the readers object, since a new
+   instance inserts its lease before it registers. Stale keys are deleted, each requiring its revision. If live keys
+   remain the file is *pinned* and waits for a later pass. If none remain, one transaction takes a `FullContentLock`
+   on the empty content, sets the readers object's refcount to 0 and moves the entry to `Freeing` (requiring its
+   revision). Aspen allows one content update and one refcount update of an object in a transaction (its TKVL frees
+   empty nodes the same way), so no extra Aspen operation was needed. A registration that got in first makes the
+   free abort, and the re-read finds the file pinned; one that comes after finds the object gone and fails
+   `NoSuchFileException`. So an open either keeps the file or fails; it never gets a freed file.
+4. Phase `Freeing`: frees the chunks in transactions of `reclaimBatch` (default 64): each sets the batch's refcounts
+   to 0 (with `deferAllocationRelease`) and deletes their chunk keys at the revisions read; the batch that frees the
+   last ones also deletes the pending entry. A crash resumes at the recorded phase and the chunk keys left.
+
+Every step re-reads (settled) before it commits, so after an unknown outcome it recognises its own committed attempt:
+the stale keys gone, the entry in `Freeing`, the batch's chunk keys gone, or the lease gone. If no writer runs,
+nothing new is deleted, so nothing needs reclaiming.
+
+**Lost leases.** A reader that cannot renew past expiry (long pause, partition) may have had its lease and
+registrations removed. Reads that fail because a chunk is gone (Aspen `InvalidObject`) are reported as `LeaseLost`
+when the instance is lost or the input's registration is of an earlier lease generation, else as an `IOException`
+naming the chunk; never as other data. The application reopens its `DirectoryReader`.
 
 ## Key trade-offs
 

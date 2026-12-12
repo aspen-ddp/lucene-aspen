@@ -85,10 +85,13 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     if name == AspenDirectory.WriteLock then
       val mine = Some(holder)
       writerFence.set(mine)
+      // Frees deleted files while this lock is held: a pass now, then every reclaimInterval
+      val reclaimer = new Reclaimer(index, holder, options)
       lazy val self: Option[Lock] = Some(wrapped)
       lazy val wrapped: Lock = new Lock:
         override def ensureValid(): Unit = lock.ensureValid()
         override def close(): Unit =
+          reclaimer.stop()
           writerFence.compareAndSet(mine, None)
           heldLock.compareAndSet(self, None)
           lock.close()
@@ -97,6 +100,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         // The directory closed while the lock was being obtained: close() may have missed it
         try wrapped.close() catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name}: $e")
         throw new AlreadyClosedException(s"AspenDirectory(${index.name}) is closed")
+      reclaimer.start()
       wrapped
     else lock
 
