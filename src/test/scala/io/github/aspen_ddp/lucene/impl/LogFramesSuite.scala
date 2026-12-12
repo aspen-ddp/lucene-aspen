@@ -29,7 +29,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
       l.positions
 
     def decoded(from: LogPosition = LogPosition.Zero): Seq[(LogPosition, Array[Byte])] =
-      LogFrames.decode(from, segs.toSeq).toSeq
+      LogFrames.decode(from, segs.iterator).toSeq
 
   private def bytes(r: Random, n: Int): Array[Byte] =
     val a = new Array[Byte](n)
@@ -159,5 +159,22 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     decoded.map(_._1) shouldBe positions
     decoded.map(_._2.toSeq) shouldBe Seq(Seq(), Seq[Byte](1), Seq())
 
+  test("decode pulls a segment only when it reaches it"):
+    val r = new Random(17)
+    val log = new MemLog(256)
+    val positions = log.append(Seq.fill(200)(bytes(r, 100)))
+    log.segs.size should be > 50
+    var pulled = 0
+    val counted = log.segs.iterator.map: s =>
+      pulled += 1
+      s
+    val it = LogFrames.decode(LogPosition.Zero, counted)
+    it.next()._1 shouldBe positions.head
+    pulled should be <= 2
+    it.drop(99).next()._1 shouldBe positions(100)
+    pulled should be <= log.segs.size / 2 + 2
+    it.size shouldBe 99
+    pulled shouldBe log.segs.size
+
   test("decoding an empty log yields nothing"):
-    LogFrames.decode(LogPosition.Zero, Seq.empty).toSeq shouldBe empty
+    LogFrames.decode(LogPosition.Zero, Iterator.empty).toSeq shouldBe empty

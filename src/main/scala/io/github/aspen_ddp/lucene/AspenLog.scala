@@ -58,6 +58,8 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   // Everything below is guarded by `lock`
   private val lock = new Object
   private var binding: Option[Future[Unit]] = None
+  /** Numbers the binds started, so that a failed bind clears `binding` only while it is still the current one */
+  private var bindsStarted = 0L
   private var bound = false
   private var broken: Option[Throwable] = None
   /** Appends made before the bind completed, joined in call order once it has */
@@ -82,6 +84,9 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   private var lingering = false
   private var sent = 0L
 
+  /** Tests: runs once a failed bind has failed its waiting appends, before its own future fails */
+  @volatile private[lucene] var afterBindFailed: () => Unit = () => ()
+
   /** Tests: the batches sent so far */
   private[lucene] def batchesSent: Long = lock.synchronized(sent)
 
@@ -98,11 +103,12 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
           case None =>
             Future.failed(new IllegalStateException(s"Log $name: ${AspenDirectory.WriteLock} is not held"))
           case Some(holder) =>
-            val f = bind(holder)
+            bindsStarted += 1
+            val f = bind(holder, bindsStarted)
             binding = Some(f)
             f
 
-  private def bind(holder: FenceHolder): Future[Unit] =
+  private def bind(holder: FenceHolder, number: Long): Future[Unit] =
     val steps =
       for
         _ <- store.ensureTree(holder)
@@ -133,14 +139,17 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
         waiting.foreach: (records, promise) =>
           promise.completeWith(joinLocked(records).map((positions, done) => done.map(_ => positions)).fold(Future.failed, identity))
         waiting.clear()
-    // The waiting appends fail before the bind's future does, so none made for the next bind is failed with this one
+    // This bind stops being the current one before the waiting appends are taken: a call made from then on, while the
+    // bind's own future has not failed yet, starts a fresh bind rather than waiting on this one, which nothing drains
     steps.transform(identity, asReported).recoverWith:
       case e =>
         val failed = lock.synchronized:
+          if bindsStarted == number then binding = None
           val w = waiting.toVector
           waiting.clear()
           w
         failed.foreach(_._2.tryFailure(e))
+        afterBindFailed()
         Future.failed(e)
 
   /** Blocks until bound; throws the log's breaking cause once broken */
@@ -307,20 +316,19 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
     val (first, upTo) = lock.synchronized((startPosition, durableEnd))
     require(Ordering[LogPosition].gteq(position, first) && Ordering[LogPosition].lt(position, upTo),
       s"Position $position is outside log $name's records [$first, $upTo)")
-    val listed = Blocking.await(store.segments(position.segment, upTo.segment, store.settled()), ioTimeout * 2,
-      s"listing segments of log $name")
-    val loaded = mutable.ArrayBuffer.empty[(Long, Array[Byte])]
-    var found: Option[Array[Byte]] = None
-    val it = listed.iterator
-    while found.isEmpty do
-      if !it.hasNext then
-        throw new IOException(s"Log $name has no complete record at $position")
-      loaded += load(it.next(), upTo)
-      try found = LogFrames.decode(position, loaded.toSeq).nextOption().map(_._2)
-      catch
-        // The record continues in a segment not read yet
-        case e: IOException if it.hasNext => ()
-    found.get
+    streamed(position, upTo).nextOption() match
+      case Some((_, record)) => record
+      case None => throw new IOException(s"Log $name has no complete record at $position")
+
+  /** The records from `from` up to `upTo`, reading each segment only when decoding reaches it: at most the segments one
+    * record spans are held at once
+    */
+  private def streamed(from: LogPosition, upTo: LogPosition): Iterator[(LogPosition, Array[Byte])] =
+    if Ordering[LogPosition].gteq(from, upTo) then Iterator.empty
+    else
+      val listed = Blocking.await(store.segments(from.segment, upTo.segment, store.settled()), ioTimeout * 2,
+        s"listing segments of log $name")
+      LogFrames.decode(from, listed.iterator.map(s => load(s, upTo)))
 
   /** A segment's bytes, cut at `upTo` if it is the end's segment */
   private def load(segment: LogSegment, upTo: LogPosition): (Long, Array[Byte]) =
@@ -331,14 +339,9 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
       else bytes
     (segment.number, cut)
 
-  /** Reads the segments from `from`'s to `upTo`'s whole, on first use, and decodes them */
+  /** Lists the segments on first use, then reads each one as decoding reaches it */
   private final class SegmentCursor(from: LogPosition, upTo: LogPosition) extends LogCursor:
-    private lazy val records: Iterator[(LogPosition, Array[Byte])] =
-      if Ordering[LogPosition].gteq(from, upTo) then Iterator.empty
-      else
-        val listed = Blocking.await(store.segments(from.segment, upTo.segment, store.settled()), ioTimeout * 2,
-          s"listing segments of log $name")
-        LogFrames.decode(from, listed.map(s => load(s, upTo)))
+    private lazy val records: Iterator[(LogPosition, Array[Byte])] = streamed(from, upTo)
     private var closed = false
 
     override def hasNext: Boolean = !closed && records.hasNext

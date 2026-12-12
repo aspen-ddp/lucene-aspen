@@ -243,3 +243,27 @@ class AspenLogSuite extends LuceneAspenSuite:
           finally lock.close()
         finally dir.close()
     yield res
+
+  atest("an append racing the teardown of a failed bind fails with the next bind instead of hanging"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            new AspenLog(dir, "tlog", "h1").end
+            // Another history: Task 3 fails its bind with IllegalStateException
+            val other = new AspenLog(dir, "tlog", "h2")
+            val once = new java.util.concurrent.atomic.AtomicBoolean(false)
+            @volatile var raced: Option[Future[LogPosition]] = None
+            // Runs after the failed bind took its waiting appends and before its own future fails: the window
+            other.afterBindFailed = () =>
+              if once.compareAndSet(false, true) then raced = Some(other.append(Array[Byte](2)))
+            Try(Await.result(other.append(Array[Byte](1)), 60.seconds)).failed.get shouldBe an [IllegalStateException]
+            raced.isDefined should be (true)
+            Try(Await.result(raced.get, 30.seconds)).failed.get shouldBe an [IllegalStateException]
+          finally lock.close()
+        finally dir.close()
+    yield res
+

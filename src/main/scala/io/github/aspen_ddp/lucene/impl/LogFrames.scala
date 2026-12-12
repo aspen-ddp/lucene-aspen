@@ -76,18 +76,36 @@ object LogFrames:
     Layout(positions.result(), tail.toByteArray, created.result().map((n, s) => (n, s.toByteArray)),
       LogPosition(segNo, size))
 
-  def decode(from: LogPosition, segments: Seq[(Long, Array[Byte])]): Iterator[(LogPosition, Array[Byte])] =
-    val segs = segments.toVector
-    var idx = 0 // index of the current segment in segs
+  /** The records at or after `from`, decoding `segments` (ascending, contiguous, from `from.segment` or before) as it
+    * goes: a segment is pulled from `segments` only when the walk reaches it, or when the frame being read continues
+    * into it, so at most the segments one record spans are held at once. Fails `IOException` on consumption for a gap,
+    * a segment of another history, a frame running past the last segment or a checksum mismatch. Yields nothing if
+    * `segments` ends before `from.segment`
+    */
+  def decode(from: LogPosition, segments: Iterator[(Long, Array[Byte])]): Iterator[(LogPosition, Array[Byte])] =
+    // Segments pulled to check that a frame's bytes are there, not entered yet
+    val ahead = scala.collection.mutable.Queue.empty[(Long, Array[Byte])]
+    var curNo = -1L
+    var cur: Array[Byte] = null // the current segment, null before the first is entered
     var pos = 0 // offset in the current segment
     var started = false
     var historyId: String = null
 
-    /** Moves to segment `i`, validating it, and returns the offset just after its header */
-    def enter(i: Int): Int =
-      val (n, bytes) = segs(i)
-      if i > 0 && n != segs(i - 1)._1 + 1 then
-        throw new IOException(s"log segments are not contiguous: ${segs(i - 1)._1} then $n")
+    def pull(): Option[(Long, Array[Byte])] =
+      if ahead.nonEmpty then Some(ahead.dequeue())
+      else if segments.hasNext then Some(segments.next())
+      else None
+
+    /** The payload bytes a segment holds after its header, for the check that a frame's bytes are there */
+    def payloadBytes(b: Array[Byte]): Long =
+      val hl = if b.length >= 4 then ByteBuffer.wrap(b, 0, 4).getInt else b.length
+      math.max(0, b.length - 4 - math.max(0, hl)).toLong
+
+    /** Makes `seg` the current segment, validating it, and returns the offset just after its header */
+    def enter(seg: (Long, Array[Byte])): Int =
+      val (n, bytes) = seg
+      if cur != null && n != curNo + 1 then
+        throw new IOException(s"log segments are not contiguous: $curNo then $n")
       if bytes.length < 4 then
         throw new IOException(s"log segment $n is shorter than its header length")
       val hlen = ByteBuffer.wrap(bytes, 0, 4).getInt
@@ -103,36 +121,37 @@ object LogFrames:
       if historyId == null then historyId = h.historyId
       else if h.historyId != historyId then
         throw new IOException(s"log segment $n is of history ${h.historyId}, not $historyId")
-      idx = i
+      curNo = n
+      cur = bytes
       4 + hlen
 
     def next(): Option[(LogPosition, Array[Byte])] =
       if !started then
         started = true
-        if segs.isEmpty then
-          return None
-        val i = segs.indexWhere(_._1 >= from.segment)
-        if i < 0 then
-          return None
-        if segs(i)._1 != from.segment then
-          throw new IOException(s"log segment ${from.segment} is missing, the first one is ${segs(i)._1}")
-        // validate the first segment's history against segs.head's
-        if i > 0 then
-          enter(0)
-        val hdrEnd = enter(i)
+        // Segments before from's are entered only to validate them
+        var hdrEnd = -1
+        while hdrEnd < 0 do
+          pull() match
+            case None => return None
+            case Some(seg) =>
+              if seg._1 > from.segment then
+                throw new IOException(s"log segment ${from.segment} is missing, the first one is ${seg._1}")
+              val e = enter(seg)
+              if seg._1 == from.segment then hdrEnd = e
         pos = math.max(from.offset, hdrEnd)
-      else if segs.isEmpty then
+      else if cur == null then
         return None
 
-      if segs(idx)._2.length - pos < FrameHeaderBytes then
-        if idx + 1 >= segs.length then
-          return None
-        pos = enter(idx + 1)
-        if segs(idx)._2.length - pos < FrameHeaderBytes then
-          throw new IOException(s"log segment ${segs(idx)._1} has no room for a frame")
+      if cur.length - pos < FrameHeaderBytes then
+        pull() match
+          case None => return None
+          case Some(seg) =>
+            pos = enter(seg)
+            if cur.length - pos < FrameHeaderBytes then
+              throw new IOException(s"log segment $curNo has no room for a frame")
 
-      val start = LogPosition(segs(idx)._1, pos)
-      val bb = ByteBuffer.wrap(segs(idx)._2, pos, FrameHeaderBytes)
+      val start = LogPosition(curNo, pos)
+      val bb = ByteBuffer.wrap(cur, pos, FrameHeaderBytes)
       val lenL = bb.getInt.toLong & 0xFFFFFFFFL
       val crc = bb.getInt
       if lenL > Int.MaxValue then
@@ -140,27 +159,27 @@ object LogFrames:
       val len = lenL.toInt
       pos += FrameHeaderBytes
       // a corrupted length must not reach the allocation: the segments must hold that many bytes
-      var available = (segs(idx)._2.length - pos).toLong
-      var j = idx + 1
-      while j < segs.length && available < len do
-        val b = segs(j)._2
-        val hl = if b.length >= 4 then ByteBuffer.wrap(b, 0, 4).getInt else b.length
-        available += math.max(0, b.length - 4 - math.max(0, hl))
-        j += 1
+      var available = (cur.length - pos).toLong
+      val pulled = ahead.iterator
+      while pulled.hasNext && available < len do
+        available += payloadBytes(pulled.next()._2)
+      while available < len && segments.hasNext do
+        val seg = segments.next()
+        ahead.enqueue(seg)
+        available += payloadBytes(seg._2)
       if available < len then
         throw new IOException(s"log frame at $start runs past the last segment")
       val payload = new Array[Byte](len)
       var done = 0
       while done < len do
-        val seg = segs(idx)._2
-        if pos >= seg.length then
-          if idx + 1 >= segs.length then
-            throw new IOException(s"log frame at $start runs past the last segment")
-          pos = enter(idx + 1)
-        val n = math.min(len - done, segs(idx)._2.length - pos)
+        if pos >= cur.length then
+          pull() match
+            case None => throw new IOException(s"log frame at $start runs past the last segment")
+            case Some(seg) => pos = enter(seg)
+        val n = math.min(len - done, cur.length - pos)
         if n <= 0 then
           throw new IOException(s"log frame at $start runs past the last segment")
-        System.arraycopy(segs(idx)._2, pos, payload, done, n)
+        System.arraycopy(cur, pos, payload, done, n)
         done += n
         pos += n
       if crcOf(payload, 0, len) != crc then
