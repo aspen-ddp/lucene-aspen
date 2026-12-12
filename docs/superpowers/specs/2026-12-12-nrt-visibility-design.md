@@ -1,6 +1,6 @@
 # Near-real-time visibility for remote readers: design
 
-Item 1 of `Todo.txt`. Status: designed, not built.
+Item 1 of `Todo.txt` (now removed from it). Status: implemented; `docs/Design.md` describes what was built.
 
 ## Intent
 

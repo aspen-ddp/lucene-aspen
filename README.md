@@ -3,7 +3,7 @@
 lucene-aspen stores [Apache Lucene](https://lucene.apache.org) indexes in [Aspen](https://github.com/aspen-ddp/aspen),
 a distributed transactional object store. It is a Scala 3 library for Lucene 10.x. An index lives in Aspen rather than
 on a local disk: one writer, on any host, and any number of readers on any hosts, which see each commit when they
-reopen. The index is as durable as the Aspen pools it is stored in, and a writer can move to another host.
+reopen, or each refresh of the writer with near-real-time readers. The index is as durable as the Aspen pools it is stored in, and a writer can move to another host.
 
 [The design document](docs/Design.md) explains how it works and what it suits and does not suit.
 
@@ -66,6 +66,30 @@ dir.close()
 
 Refresh a reader with `DirectoryReader.openIfChanged` as usual.
 
+### Near-real-time readers
+
+To show readers on other hosts the writer's uncommitted documents, publish the writer's point with an
+`AspenNrtPublisher` and read through an `AspenNrtReaderManager`, a `ReferenceManager` used like a `SearcherManager`:
+
+```scala
+import io.github.aspen_ddp.lucene.{AspenNrtPublisher, AspenNrtReaderManager}
+
+// On the writer's host, at each refresh (every second, say)
+val publisher = new AspenNrtPublisher(writer, dir)
+writer.addDocument(doc)
+publisher.publish()          // one small transaction; nothing is copied
+
+// On any host
+val manager = new AspenNrtReaderManager(readerDir)
+manager.maybeRefresh()       // shows the newer of the latest published point and the latest commit
+val reader = manager.acquire()
+try new IndexSearcher(reader).search(new TermQuery(new Term("title", "aspen")), 10)
+finally manager.release(reader)
+```
+
+Only commits survive a writer crash: documents readers saw only in a published point disappear if the writer crashes
+before committing them.
+
 ### Options
 
 `AspenDirectory.open(index, DirectoryOptions(...))` tunes a directory. The defaults suit most uses:
@@ -76,7 +100,7 @@ Refresh a reader with `DirectoryReader.openIfChanged` as usual.
 | `leaseExpiry` | 30 s | when an unrenewed lease of this directory counts as expired (see below) |
 | `reclaimInterval` | 10 s | how often the writer frees deleted files no reader has open |
 | `reclaimBatch` | 64 | objects freed per transaction |
-| `reclaimGrace` | 60 s | how long a deleted file is kept before the writer may free it |
+| `reclaimGrace` | 60 s | how long a deleted file is kept before the writer may free it (NRT readers rely on it) |
 | `writeBufferSize` | 1 MiB | bytes an output buffers before appending to Aspen |
 | `blockSize` | 64 KiB | unit of reading and caching |
 | `readAheadBlocks` | 8 | blocks loaded ahead of sequential and merge reads |

@@ -4,7 +4,8 @@ import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
 import io.github.aspen_ddp.lucene.impl.{Blocking, FileEntry, FileTable, Keys, PendingEntry}
 import org.apache.lucene.document.{Document, Field, StringField}
-import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, LogDocMergePolicy, SerialMergeScheduler, Term}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, LogDocMergePolicy, SerialMergeScheduler, Term,
+  TieredMergePolicy}
 import org.apache.lucene.search.{IndexSearcher, MatchAllDocsQuery, TermQuery}
 import org.apache.lucene.store.{AlreadyClosedException, IOContext, LockObtainFailedException}
 
@@ -45,6 +46,12 @@ class EndToEndSuite extends LuceneAspenSuite:
     val s = new IndexSearcher(r)
     val stored = s.storedFields()
     s.search(MatchAllDocsQuery.INSTANCE, 1000).scoreDocs.map(sd => stored.document(sd.doc).get("id")).toSet
+
+  /** Runs `body` with the managed reader acquired */
+  private def withReader[T](manager: AspenNrtReaderManager)(body: DirectoryReader => T): T =
+    val r = manager.acquire()
+    try body(r)
+    finally manager.release(r)
 
   private def await[T](f: Future[T]): T = Blocking.await(f, 30.seconds, "test step")
 
@@ -349,3 +356,158 @@ class EndToEndSuite extends LuceneAspenSuite:
         finally next.close()
     // 10000 bytes through a 1024-byte buffer: 9216 flushed, in chunks of 4096, 4096 and 1024
     yield res should be ((true, false, 0, Set.empty, true, 3, true, 0, 4))
+
+  atest("a writer publishing every 200 ms with merges, two remote and two mirror NRT readers"):
+    val global = ExecutionContext.global
+    // The writer frees deleted files every 200 ms, once they are a second old: readers that fall behind meet gone files
+    val writerOpts = opts.copy(reclaimInterval = 200.millis, reclaimGrace = 1.second)
+    def openReader(index: AspenIndex, mirrored: Boolean): AspenDirectory =
+      val o = if mirrored then opts.copy(mirror = Some(MirrorOptions(os.temp.dir()))) else opts
+      // Mirror directories run on the global context: their opens block until downloads on that context complete
+      AspenDirectory.open(index, o)(using global)
+    // Merges at every few flushes
+    def mergePolicy(): TieredMergePolicy =
+      val mp = new TieredMergePolicy()
+      mp.setSegmentsPerTier(2)
+      mp.setMaxMergeAtOnce(2)
+      mp
+    @volatile var finalCount = -1
+    /** Refreshes until the writer is done and it shows the final count; returns the counts it saw */
+    def reader(dir: AspenDirectory): Vector[(Int, Int)] =
+      val manager = new AspenNrtReaderManager(dir)
+      try
+        val deadline = 40.seconds.fromNow
+        def observe(): (Int, Int) =
+          val r = manager.acquire()
+          try count(r, "doc") -> r.numDocs()
+          finally manager.release(r)
+        val seen = mutable.ArrayBuffer(observe())
+        while finalCount < 0 || seen.last._1 != finalCount do
+          if deadline.isOverdue() then fail(s"reader saw only ${seen.last}, of $finalCount")
+          if manager.maybeRefresh() then
+            val now = observe()
+            if now != seen.last then seen += now
+          Thread.sleep(10)
+        seen.toVector
+      finally manager.close()
+
+    for
+      index <- newIndex()
+      (seen, written, writerShows, writerSegments, commits, publishes, committed) <- blockingly:
+        val w = open(index, writerOpts)
+        val readers = Vector(false, false, true, true).map(openReader(index, _))
+        try
+          val writer = new IndexWriter(w, config().setMergePolicy(mergePolicy()))
+          try
+            val publisher = new AspenNrtPublisher(writer, w)
+            try
+              // The publisher's first point is published: the readers start on it
+              val reading = readers.map(d => blockingly(reader(d)))
+              var written = 0
+              var commits = 0
+              var publishes = 0
+              var committed = 0
+              val start = Deadline.now
+              val end = start + 5.seconds
+              var nextPublish = 200.millis.fromNow
+              var nextCommit = start + 2.seconds
+              def addBatch(): Unit =
+                (0 until 5).foreach: i =>
+                  writer.addDocument(doc(s"$written-$i", "doc"))
+                written += 5
+              while end.hasTimeLeft() do
+                addBatch()
+                if nextCommit.isOverdue() then
+                  writer.commit()
+                  commits += 1
+                  committed = written
+                  nextCommit = start + 2.seconds * (commits + 1)
+                if nextPublish.isOverdue() then
+                  publisher.publish()
+                  publishes += 1
+                  nextPublish = 200.millis.fromNow
+                Thread.sleep(20)
+              // A last batch, never committed, so readers can only end on it through a checkpoint
+              addBatch()
+              publisher.publish()
+              val (writerShows, writerSegments) =
+                val r = publisher.acquire()
+                try (r.numDocs(), r.leaves().size())
+                finally publisher.release(r)
+              finalCount = written
+              val seen = Blocking.await(Future.sequence(reading)(using implicitly, global), 50.seconds, "readers")
+              (seen, written, writerShows, writerSegments, commits, publishes, committed)
+            finally publisher.close()
+          finally writer.close()
+        finally
+          readers.foreach(d => Try(d.close()))
+          w.close()
+    yield
+      writerShows should be (written)
+      commits should be >= 2
+      publishes should be > commits
+      // Every publish and commit flushed a segment: merges keep their number down
+      writerSegments should be < publishes
+      // The final count was never committed: readers ending on it saw a checkpoint
+      written should be > committed
+      seen.foreach: counts =>
+        counts.foreach((searched, numDocs) => searched should be (numDocs))
+        val docCounts = counts.map(_._1)
+        docCounts should be (docCounts.sorted)
+        docCounts.last should be (written)
+      succeed
+
+  atest("segment-name reuse after a takeover never shows another file's bytes"):
+    def ids(prefix: String, range: Range): Set[String] = range.map(i => s"$prefix$i").toSet
+    /** The file ids of the checkpoint's files of segment `_1` */
+    def segmentOne(dir: AspenDirectory): Map[String, UUID] =
+      dir.readCheckpoint().get.files.collect { case (n, e) if n.startsWith("_1.") => n -> e.fileId }.toMap
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, opts)
+        val b = open(index, opts)
+        val rd = open(index, opts)
+        try
+          val wa = new IndexWriter(a, config())
+          try
+            val pa = new AspenNrtPublisher(wa, a)
+            ids("a", 0 until 5).foreach(id => wa.addDocument(doc(id, "a")))
+            wa.commit()
+            ids("a", 5 until 10).foreach(id => wa.addDocument(doc(id, "a")))
+            pa.publish() // flushes the uncommitted segment _1
+            val ofA = segmentOne(rd)
+            val manager = new AspenNrtReaderManager(rd)
+            try
+              val old = manager.acquire()
+              try
+                val oldIds = storedIds(old)
+                // A abandons its uncommitted segment: rolling back deletes _1's files and releases write.lock. (After
+                // a crash instead, the next writer's IndexFileDeleter would see A's _1 files and name past them)
+                pa.close()
+                wa.rollback()
+                val (wb, _) = takeOver(b, 20.seconds)
+                try
+                  val pb = new AspenNrtPublisher(wb, b)
+                  try
+                    ids("b", 0 until 5).foreach(id => wb.addDocument(doc(id, "b")))
+                    pb.publish() // flushes B's own segment, named _1 again
+                    val ofB = segmentOne(rd)
+                    // A's _1 files are deleted; the old reader's open inputs keep them from being freed
+                    val report = b.reclaimNow()
+                    val oldAfter = storedIds(old)
+                    val refreshed = manager.maybeRefresh()
+                    val newIds = withReader(manager)(storedIds)
+                    (oldIds, ofA.nonEmpty && ofA.keySet == ofB.keySet, ofA.forall((n, id) => ofB(n) != id),
+                      report.filesPinned > 0, oldAfter, refreshed, newIds)
+                  finally pb.close()
+                finally wb.close()
+              finally manager.release(old)
+            finally manager.close()
+          finally Try(wa.rollback())
+        finally
+          rd.close()
+          a.close()
+          b.close()
+    yield res should be ((ids("a", 0 until 10), true, true, true, ids("a", 0 until 10), true,
+      ids("a", 0 until 5) ++ ids("b", 0 until 5)))

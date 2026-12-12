@@ -5,18 +5,19 @@ deletions work, the trade-offs behind those choices, the workloads it suits, and
 date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** implemented, both reader modes (remote and local mirror). `AspenDirectory` passes Lucene's
-`BaseDirectoryTestCase` in both (Operational requirements).
+**Status:** implemented, both reader modes (remote and local mirror), and near-real-time visibility in both.
+`AspenDirectory` passes Lucene's `BaseDirectoryTestCase` in both modes (Operational requirements).
 
 ## What it is
 
 A Lucene `Directory` implementation backed by Aspen, a distributed transactional object store, used as a Scala 3
 library with Lucene 10.x. Lucene files are immutable once written, so the library needs only appends, byte-range reads
 and atomic metadata changes, all of which Aspen provides. One writer per index, on any host; any number of readers on
-any hosts, seeing changes at each commit.
+any hosts, seeing changes at each commit, or at each refresh of the writer through near-real-time visibility.
 
 Not included: sharding (one index per `Directory`; the application shards), a zero-code drop-in (Lucene has no
-`Directory` SPI), near-real-time visibility for remote readers (kept possible), multiple writers per index.
+`Directory` SPI), multiple writers per index, durability of uncommitted documents (only commits survive a writer crash;
+there is no translog).
 
 ## Storage model
 
@@ -59,26 +60,23 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
 chunk except a file's last is full, so the chunk for an offset is a division.
 
-Near-real-time checkpoint (storage and the publisher implemented; the reader manager is planned): the root may also hold
-`nrt`, the pointer of one DataObject on the metadata allocator holding the latest `NrtCheckpoint` record
-(`impl.Checkpoints`): the publishing writer's fence epoch, the `SegmentInfos` version and the generation of the commit
-it builds on, the `SegmentInfos` bytes, the generation in those bytes' header (`getGeneration()` at the write, which
-readers pass to `SegmentInfos.readCommit`; it runs ahead of the base generation while a commit is pending or after a
-failed one), and the full file entry of every file they name, so readers open those files by id. The first publish allocates the object and inserts the key (`DoesNotExist`, replay-safe like a lock's first use; a
-racing first publish aborts, re-reads and overwrites the winner's object); later publishes overwrite the object at the
-revision read. Every publish shares the lock on the writer's fence, so a taken-over writer fails `WriterFenced`. The
-root key is written once, so publishes do not collide with lease inserts. A record larger than the metadata
-allocator's `maxObjectSize` (roughly 100 bytes per file) fails the publish with an `IOException`, leaving the previous
-record. A record of an unknown format version reads as no checkpoint.
-
-The writer publishes with `AspenNrtPublisher`, a `ReferenceManager[DirectoryReader]` over the writer's NRT reader
-(opened with `writeAllDeletes`, so deletions are in `.liv` files in Aspen). Each `publish()` (`maybeRefreshBlocking`)
-refreshes that reader and, if the point changed, writes its record before the new reader is shown; calls run one at a
-time and an unchanged point publishes nothing. The record's files must all be `Complete`. The publisher holds the last
-published point's files with `IndexWriter.incRefDeleter`, releasing them only after a newer record commits, so the
-latest checkpoint's files outlive merges while its writer lives; the hold vanishes if the writer crashes. A writer
-that never committed records base generation 0 (`getLastGeneration()` of a new `SegmentInfos`), which still orders
-before the first commit (generation 1).
+**NRT checkpoint** (`impl.Checkpoints`). Once a writer has published (see "Near-real-time visibility" under Reading),
+the root also holds `nrt`, the pointer of one DataObject on the metadata allocator holding the latest `NrtCheckpoint`
+record (`format_version`, like every stored record): the publishing writer's fence epoch; the `SegmentInfos` version;
+the base generation, `getLastGeneration()`, the newest commit the point builds on (0 for a writer that never
+committed); the `SegmentInfos` bytes as `SegmentInfos.write` produces them; the generation in those bytes' header
+(`getGeneration()` at the write, which readers pass to `SegmentInfos.readCommit` to parse them; it runs ahead of the
+base generation while a commit is pending or after a failed one); and the name and full file entry (file id, state,
+length, chunk size, chunk count, readers object) of every file the point uses except the segments file, so readers
+open those files by id, never by name. The first publish allocates the object and inserts the key (`DoesNotExist`,
+replay-safe like a lock's first use; a racing first publish aborts, re-reads and overwrites the winner's object); later
+publishes overwrite the object at the revision read, which is the transaction's pin. Every publish shares the lock on
+the writer's fence, so a taken-over writer fails `WriterFenced`. The root key is written once, so publishes do not
+collide with lease inserts; after an attempt of unknown outcome, the object holding exactly the bytes sent shows that
+it committed. A record larger than the metadata allocator's `maxObjectSize` (roughly 100 bytes per file, so tens of
+thousands of files fit) fails the publish with an `IOException` before any transaction, leaving the previous record. A
+record that does not parse, of a format version this build does not know or with corrupt bytes, reads as no checkpoint,
+with a warning logged: readers then show the newest commit.
 
 ## Writing and committing
 
@@ -247,9 +245,12 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
 - **Removing local files.** The sweep runs after each `listAll` and at `open`; each `listAll` lists the local
   subdirectory before the file table. It removes a local file only if its id was seen locally before that listing began
   (so a file a download or write-through completed after it is kept), is absent from the listing, is not used by the
-  shown commit or the running target (including files fetched while the target was parsed), and no input of this
-  directory has it open. `deleteFile` also removes the local copy (the delete returns the file id it removed), unless it
-  is open or used by the shown commit or the target (the sweep removes it later). A mirror reader holds no registration
+  shown commit or the running target (including files fetched while the target was parsed), is not *held*, and no input
+  of this directory has it open. `deleteFile` also removes the local copy (the delete returns the file id it removed),
+  unless it is open, held, or used by the shown commit or the target (the sweep removes it later). A hold
+  (`LocalMirror.hold`, counted per file id, released by the function it returns) keeps local copies whether or not the
+  directory holds `write.lock`, so the NRT reader manager can use it over the writer host's own mirror directory too;
+  holds live in memory only and die with the process. A mirror reader holds no registration
   on a file it reads locally, so readers of old commits do not keep the reclaimer from freeing those files in Aspen.
 - **Failures and crashes.** A local failure never fails a write to Aspen and never yields wrong bytes: a failed
   download keeps the commit hidden (later `listAll` calls retry it, backed off), and a failed local open or
@@ -259,7 +260,91 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   downloads (the running target's later download calls included) and releases the lock; files in flight finish on
   their own.
 
-Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
+Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`, seeing each commit; near-real-time readers use
+`AspenNrtReaderManager` instead (below).
+
+**Near-real-time visibility (implemented: `AspenNrtPublisher`, `AspenNrtReaderManager`, `impl.NrtChoice`,
+`impl.CheckpointView`, `impl.Checkpoints`).** The writer publishes its current point-in-time (its `SegmentInfos`) as
+the index's NRT checkpoint (the record in Storage model), and readers on any host, in either mode, show the newer of
+that checkpoint and the newest commit, so they see flushed but uncommitted documents. Publishing is cheap here: a
+flushed file is durable and readable everywhere once its output closes, so a publish uploads nothing and costs one
+small fenced transaction.
+
+- **Publisher.** `AspenNrtPublisher(writer, directory)` takes the `IndexWriter` and the `AspenDirectory` it writes to,
+  which must hold `write.lock` (the record carries its fence epoch). It is a `ReferenceManager[DirectoryReader]` over
+  the writer's NRT reader, opened with `DirectoryReader.open(writer, applyAllDeletes = true, writeAllDeletes = true)`
+  and refreshed with `openIfChanged(old, writer, true)`, so deletions are in `.liv` files in Aspen rather than only in
+  the writer's memory; the writer's host can `acquire()` it to search the published point. The constructor publishes
+  the writer's current point. `publish()` (`maybeRefreshBlocking`) refreshes the reader and, if the point changed,
+  looks up every file's entry (all must be `Complete`, else `IOException`) and writes the record before the new reader
+  is shown, blocking until it commits. Calls run one at a time; a caller arriving while one runs waits, then publishes
+  the newest point. An unchanged point publishes nothing. There is no timer: the application's refresh cadence (or an
+  adapter's refresh hook) bounds the publish rate, as it bounds `SearcherManager` refreshes. A failure, `WriterFenced`
+  included, is thrown to the caller. A commit needs no publish: readers see commits directly.
+- **The publisher's hold.** Before writing a point's record the publisher takes `IndexWriter.incRefDeleter` on it, and
+  it releases the previously published point only once the newer record has committed (a failed publish releases the
+  new one instead). So the latest published checkpoint's files are never deleted while its writer lives, even if the
+  application stops publishing while merges continue (as Lucene's replicator `PrimaryNode` holds its current point);
+  files superseded since the last publish wait for the next one. Closing the publisher releases its hold; if the
+  writer crashes the hold vanishes with it. Older checkpoints' files, which readers may still be switching to, are
+  kept by the reclaim grace (Deletion), not by the writer.
+- **Reader manager.** `AspenNrtReaderManager(directory, executor = None)` is a `ReferenceManager[DirectoryReader]`
+  that applications refresh as they refresh a `SearcherManager`. A refresh reads the generation of the newest
+  `segments_N` in the file table and the checkpoint record (the `nrt` pointer is cached once found, so one object read
+  per refresh), and chooses (`NrtChoice`):
+  - The checkpoint wins iff its base generation is at least the newest commit's generation (an index with no commit
+    counts as -1, so a writer that never committed, base 0, wins), it is not *skipped* (below), and it is newer than a
+    checkpoint shown; checkpoints are ordered by `(epoch, version)`.
+  - Otherwise the newest commit wins if it is newer than what is shown: than a commit shown, or than the base of a
+    checkpoint shown, which holds everything its base commit holds. Else the current reader stays.
+
+  So a writer's commit after a checkpoint replaces it (the commit has everything the checkpoint had), a checkpoint
+  built on the newest commit replaces that commit, and after a takeover the old writer's checkpoint is shown until the
+  new writer publishes or commits. The winner is opened with `StandardDirectoryReader.open(dir, infos, oldLeaves, ...)`:
+  for a commit, `dir` is the directory and `infos` its `segments_N`; for a checkpoint, `infos` is parsed from the
+  record's bytes with its recorded generation, and `dir` is a `CheckpointView`. The constructor does the same with no
+  current reader and fails `IndexNotFoundException` on an index with neither a commit nor a usable checkpoint. Failures
+  other than gone files propagate as `IOException`, as `SearcherManager`'s do. `executor`, if given, opens segment
+  readers in parallel.
+- **Checkpoint views.** A `CheckpointView` is a read-only `Directory` that resolves each name to the entry a checkpoint
+  recorded and opens it by that entry (`AspenDirectory.openEntry`: the mirror's local copy if it has the file, else a
+  remote input registered as usual), so a file the writer has since deleted is still read until it is reclaimed, and a
+  newer file of the same name is never read in its place. The manager keeps one view per writer epoch, and never
+  resolves a name across epochs: within one writer's life a name is never reused, but a successor writer can reuse a
+  segment name for another segment (Lucene names new segments past every segment file it lists when it opens, so this
+  arises when the old writer deleted its uncommitted files itself, by rolling back, before the successor opened). All
+  checkpoints of one epoch share its view, so their segments share one `Directory`, as Lucene requires to reopen a
+  segment reader with new deletes. A name resolves while held: the manager holds the record's names while it opens a
+  point, and each new segment reader's files until that reader is closed (readers may open files lazily); a view left
+  holding nothing is dropped. Holds are in memory only; files an open reader uses are pinned by its inputs'
+  registrations, as for any reader.
+- **Reusing segment readers.** An old segment reader is reused only for a segment of the new point with the same name
+  and the same segment id (after a takeover a name may stand for another segment, which Lucene refuses to reopen), and
+  only if it is in the same `Directory` or its delete and field-infos generations are unchanged (Lucene reopens a
+  reader with new deletes only in its own `Directory`). So switching between a commit reader and a checkpoint reader
+  reuses unchanged segments but opens anew those whose deletions changed.
+- **Gone files and skipping.** A file of the winner that is gone (`NoSuchFileException` or `FileNotFoundException`, as
+  thrown or as the cause of the `CorruptSegmentInfoException` Lucene wraps an unreadable `.si` in) makes a checkpoint
+  *skipped*: remembered by `(epoch, version)` (the newest 64) and never chosen again. Then the refresh starts again,
+  which shows a newer checkpoint if one appeared, else the newest commit. With the publisher's hold this happens only
+  to a checkpoint that is no longer the newest (a reader paused past the grace) or to the last checkpoint of a writer
+  that was taken over, whose successor deleted its uncommitted files; readers then fall back to the last commit,
+  losing the uncommitted documents. A gone file of a commit starts again too. A second gone file in one refresh keeps
+  the current reader (the next refresh tries again); in the constructor it is thrown.
+- **Mirror mode.** Over a mirror directory the newest commit in the choice is the file table's newest `segments_N`, not
+  the commit the mirror shows, so a checkpoint built on commit N does not beat commit N+1 just because N+1 is still
+  downloading; and a winner is shown only once it is local. A commit the mirror does not show yet starts its download
+  (`listAll`) and the current reader stays until a later refresh finds it shown; the constructor, with no reader to
+  keep, opens it at once through the directory, reading the files not yet local remotely. For a checkpoint the manager
+  holds its files' local copies (`LocalMirror.hold`) before downloading them with the mirror's `Downloader`
+  (`ensureLocal`, which registers each file while it downloads, as a commit's download does), and keeps the hold while
+  a reader on that checkpoint is open, releasing it when that reader closes, at once if no reader opens, and all of
+  them when the manager closes. A download that fails for a gone file skips the checkpoint; any other failure
+  (`Cancelled`, say) keeps the current reader and the next refresh tries again; the constructor then starts on the
+  newest commit, failing only if there is none. A newer checkpoint arriving mid-download does not cancel it.
+- **Crash-only.** Nothing depends on closing the publisher or the manager: the publisher's hold is in the writer's
+  memory, the manager's holds and views in its own, and every file a reader uses is registered under its directory's
+  lease, which expires on its own.
 
 ## Deletion and reader leases
 
@@ -323,8 +408,12 @@ so a large tree does not run out of time:
 2. Re-reads the leases, then takes each pending entry, oldest first, except that a `Pending` entry deleted less than
    `reclaimGrace` (default 60 s) before the pass's HLC is left for a later pass, so a recently deleted file stays
    readable for a while; keys sort by deletion HLC, so the first such entry ends the `Pending` ones. `Freeing`
-   entries are always continued, whatever their age. A file whose step fails is logged, counted in
-   `filesFailed` and left for the next pass; `WriterFenced` ends the pass.
+   entries are always continued, whatever their age. The grace applies to every writer, NRT or not. It lets an NRT
+   reader register on a checkpoint's files after the writer deleted them (merges, newer flushes), so it must exceed the
+   time a reader takes from reading a checkpoint to registering its files: milliseconds for remote readers; for mirror
+   readers, until each file's download begins, which `downloadParallelism` and the checkpoint's size bound. A reader
+   paused longer skips that checkpoint (Reading). It narrows the same race for commit readers. A file whose step
+   fails is logged, counted in `filesFailed` and left for the next pass; `WriterFenced` ends the pass.
 3. Phase `Pending`: reads the readers object (settled). A key is stale (`Reclaimer.staleRegistration`) when its instance
    has no lease, its lease is expired, or its sequence is below the lease's open floor. A key naming an instance missing
    from the pass's leases makes it read the leases again, after the readers object, since a new instance inserts its
@@ -419,9 +508,13 @@ objects those name would not be freed.
   merge reads soften it. Mirror mode removes it, reading local copies through `MMapDirectory`, at the price of local
   disk (about the live index) and of downloading each commit's new files before readers see it, so a mirror reader
   sees a commit later than a remote one.
-- **Commit-level visibility.** Remote readers see changes when the writer commits and they reopen
-  (`DirectoryReader.openIfChanged`); flushed but uncommitted segments are visible only in the writer's own process.
-  Near-real-time publishing is kept possible (Open work), not built.
+- **Commit-level or near-real-time visibility.** Plain `DirectoryReader`s see changes when the writer commits and they
+  reopen. Readers through `AspenNrtReaderManager` also see each point the writer publishes, at the cost of one fenced
+  transaction per publish (the application's refresh cadence bounds the rate) and, for every reader, one object read
+  per refresh plus opening the new segments. Documents a reader saw only in a checkpoint are not durable: if the writer
+  crashes they disappear from readers once its successor publishes or commits, or once a skipped checkpoint sends them
+  back to the last commit. Checkpoint retention is a time (`reclaimGrace`) rather than a count of readers, so a reader
+  paused past it can find a checkpoint's files gone and moves on to a newer point; it never reads wrong bytes.
 - **One writer per index.** `write.lock` is a fence: a writer that lost it can change nothing, but a crashed writer's
   lock can only be taken once its lease expires (`leaseExpiry`, 30 s), so writer failover takes up to that long. A
   closed writer releases the lock at once.
@@ -435,15 +528,18 @@ objects those name would not be freed.
   10 MiB by default), so the chunk size defaults to 8 MiB. A file has one chunk-map entry per chunk, and opening an
   input reads every chunk pointer of the file: a 10 GiB segment file is 1,280 entries read at open. Each file also costs
   a readers object and a few metadata transactions, so many tiny files cost more than few large ones.
-- **Deferred space reclamation.** A deleted file's storage is freed only once no live reader has it open, and only by
-  the reclaimer of the instance holding `write.lock`: remote readers on old commits keep their files, and with no
-  writer open nothing is reclaimed. Mirror readers read their own copies and hold no registration on them, so they do
-  not hold files back in Aspen; the files of the commits they hold stay on their local disk instead.
+- **Deferred space reclamation.** A deleted file's storage is freed only once no live reader has it open, it was deleted
+  at least `reclaimGrace` (60 s) ago, and only by the reclaimer of the instance holding `write.lock`: remote readers on
+  old commits keep their files, every deleted file occupies storage about one grace longer, and with no writer open
+  nothing is reclaimed. An NRT publisher also keeps the files of its last published point until its next publish.
+  Mirror readers read their own copies and hold no registration on them, so they do not hold files back in Aspen; the
+  files of the commits and checkpoints they hold stay on their local disk instead.
 
 ## Ideal use cases
 
 - Search services that run many reader processes, on any hosts, over one shared index, with no index copies to ship or
-  keep in sync: readers start by opening the index and refresh at each commit.
+  keep in sync: readers start by opening the index and refresh at each commit, or, through the NRT reader manager, at
+  each refresh of the writer (about a second, as OpenSearch's segment replication), without committing that often.
 - Indexes that must survive the loss of hosts without a replication layer of their own: the index is as durable as the
   Aspen pools it lives in, and the writer can move to any host.
 - Moderate update rates with periodic commits (seconds to minutes apart), and query loads whose working set fits the
@@ -459,8 +555,12 @@ objects those name would not be freed.
   partial cache).
 - Mirror readers under commits that arrive faster than their new files can be downloaded: such a reader falls behind,
   showing an older commit, for as long as that lasts.
-- Near-real-time search across hosts, or very frequent commits: each commit is several Aspen transactions and creates
-  and later frees files.
+- Very frequent commits: each commit is several Aspen transactions and creates and later frees files. (For frequent
+  visibility, publish NRT checkpoints instead.)
+- NRT refresh intervals far below the time a publish takes (flushing, writing the files, looking up every entry and one
+  fenced transaction), NRT on indexes with tens of thousands of files (the record must fit one object), and
+  applications that need documents readers have seen to survive a writer crash (only commits do). Mirror NRT readers
+  under publishes whose new files arrive faster than they download fall behind, as for commits.
 - Several concurrent writers to one index (Lucene does not allow it; shard instead), or writers that must fail over in
   well under `leaseExpiry`.
 - Hosts whose clocks are not kept in sync, or processes prone to pauses longer than `leaseExpiry`.
@@ -477,7 +577,8 @@ objects those name would not be freed.
   only read accumulates no garbage; an index whose writer was closed for good keeps the files deleted by its last
   commits until a writer opens again (or the index is deleted).
 - **Local disk (mirror mode).** Each mirror directory needs local disk for about the live index, plus the files of
-  older commits that its open readers still hold, plus the next commit's new files while they download. There is no
+  older commits and NRT checkpoints that its open readers still hold, plus the next commit's or checkpoint's new files
+  while they download. There is no
   size limit. Linux is the supported OS (a local file is removed only when no input of the directory has it open, so
   it stays correct where an mmapped file cannot be unlinked). One directory per (path, index) at a time, even within
   one JVM: a writer and readers opened as separate `AspenDirectory` instances on one host each need their own path
@@ -497,8 +598,10 @@ objects those name would not be freed.
   chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:
   `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
-  refused are emulated). The suite overrides no test. `TestAspenMirrorDirectory` runs the same suite in mirror mode
-  (each test's mirror under its temporary path), and passes with the same two tests skipped.
+  refused are emulated). The suite overrides no test; it runs with `reclaimGrace` 0, as the tests check that deleted
+  files are freed. `TestAspenMirrorDirectory` runs the same suite in mirror mode (each test's mirror under its temporary
+  path), and passes with the same two tests skipped. The main project's tests also run with assertions enabled (`-ea`),
+  so Lucene's own assertions check how the library uses it.
 - **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
   `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
   writer commits; a reader open on an old commit that keeps searching correctly while merges delete its files, which
@@ -507,13 +610,19 @@ objects those name would not be freed.
   writer whose half-written file is deleted by the next writer's `IndexFileDeleter` and fully freed once its lease
   expired; and a mirror writer with three mirror readers refreshing while it commits, one of them restarted midway on
   the same mirror path (the writer waits for it there) and downloading nothing at reopen, all ending on the writer's
-  count. `MirrorDirectorySuite` covers the mirror's rules one by one. A crash is simulated by stopping the lease's
-  renewal without removing it or its registrations.
+  count; a writer indexing with frequent merges, publishing every 200 ms and committing every 2 s, while two remote and
+  two mirror NRT readers refresh, each seeing counts that never decrease and ending on the writer's final, uncommitted
+  count; and a reader on a checkpoint whose writer rolled back and whose successor reused its segment name `_1`, which
+  keeps returning the old documents and then shows the successor's, never reading the other writer's file.
+  `MirrorDirectorySuite` covers the mirror's rules one by one, `NrtPublisherSuite`, `NrtReaderManagerSuite` and
+  `NrtMirrorSuite` the NRT publisher and the reader manager in remote and mirror mode, and `impl.NrtChoiceSuite` and
+  `impl.CheckpointsSuite` the choice rules and the stored record. A crash is simulated by stopping the lease's renewal
+  without removing it or its registrations.
 
 ## Open work
 
-- Near-real-time publishing of flushed segments to remote readers (mirror readers would download a checkpoint's files
-  with the mirror's `Downloader` before switching to it).
+- Cancelling a mirror NRT reader's checkpoint download once a newer checkpoint supersedes it, and prewarming a newly
+  visible commit's or checkpoint's segments before readers switch to it.
 - A size limit or partial local cache for mirror mode, and an on-disk tier for remote mode.
 - Solr `DirectoryFactory` / OpenSearch store plugin adapters.
 - Off-heap block cache.
