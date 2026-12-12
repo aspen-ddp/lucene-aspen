@@ -111,3 +111,21 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     import scala.concurrent.duration.*
     an [IllegalArgumentException] should be thrownBy
       io.github.aspen_ddp.lucene.DirectoryOptions(leaseRenewInterval = 30.seconds, leaseExpiry = 30.seconds)
+
+  test("DirectoryOptions rejects durations and sizes a directory cannot work with"):
+    import scala.concurrent.duration.*
+    import io.github.aspen_ddp.lucene.DirectoryOptions
+    val bad: Seq[() => DirectoryOptions] = Seq(
+      // Leases store their expiry in whole milliseconds, and a stored expiry of 0 is malformed
+      () => DirectoryOptions(leaseRenewInterval = 100.micros, leaseExpiry = 999.micros),
+      () => DirectoryOptions(leaseRenewInterval = Duration.Zero),
+      () => DirectoryOptions(leaseRenewInterval = 500.micros),
+      () => DirectoryOptions(reclaimInterval = Duration.Zero),
+      () => DirectoryOptions(reclaimBatch = 0),
+      () => DirectoryOptions(writeBufferSize = 0),
+      () => DirectoryOptions(blockSize = 0),
+      () => DirectoryOptions(readAheadBlocks = -1),
+      () => DirectoryOptions(ioTimeout = Duration.Zero),
+      () => DirectoryOptions(ioTimeout = -1.second))
+    bad.foreach(make => an [IllegalArgumentException] should be thrownBy make())
+    DirectoryOptions(leaseRenewInterval = 1.milli, leaseExpiry = 2.millis, readAheadBlocks = 0).leaseExpiry shouldBe 2.millis

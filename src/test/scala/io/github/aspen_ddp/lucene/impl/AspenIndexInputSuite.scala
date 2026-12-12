@@ -362,16 +362,22 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
     yield
       List(fromSmall._1, fromSmall._2, fromLarge._1, fromLarge._2).map(_.sameElements(bytes)) should be (List.fill(4)(true))
 
-  atest("an open that fails after registering releases the registration"):
+  atest("an open whose chunk pointers cannot be read releases its registration"):
     for
-      (index, t, lm) <- setup(randomBytes(100))
+      (index, t, lm) <- setup(randomBytes(10000))
       entry <- t.lookup("f", client).map(_.get)
-      failure <- blockingly(AspenIndexInput.open("f", index, t, lm, opts.copy(blockSize = 0), IOContext.DEFAULT)
-        (using executionContext)).failed
+      // The entry names 3 chunks; with chunk 1's key gone, reading the pointers fails after the registration
+      chunk1 <- index.chunks.get(Keys.chunkKey(entry.fileId, 1))
+      _ <- client.transact: tx =>
+        given io.github.aspen_ddp.aspen.client.Transaction = tx
+        index.chunks.prepareUpdates(Nil, Nil, deletesAtRevision = List(Keys.chunkKey(entry.fileId, 1) -> chunk1.get.revision))
+      failure <- open(index, t, lm, "f").failed
       keys <- readerKeys(entry.readers)
       _ <- lm.stop()
     yield
-      failure shouldBe an [IllegalArgumentException]
+      failure shouldBe an [IOException]
+      failure should not be a [NoSuchFileException]
+      failure.getMessage should include ("expected 3")
       keys should be (Set.empty[Key])
 
   atest("chunk pointers of an entry read before more chunks were added are that entry's chunks"):

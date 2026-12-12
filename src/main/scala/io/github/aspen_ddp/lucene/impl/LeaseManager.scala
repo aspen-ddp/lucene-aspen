@@ -306,7 +306,7 @@ object LeaseManager:
     * horizon). Any other failure, or the timeout, ends it with that failure, so no abandoned call keeps retrying.
     * An attempt ends the retrying early by throwing or failing with `StopRetrying`
     */
-  private[impl] def retrying[T](client: AspenClient, ioTimeout: FiniteDuration)
+  private[lucene] def retrying[T](client: AspenClient, ioTimeout: FiniteDuration)
                                (attempt: Int => Future[T])(using ExecutionContext): Future[T] =
     retryingUntil(client, ioTimeout.fromNow, s"after $ioTimeout")(attempt)
 

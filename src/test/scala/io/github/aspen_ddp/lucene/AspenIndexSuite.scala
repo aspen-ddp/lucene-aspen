@@ -1,6 +1,9 @@
 package io.github.aspen_ddp.lucene
 
 import scala.concurrent.Future
+import scala.concurrent.duration.*
+import io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId
+import io.github.aspen_ddp.aspen.common.pool.PoolId
 import io.github.aspen_ddp.aspen.common.ida.{IDA, ReedSolomon}
 import io.github.aspen_ddp.aspen.common.objects.Key
 import io.github.aspen_ddp.aspen.common.objects.Insert
@@ -85,3 +88,43 @@ class AspenIndexSuite extends LuceneAspenSuite:
     val orig = new RuntimeException("unknown")
     AspenIndex.recognise(client, "absent", java.util.UUID.randomUUID(), orig)(using executionContext).failed.map: e =>
       e should be theSameInstanceAs orig
+
+  atest("open bounds its reads by ioTimeout and fails IOException, not NoSuchIndex"):
+    val short = DirectoryOptions(ioTimeout = 300.millis)
+    for
+      index <- newIndex()
+      // The create's finalization reads the root: a silenced read of it would stall it for good
+      _ <- waitForTransactionsToComplete()
+      started = System.nanoTime()
+      e <- net.withObjectReadsSilenced(Set(index.root.id))(AspenIndex.open(client, testName, short).failed)
+      elapsed = (System.nanoTime() - started).nanos
+    yield
+      e shouldBe an [java.io.IOException]
+      e should not be a [NoSuchIndex]
+      elapsed should be < 5.seconds
+
+  atest("open of an index whose root was freed fails NoSuchIndex"):
+    for
+      index <- newIndex()
+      st <- client.read(index.root)
+      _ <- client.transact: tx =>
+        tx.setRefcount(index.root, st.refcount, st.refcount.update(0))
+        Future.unit
+      e <- AspenIndex.open(client, testName).failed
+    yield e shouldBe a [NoSuchIndex]
+
+  atest("create surfaces an Aspen failure as an IOException"):
+    val nowhere = PoolObjectAllocatorId(PoolId(java.util.UUID.randomUUID()))
+    AspenIndex.create(client, testName, IndexConfig(nowhere, poolAllocatorId, 4096), DirectoryOptions(ioTimeout = 2.seconds))
+      (using executionContext).failed.map: e =>
+        e shouldBe an [java.io.IOException]
+
+  atest("a create whose commit is reported unknown recognises its own index"):
+    // The first transaction of the create is the one that makes the index
+    net.reportCommitAsUnknown(_ => true)
+    for
+      created <- newIndex()
+      opened <- AspenIndex.open(client, testName)
+    yield
+      net.pendingUnknownCommits should be (0)
+      created.root should be (opened.root)

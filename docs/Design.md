@@ -25,7 +25,10 @@ Not included: sharding (one index per `Directory`; the application shards), a ze
 Each index is named, registered in Aspen's registry (namespace `lucene-aspen`), and has a root KeyValue object on the
 index's metadata allocator. `AspenIndex.create` makes the name, the root and its registration in one transaction, so a
 taken name fails `IndexNameInUse` and no name resolves to nothing; `AspenIndex.open` fails `NoSuchIndex` for an unknown
-name and for an index whose state is `Deleting`.
+name and for an index whose state is `Deleting` (or whose root a delete has freed). Both take `DirectoryOptions`: each
+Aspen step is bounded by its `ioTimeout`, a create that collides is retried with the client's backoff until `ioTimeout`
+has passed, and a create of unknown outcome is not repeated but recognised by the registry holding its own id. Every
+other failure is an `IOException`.
 
 The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored record:
 `Active`, or `Deleting` while the index is being deleted) and one empty tiered key-value list (ordered by unsigned
@@ -146,10 +149,11 @@ instance has it open, decided by transactions colliding rather than by clocks. T
 has expired, and that judgement assumes clocks roughly agree: it compares the reclaimer's HLC with the `renewedAt` the
 reader's own clock wrote, against the `leaseExpiry` the reader stored in its lease. Every judge (the reclaimer, a fence
 takeover, `AspenIndex.delete`) uses the lease's stored expiry, never its own options, so instances with different
-expiries judge each other correctly. `DirectoryOptions` requires `leaseRenewInterval < leaseExpiry`. A reader whose
-clock lags by more than `leaseExpiry - leaseRenewInterval` (25 s by default) can have its live lease judged expired, and
-files it is reading freed. Its reads of the freed chunks then fail with a plain `IOException` until its next renewal
-finds the lease gone and bumps its generation, and with `LeaseLost` after that. They never return wrong data.
+expiries judge each other correctly. `DirectoryOptions` requires `leaseRenewInterval < leaseExpiry`, both at least 1 ms
+(leases store their expiry in whole milliseconds), and positive intervals, timeout and sizes. A reader whose clock lags
+by more than `leaseExpiry - leaseRenewInterval` (25 s by default) can have its live lease judged expired, and files it
+is reading freed. Its reads of the freed chunks then fail with a plain `IOException` until its next renewal finds the
+lease gone and bumps its generation, and with `LeaseLost` after that. They never return wrong data.
 
 **Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt, openFloor,
 leaseExpiry)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval` (default

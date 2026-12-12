@@ -27,7 +27,7 @@ final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, i
 
   private val client = index.client
   private val chunkSize = entry.chunkSize
-  private val buffer = new Array[Byte](math.max(1, options.writeBufferSize))
+  private val buffer = new Array[Byte](options.writeBufferSize)
   private val crc = new BufferedChecksum(new CRC32())
   private var buffered = 0
   private var written = 0L
