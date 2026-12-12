@@ -175,3 +175,19 @@ class FenceSuite extends LuceneAspenSuite:
     yield
       untouched.released should be (false)
       released.released should be (true)
+
+  atest("an instance whose lease is lost cannot obtain a lock"):
+    val clock = new java.util.concurrent.atomic.AtomicLong(0L)
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts, () => clock.get)
+      _ <- lm.start()
+      _ = lm.pauseRenewal()
+      _ = clock.set(opts.leaseExpiry.toNanos + 1)
+      e <- Fence.obtain(index, "write.lock", lm, opts).failed
+      locks <- index.locks.get(Keys.lockKey("write.lock"))
+      _ <- lm.stop()
+    yield
+      e shouldBe a [LockObtainFailedException]
+      locks should be (None)
+

@@ -199,3 +199,53 @@ class FileTableSuite extends LuceneAspenSuite:
     yield
       failed.isInstanceOf[WriterFenced] should be (true)
       (elapsed < 10.seconds) should be (true)
+
+  // ---- Commits of unknown outcome: each operation recognises its own committed attempt ----
+
+  private def tclient = net.client.asInstanceOf[io.github.aspen_ddp.aspen.TestNetwork.TClient]
+
+  /** Runs `f` with its first transaction committing but reported unknown, and `between` run once before the retry */
+  private def reportedUnknown[T](between: () => Future[Unit] = () => Future.unit)(f: => Future[T]): Future[T] =
+    val done = new java.util.concurrent.atomic.AtomicBoolean(false)
+    tclient.beforeRetry = _ => if done.compareAndSet(false, true) then between() else Future.unit
+    net.reportCommitAsUnknown(_ => true)
+    f.transform: r =>
+      tclient.beforeRetry = _ => Future.unit
+      r
+
+  atest("create, rename, complete and delete each recognise their own commit reported unknown"):
+    for
+      index <- newIndex()
+      t = table(index)
+      a <- reportedUnknown()(t.create("a", None))
+      found <- t.lookup("a", client)
+      _ <- reportedUnknown()(t.rename("a", "b", None))
+      moved <- t.lookup("b", client)
+      _ <- reportedUnknown()(t.complete("b", a.fileId, 0, None))
+      completed <- t.lookup("b", client)
+      _ <- reportedUnknown()(t.delete("b", None))
+      deleted <- t.lookup("b", client)
+    yield
+      net.pendingUnknownCommits should be (0)
+      found should be (Some(a))
+      moved should be (Some(a))
+      completed.map(_.state) should be (Some(FileState.Complete))
+      deleted should be (None)
+
+  atest("a delete reported unknown succeeds even if the file was reclaimed before its retry"):
+    for
+      index <- newIndex()
+      t = table(index)
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      h <- Fence.obtain(index, "write.lock", lm, opts)
+      reclaimer = new Reclaimer(index, h, opts)
+      a <- t.create("a", None)
+      _ <- t.complete("a", a.fileId, 0, None)
+      _ <- reportedUnknown(() => reclaimer.runOnce().map(r => assert(r.filesFreed == 1)))(t.delete("a", None))
+      gone <- t.lookup("a", client)
+      _ <- lm.stop()
+    yield
+      net.pendingUnknownCommits should be (0)
+      gone should be (None)
+

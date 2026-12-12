@@ -30,14 +30,17 @@ object Fence extends Logging:
     * owner is this instance; otherwise fails `LockObtainFailedException`. The caller sets `reclaimOwn` only when it
     * holds no live lock of that name, so a fence this instance left unreleased (a failed release) is not wedged until
     * the process stops. Every takeover bumps the epoch, so a stale holder of the old revision is fenced. Every read
-    * is settled and the whole call is bounded by `options.ioTimeout`
+    * is settled and the whole call is bounded by `options.ioTimeout`. An instance whose lease is lost (`isLost`: the
+    * reclaimer may have removed it) fails `LockObtainFailedException` at once: a fence it owned would be free for anyone
+    * to take
     */
   def obtain(index: AspenIndex, lockName: String, leases: LeaseManager, options: DirectoryOptions,
              reclaimOwn: Boolean = false)(using ExecutionContext): Future[FenceHolder] =
     val client = index.client
     val deadline = options.ioTimeout.fromNow
     val settled = client.settledReaderBy(deadline)
-    val locks = index.tree(Keys.LocksTree, Some(client.withReadTimeout(options.ioTimeout)))
+    // Settled, so the entry a racing first use inserted shows once its insert has made ours fail KeyAlreadyExists
+    val locks = index.tree(Keys.LocksTree, Some(settled))
     val key = Keys.lockKey(lockName)
 
     // The revision each takeover sent by this call leaves the fence at if it commits. A fence at one of them is this
@@ -45,7 +48,7 @@ object Fence extends Logging:
     val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
 
     def locate(): Future[DataObjectPointer] =
-      LeaseManager.retrying(client, options.ioTimeout): _ =>
+      LeaseManager.retryingUntil(client, deadline, s"after ${options.ioTimeout}", _ == LookAgain): _ =>
         locks.get(key).flatMap:
           case Some(vs) => Future.successful(DataObjectPointer(vs.value.bytes))
           case None =>
@@ -58,11 +61,8 @@ object Fence extends Logging:
                   locks.prepareUpdates(List(TKVLInsert(key, Value(ptr.toArray), requireDoesNotExist = true)), Nil)
                     .map(_ => ptr)
               .recoverWith:
-                // The entry became visible between the read above and the insert's own read of the node: use it
-                case _: KeyAlreadyExists =>
-                  locks.get(key).flatMap:
-                    case Some(vs) => Future.successful(DataObjectPointer(vs.value.bytes))
-                    case None => Future.failed(new IOException(s"Lock entry $lockName exists but cannot be read"))
+                // The entry became visible between the read above and the insert's own read of the node: read again
+                case _: KeyAlreadyExists => Future.failed(LookAgain)
 
     def takeover(ptr: DataObjectPointer): Future[FenceHolder] =
       LeaseManager.retrying(client, options.ioTimeout): _ =>
@@ -91,15 +91,21 @@ object Fence extends Logging:
         LeaseManager.readAll(index, settled).map: all =>
           all.get(current.owner).forall(l => LeaseManager.isExpired(l, now))
 
-    locate().flatMap: ptr =>
-      takeover(ptr).recoverWith:
-        case e =>
-          // A takeover that was sent may have committed: release it, or the fence stays owned by this instance, at a
-          // revision no holder knows, and nobody else can take it until this process stops
-          val revisions = sent.asScala.toSet
-          if revisions.isEmpty then Future.failed(e)
-          else releaseIfAt(client, ptr, revisions, options).transformWith(_ => Future.failed(e))
+    if leases.isLost then
+      Future.failed(new LockObtainFailedException(
+        s"Lock $lockName of index ${index.name}: this instance's lease is lost, so it cannot hold a lock"))
+    else
+      locate().flatMap: ptr =>
+        takeover(ptr).recoverWith:
+          case e =>
+            // A takeover that was sent may have committed: release it, or the fence stays owned by this instance, at a
+            // revision no holder knows, and nobody else can take it until this process stops
+            val revisions = sent.asScala.toSet
+            if revisions.isEmpty then Future.failed(e)
+            else releaseIfAt(client, ptr, revisions, options).transformWith(_ => Future.failed(e))
 
+  /** The lock entry exists though the read before the insert did not find it: read it again */
+  private object LookAgain extends Exception("lock entry inserted meanwhile") with scala.util.control.NoStackTrace
 
   /** Marks the fence released if it is at one of `revisions`; a fence at any other revision is left alone. Failures are
     * logged, not thrown: a fence left unreleased costs other instances a wait for the lease to expire, while this

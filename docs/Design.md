@@ -70,11 +70,12 @@ chunk except a file's last is full, so the chunk for an offset is a division.
 - Each lock is a fence object, as in amoeba-disk (`Fence.obtain`, `AspenLock`). Its first use allocates the fence
   DataObject (epoch 0, released) and inserts its pointer under the lock's name in the `locks` tree in one transaction
   (`requireDoesNotExist`); a racing first use re-reads and uses the winner's. Taking the lock overwrites the fence with
-  `epoch + 1`, the instance id and `released = false`, requiring the revision read, so two racing takeovers cannot
-  both win. A takeover is allowed when the fence is released or the owner's instance lease is absent or expired
-  (`LeaseManager.isExpired`, by the expiry stored in that lease; the lease is the heartbeat), judged from settled
-  reads; otherwise it fails `LockObtainFailedException`. The holder keeps the revision its takeover committed at. An
-  unknown outcome is recognised by the fence being owned by this instance at the epoch written.
+  `epoch + 1`, the instance id and `released = false`, requiring the revision read, so two racing takeovers cannot both
+  win. A takeover is allowed when the fence is released or the owner's instance lease is absent or expired
+  (`LeaseManager.isExpired`, by the expiry stored in that lease; the lease is the heartbeat), judged from settled reads;
+  otherwise it fails `LockObtainFailedException`, as it does at once for an instance whose own lease is lost (a fence it
+  owned would be free for anyone to take). The holder keeps the revision its takeover committed at. An unknown outcome
+  is recognised by the fence being owned by this instance at the epoch written.
 - `AspenDirectory` tracks the lock names it holds. Obtaining one it holds fails `LockObtainFailedException` at once.
   For a name it does not hold, a fence still owned by this instance (a release that failed, or a failed takeover whose
   release failed) may be taken over too: no live lock of the directory holds it, and the takeover bumps the epoch, so
@@ -181,7 +182,9 @@ Registering in a readers object that has been freed fails `NoSuchFileException`,
 retries.
 
 **Deleting.** `FileTable.delete` removes the file-table entry and inserts it under `pendingKey(deletedAt, fileId)` in
-phase `Pending`, in one fenced transaction. `getPendingDeletions()` is empty: the name is gone at once.
+phase `Pending`, in one fenced transaction. After an unknown outcome it recognises its own commit by that pending key,
+or, if the reclaimer has already freed the file, by the file's readers object being gone. `getPendingDeletions()` is
+empty: the name is gone at once.
 
 **Reclaimer** (`Reclaimer`). It runs in the instance holding `write.lock`, the only writer: `AspenDirectory` starts it
 when it obtains that lock, with a pass at once and then one `reclaimInterval` (default 10 s) after each pass ends, so

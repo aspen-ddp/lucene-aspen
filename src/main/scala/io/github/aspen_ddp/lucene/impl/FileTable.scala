@@ -189,7 +189,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
     def isMoved(s: Option[ValueState], d: Option[ValueState]): Boolean =
       s.isEmpty && d.exists(vs => sent.contains(entryOf(vs).fileId))
 
-    retrying: _ =>
+    retrying: n =>
       state().flatMap: (s, d) =>
         if isMoved(s, d) then Future.unit
         else (s, d) match
@@ -204,10 +204,12 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
                 List(TKVLInsert(destKey, sv.value, requireDoesNotExist = true)), Nil,
                 deletesAtRevision = List(srcKey -> sv.revision)))
             .recoverWith:
+              // Only an earlier attempt of this call, of unknown outcome, can have put this call's entry at dest
+              case _: KeyAlreadyExists if n == 1 => Future.failed(StopRetrying(new FileAlreadyExistsException(dest)))
               case _: KeyAlreadyExists =>
                 state().flatMap: (s2, d2) =>
                   if isMoved(s2, d2) then Future.unit
-                  else Future.failed(new FileAlreadyExistsException(dest))
+                  else Future.failed(StopRetrying(new FileAlreadyExistsException(dest)))
 
   /** Removes the entry `name` and queues it in the pending tree, in phase `Pending`, for reclamation. Fails
     * `NoSuchFileException` if there is none
@@ -217,11 +219,18 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
     val settled = settledReader()
     // The timestamp only orders reclamation; chosen once so that a retry finds its own pending entry by key
     val deletedAt = HLCTimestamp.now
-    val sent = ConcurrentHashMap.newKeySet[UUID]()
+    // The entries the attempts sent so far removed, by file id
+    val sent = new ConcurrentHashMap[UUID, FileEntry]()
 
+    // An attempt of unknown outcome committed if its pending entry is there, or if the reclaimer has since freed the
+    // file: its readers object is gone, which only the reclaim of a deleted file (or a forced index delete) does
     def queued(): Future[Boolean] =
       val pending = tree(Keys.PendingTree, settled)
-      Future.sequence(sent.asScala.toList.map(id => pending.get(Keys.pendingKey(deletedAt, id)))).map(_.exists(_.isDefined))
+      Future.sequence(sent.values.asScala.toList.map: e =>
+        pending.get(Keys.pendingKey(deletedAt, e.fileId)).flatMap:
+          case Some(_) => Future.successful(true)
+          case None => Reclaimer.refcountOf(e.readers, settled).map(_.isEmpty)
+      ).map(_.exists(identity))
 
     retrying: _ =>
       tree(Keys.FilesTree, settled).get(key).flatMap:
@@ -231,7 +240,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
             case false => Future.failed(new NoSuchFileException(name))
         case Some(vs) =>
           val entry = entryOf(vs)
-          sent.add(entry.fileId)
+          sent.put(entry.fileId, entry)
           guarded(fence)(client.transact: tx =>
             given Transaction = tx
             fence.foreach(_.guard(tx))
