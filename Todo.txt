@@ -2,7 +2,8 @@ lucene-aspen: planned work, in priority order
 
 Items 1 to 3 close the gap with OpenSearch's remote-backed storage and segment replication, which has
 acknowledged writes that survive node loss (remote translog) and failover in seconds. lucene-aspen already
-does better on fencing, commit atomicity, deletion safety and copy-free readers, its mirror reader mode
+does better on commit atomicity, deletion safety and copy-free readers (OpenSearch 3.10 now fences its remote
+translog too, with conditional writes), its mirror reader mode
 matches OpenSearch's local-disk search, and its NRT readers match OpenSearch's refresh-level visibility on
 replicas; these items are what it lacks.
 
@@ -41,5 +42,12 @@ replicas; these items are what it lacks.
    - An IndexStorePlugin supplying AspenDirectory per shard, with replicas reading the primary's index in
      place instead of copying it. That gives copy-free replicas, but needs a replica mode OpenSearch does not
      have (closer to its warm tier), and the translog from item 1.
+   Route B is chosen (docs/superpowers/specs/2026-12-12-durable-translog-design.md). Item 1's OpenSearch translog
+   (in ../lucene-aspen-opensearch) works around engine internals OpenSearch keeps from plugins: it reaches
+   InternalEngine's LocalCheckpointTracker by reflection, and writes a scratch local translog before each engine
+   starts because Store.trimUnsafeCommits reads the global checkpoint from a local file. Modifying OpenSearch is the
+   right long-term solution: a protected tracker accessor (or a persisted-seqno consumer for createTranslogManager)
+   and a translog-manager hook for the global checkpoint, proposed upstream together with the replica mode this
+   route needs.
    For Solr, a DirectoryFactory alone gives every replica its own index; the useful form is one writer per
    shard with searcher replicas opening its index (a PULL replica whose replication step is openIfChanged).

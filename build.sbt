@@ -14,7 +14,7 @@ lazy val root = (project in file(".")).
     libraryDependencies ++= Seq(
       // The test part has the fixtures that run a whole Aspen system in memory (IntegrationTestSuite, TestNetwork)
       "io.github.aspen-ddp"  %% "aspen"       % aspenVersion % "compile->compile;test->test",
-      "org.apache.lucene"    %  "lucene-core" % "10.6.1",
+      "org.apache.lucene"    %  "lucene-core" % "10.6.0",
       "org.scalatest"        %% "scalatest"   % "3.2.18" % "test",
     ),
 
@@ -46,7 +46,7 @@ lazy val conformance = (project in file("conformance")).
     publish / skip := true,
 
     libraryDependencies ++= Seq(
-      "org.apache.lucene" % "lucene-test-framework" % "10.6.1" % Test,
+      "org.apache.lucene" % "lucene-test-framework" % "10.6.0" % Test,
       "com.github.sbt"    % "junit-interface"       % "0.13.3" % Test,
     ),
 

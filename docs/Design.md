@@ -604,7 +604,7 @@ objects those name would not be freed.
 - **Bounded calls.** Each Aspen step of a blocking call is bounded by `ioTimeout` (60 s), and calls of several steps
   wait a small multiple of it; they fail with an `IOException` rather than hang when Aspen is unavailable.
 - **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
-  10.6.1) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
+  10.6.0) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
   chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:
   `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
@@ -631,6 +631,11 @@ objects those name would not be freed.
 
 ## Open work
 
+- **Planned: a durable operation log** (`AspenLog`, spec `2026-12-12-durable-translog-design.md`): an append-only log
+  of opaque records per index, stored in Aspen, appended only under the `write.lock` fence, so acknowledged writes
+  survive a writer crash and are replayed by the next writer; and, in the separate project `lucene-aspen-opensearch`,
+  an OpenSearch `TranslogManager` over it that keeps no local files. Until it lands, only commits survive a writer
+  crash.
 - Cancelling a mirror NRT reader's checkpoint download once a newer checkpoint supersedes it, and prewarming a newly
   visible commit's or checkpoint's segments before readers switch to it. Today a mirror NRT download shares the mirror
   target's cancellation: a newer commit cancels its files not yet begun, so under frequent commits a refresh can see
