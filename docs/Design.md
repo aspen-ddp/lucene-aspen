@@ -181,7 +181,7 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
 - **Parsing a commit** reads only local files: `SegmentInfos.readCommit` runs on a view whose `openInput` fails for a
   file that is not local, and that file (the `segments_N`, then each `.si`) is downloaded as a `Future` and the parse
   retried. No pool thread waits on another future, so a bounded pool cannot starve. Then all the commit's files are
-  downloaded. The file lists of the last 64 commits parsed are cached by the file id of their `segments_N`.
+  downloaded. The file lists of up to 64 parsed commits are cached by the file id of their `segments_N`.
 - **`open`** blocks the caller until the newest commit is local and shown; on an empty index it returns at once. It
   waits on downloads that run on the directory's `ExecutionContext`, so it must not be called from a thread of a
   bounded pool that the directory itself uses. If the commit loses a file meanwhile (`NoSuchFileException`: the writer
@@ -198,14 +198,15 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   and `listAll`, and readers refresh by polling `openIfChanged`, so there is no poller.
 - **Inputs.** Any other name (and every name while `write.lock` is held) is looked up in the file table. If its file id
   is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
-  if the local open fails (logged), it is read remotely through `AspenIndexInput`, e.g. `pending_segments_N`, files of
-  a commit not shown yet, or a file whose write-through failed. Open local inputs are counted per file id; the master
-  input's `close` releases its count, and closing a clone or slice changes nothing. A local input, its clones and its
-  slices wrap the `MMapDirectory`'s inputs and forward every read, `prefetch`, `updateIOContext` and `isEfficientFor`;
-  over a `MemorySegmentAccessInput` (as MMap inputs are) they are `MemorySegmentAccessInput`s too, forwarding the
-  memory segments and positional reads, so Lucene's vectorized postings decoding and off-heap vector scorers apply as
-  on an `MMapDirectory`. They differ in one thing: they report `isLoaded` as unknown, which `BaseDirectoryTestCase`
-  requires of a directory that is not an `MMapDirectory` (Lucene itself never uses the hint).
+  if the local open fails (logged; at debug if the local file was removed meanwhile), it is read remotely through
+  `AspenIndexInput`, e.g. `pending_segments_N`, files of a commit not shown yet, or a file whose write-through failed.
+  Open local inputs are counted per file id; the master input's `close` releases its count, and closing a clone or
+  slice changes nothing. A local input, its clones and its slices wrap the `MMapDirectory`'s inputs and forward every
+  read, `prefetch`, `updateIOContext` and `isEfficientFor`; over a `MemorySegmentAccessInput` (as MMap inputs are)
+  they are `MemorySegmentAccessInput`s too, forwarding the memory segments and positional reads, so Lucene's
+  vectorized postings decoding and off-heap vector scorers apply as on an `MMapDirectory`. They differ in one thing:
+  they report `isLoaded` as unknown, which `BaseDirectoryTestCase` requires of a directory that is not an
+  `MMapDirectory` (Lucene itself never uses the hint).
 - **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
   table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
@@ -227,7 +228,8 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   download keeps the commit hidden (later `listAll` calls retry it), and a failed local open or write-through falls
   back to remote reads. Each failure is logged, with no rate limiting. A crash leaves complete files, which the next
   `open` checks and reuses, temporary files, which it deletes, and `mirror.lock` free. `close` stops starting
-  downloads and releases the lock; files in flight finish on their own.
+  downloads (the running target's later download calls included) and releases the lock; files in flight finish on
+  their own.
 
 Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`.
 
@@ -477,5 +479,9 @@ objects those name would not be freed.
 - Near-real-time publishing of flushed segments to remote readers (mirror readers would download a checkpoint's files
   with the mirror's `Downloader` before switching to it).
 - A size limit or partial local cache for mirror mode, and an on-disk tier for remote mode.
+- Mirror mode refinements (Todo.txt): group local files' MMap arenas by segment (local files are named by id, so
+  `MMapDirectory`'s per-segment grouping never applies); drop the extra Aspen lookups of `deleteFile` and of a
+  remote-fallback `openInput`; back off a download target that keeps failing instead of retrying and logging it on
+  every `listAll`.
 - Solr `DirectoryFactory` / OpenSearch store plugin adapters.
 - Off-heap block cache.

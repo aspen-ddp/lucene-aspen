@@ -61,3 +61,13 @@ it lacks.
      That keeps the instance's open floor low until its lease ends. It can be dropped safely only once
      that transaction is known to be unable to commit.
    - README.md: two overlong lines.
+   - MMap arena grouping in mirror mode: local files are named by UUID, so MMapDirectory's
+     GROUP_BY_SEGMENT never matches and every local file gets its own shared arena, with a thread
+     handshake on each master input's close. Set a grouping function that maps a file id to its logical
+     segment.
+   - Mirror mode's extra Aspen lookups: deleteFile looks the entry up before deleting it, and an openInput
+     that falls back to a remote read looks the name up twice.
+   - A mirror download target that keeps failing (disk full, say) is retried and logged at warn on every
+     listAll. Rate-limit or back it off.
+   - AspenIndexInputSuite: "a bulk read that fails writes nothing into the caller's buffer afterwards" is
+     occasionally flaky.
