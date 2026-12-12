@@ -344,7 +344,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private def openLocal(name: String, id: UUID, context: IOContext): Option[IndexInput] =
     // Under `removal`: a sweep either sees this count or has removed the file already, and the open below falls back
     removal.synchronized { opens.merge(id, 1, (a, b) => a + b) }
-    try Some(LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, context), () => release(id)))
+    try Some(LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, name, context), () => release(id)))
     catch
       case e @ (_: NoSuchFileException | _: java.io.FileNotFoundException) =>
         release(id)
@@ -388,7 +388,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     override def openInput(name: String, context: IOContext): IndexInput =
       val entry = listing.getOrElse(name, throw new NoSuchFileException(name))
       if !store.isLocal(entry.fileId) then throw new NotLocal(name, entry)
-      store.openInput(entry.fileId, context)
+      store.openInput(entry.fileId, name, context)
 
     private def unsupported = new UnsupportedOperationException("the mirror's parse view only opens inputs")
     override def listAll(): Array[String] = throw unsupported

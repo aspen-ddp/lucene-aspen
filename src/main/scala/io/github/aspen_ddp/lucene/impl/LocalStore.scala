@@ -6,7 +6,8 @@ import org.apache.lucene.store.{IOContext, IndexInput, MMapDirectory}
 import java.io.IOException
 import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
 import java.nio.file.{Files, NoSuchFileException, StandardCopyOption, StandardOpenOption}
-import java.util.UUID
+import java.util.{Optional, UUID}
+import java.util.concurrent.ConcurrentHashMap
 import scala.jdk.CollectionConverters.*
 import scala.util.Try
 import scala.util.control.NonFatal
@@ -15,7 +16,8 @@ import scala.util.control.NonFatal
   *
   * Holds an OS lock (`mirror.lock`), a `manifest`, one complete file per file id (named by the id) and in-flight
   * downloads (`<id>.<random>.tmp`). A file under its id name is always complete: it appears only by an atomic move of a
-  * fsynced temp. Reads go through an internal MMapDirectory.
+  * fsynced temp. Reads go through an internal MMapDirectory, which groups files into shared arenas by the segment of
+  * the name each was opened under (`openInput`), as it groups the files of a plain index by their own names.
   *
   * Thread-safe for isLocal, localIds, length, remove, openTemp, dropMismatched and openInput. A LocalTemp has a single
   * writer.
@@ -25,7 +27,8 @@ final class LocalStore private (
     private val key: os.Path,
     private val channel: FileChannel,
     private val lock: FileLock,
-    private val mmap: MMapDirectory
+    private val mmap: MMapDirectory,
+    private val names: ConcurrentHashMap[String, String]
 ):
   /** Tests inject local failures here; read at every LocalTemp.write */
   @volatile private[lucene] var beforeTempWrite: () => Unit = () => ()
@@ -58,6 +61,7 @@ final class LocalStore private (
 
   def remove(id: UUID): Unit =
     io("remove") { Files.deleteIfExists(file(id).toNIO) }
+    names.remove(id.toString)
 
   /** Deletes ids present in `lengths` whose local size differs; returns them */
   def dropMismatched(lengths: Map[UUID, Long]): Set[UUID] =
@@ -67,7 +71,13 @@ final class LocalStore private (
         id
     }.toSet
 
-  def openInput(id: UUID, context: IOContext): IndexInput = mmap.openInput(id.toString, context)
+  /** Opens the local copy of `id`, the file named `name` in the index. The name sets the file's arena group */
+  def openInput(id: UUID, name: String, context: IOContext): IndexInput =
+    names.put(id.toString, name)
+    mmap.openInput(id.toString, context)
+
+  /** The arena group of a local file name: that of the index name it was last opened under */
+  private[impl] def groupOf(fileName: String): Optional[String] = LocalStore.groupOf(names, fileName)
 
   private val closed = new java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -134,6 +144,11 @@ object LocalStore:
   private def parseId(name: String): Option[UUID] =
     Try(UUID.fromString(name)).toOption.filter(_.toString == name)
 
+  /** Local files are named by file id, so `GROUP_BY_SEGMENT` is applied to the index name the file was opened under */
+  private def groupOf(names: ConcurrentHashMap[String, String], fileName: String): Optional[String] =
+    val name = names.get(fileName)
+    if name == null then Optional.empty() else MMapDirectory.GROUP_BY_SEGMENT.apply(name)
+
   private def syncDir(dir: os.Path): Unit =
     val ch = FileChannel.open(dir.toNIO, StandardOpenOption.READ)
     try ch.force(true)
@@ -197,8 +212,10 @@ object LocalStore:
       wrap("clean temps") {
         os.list(dir).filter(_.last.endsWith(".tmp")).foreach(p => os.remove(p))
       }
+      val names = new ConcurrentHashMap[String, String]()
       mmap = wrap("mmap") { new MMapDirectory(dir.toNIO) }
-      new LocalStore(dir, key, channel, lock, mmap)
+      mmap.setGroupingFunction(fileName => groupOf(names, fileName))
+      new LocalStore(dir, key, channel, lock, mmap, names)
     catch
       case e: Throwable =>
         if mmap != null then Try(mmap.close())

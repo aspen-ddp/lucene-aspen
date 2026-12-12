@@ -171,14 +171,31 @@ class LocalStoreSuite extends AnyFunSuite with Matchers:
     val bytes = new Array[Byte](10000)
     Random.nextBytes(bytes)
     put(s, f, bytes)
-    val in = s.openInput(f, IOContext.DEFAULT)
+    val in = s.openInput(f, "_0.cfs", IOContext.DEFAULT)
     try
       in.length() shouldBe 10000L
       val got = new Array[Byte](10000)
       in.readBytes(got, 0, got.length)
       got shouldBe bytes
     finally in.close()
-    a[NoSuchFileException] should be thrownBy s.openInput(UUID.randomUUID(), IOContext.DEFAULT)
+    a[NoSuchFileException] should be thrownBy s.openInput(UUID.randomUUID(), "_0.cfs", IOContext.DEFAULT)
+    s.close()
+  }
+
+  test("local files are grouped for memory mapping by the segment of the name they were opened under") {
+    val s = LocalStore.open(os.temp.dir(), UUID.randomUUID())
+    val (doc, liv, seg, never) = (UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
+    Seq(doc, liv, seg).foreach(put(s, _, new Array[Byte](16)))
+    Seq(doc -> "_3_Lucene912_0.doc", liv -> "_3_2.liv", seg -> "segments_4").foreach: (id, name) =>
+      s.openInput(id, name, IOContext.DEFAULT).close()
+    // As MMapDirectory.GROUP_BY_SEGMENT groups the names themselves
+    s.groupOf(doc.toString) shouldBe java.util.Optional.of("3")
+    s.groupOf(liv.toString) shouldBe java.util.Optional.of("3-g")
+    s.groupOf(seg.toString) shouldBe java.util.Optional.empty()
+    s.groupOf(never.toString) shouldBe java.util.Optional.empty()
+    // A removed file's name is forgotten
+    s.remove(doc)
+    s.groupOf(doc.toString) shouldBe java.util.Optional.empty()
     s.close()
   }
 

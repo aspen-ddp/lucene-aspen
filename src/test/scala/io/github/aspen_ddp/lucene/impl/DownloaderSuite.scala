@@ -21,7 +21,7 @@ class DownloaderSuite extends LuceneAspenSuite:
     def entry(name: String): Future[(String, FileEntry)] =
       table.lookup(name, client).map(e => name -> e.get)
     def bytesOf(id: UUID): Array[Byte] =
-      val in = store.openInput(id, IOContext.DEFAULT)
+      val in = store.openInput(id, "_0.cfs", IOContext.DEFAULT)
       try
         val b = new Array[Byte](in.length().toInt)
         in.readBytes(b, 0, b.length)
