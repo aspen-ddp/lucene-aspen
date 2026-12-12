@@ -190,6 +190,92 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       e shouldBe an [IndexInUse]
       reopened.root should be (index.root)
 
+  private def noneGone(ps: Vector[ObjectPointer]): Future[Boolean] =
+    Future.sequence(ps.map(isGone)).map(!_.exists(identity))
+
+  /** Adds a document and commits through `dir`, then counts the documents a fresh reader sees */
+  private def writeAndCount(dir: AspenDirectory): Int =
+    val w = new IndexWriter(dir, new IndexWriterConfig())
+    try
+      w.addDocument(doc(1000))
+      w.commit()
+    finally w.close()
+    val r = DirectoryReader.open(dir)
+    try r.numDocs() finally r.close()
+
+  atest("a resume finding a live lease fails IndexInUse, frees nothing and leaves the index Deleting"):
+    for
+      index <- newIndex()
+      dir <- blockingly:
+        val d = AspenDirectory.open(index, opts)(using executionContext)
+        populate(d)
+        d
+      objects <- allObjects(index)
+      // The state a crash leaves between a mark whose check found the live lease and its revert
+      _ <- IndexDeletion.run(client, testName, force = true, opts, until = IndexDeletion.Phase.Marked)
+      e <- AspenIndex.delete(client, testName).failed
+      untouched <- noneGone(objects)
+      docs <- blockingly(writeAndCount(dir))
+      opened <- AspenIndex.open(client, testName).failed
+      _ <- blockingly(dir.close())
+      _ <- AspenIndex.delete(client, testName)
+      gone <- allGone(objects)
+      _ <- nameIsFree(testName)
+    yield
+      e shouldBe an [IndexInUse]
+      untouched should be (true)
+      docs should be (101)
+      opened shouldBe a [NoSuchIndex]
+      gone should be (true)
+
+  atest("a forced delete of a Deleting index with a live lease confirms and completes"):
+    for
+      index <- newIndex()
+      dir <- blockingly:
+        val d = AspenDirectory.open(index, opts)(using executionContext)
+        populate(d)
+        d
+      objects <- allObjects(index)
+      _ <- IndexDeletion.run(client, testName, force = true, opts, until = IndexDeletion.Phase.Marked)
+      _ <- AspenIndex.delete(client, testName, force = true)
+      gone <- allGone(objects)
+      _ <- blockingly(dir.close())
+      _ <- nameIsFree(testName)
+    yield gone should be (true)
+
+  atest("a revert loses to a confirmation of the mark"):
+    for
+      index <- newIndex()
+      dir <- blockingly(AspenDirectory.open(index, opts)(using executionContext))
+      marker = new IndexDeletion.Run(client, testName, opts)(using executionContext)
+      mark <- marker.changeState(index)
+      // Another call confirms the mark (forced, so it does not wait for the lease)
+      _ <- IndexDeletion.run(client, testName, force = true, opts, until = IndexDeletion.Phase.Marked)
+      reverted <- marker.revert(index, mark.get)
+      opened <- AspenIndex.open(client, testName).failed
+      _ <- blockingly(dir.close())
+      _ <- AspenIndex.delete(client, testName)
+    yield
+      mark should not be empty
+      reverted should be (false)
+      opened shouldBe a [NoSuchIndex]
+
+  atest("a confirmation after a revert takes the marking path and refuses a live lease"):
+    for
+      index <- newIndex()
+      dir <- blockingly(AspenDirectory.open(index, opts)(using executionContext))
+      marker = new IndexDeletion.Run(client, testName, opts)(using executionContext)
+      mark <- marker.changeState(index)
+      reverted <- marker.revert(index, mark.get)
+      e <- AspenIndex.delete(client, testName).failed
+      reopened <- AspenIndex.open(client, testName)
+      _ <- blockingly(dir.close())
+      _ <- AspenIndex.delete(client, testName)
+    yield
+      reverted should be (true)
+      e shouldBe an [IndexInUse]
+      reopened.root should be (index.root)
+
   atest("delete of an unknown name fails NoSuchIndex"):
     AspenIndex.delete(client, "nope").failed.map: e =>
       e shouldBe a [NoSuchIndex]

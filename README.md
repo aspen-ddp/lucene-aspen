@@ -35,7 +35,9 @@ val index = Await.result(AspenIndex.open(client, "products"), 1.minute)
 ```
 
 `AspenIndex.delete(client, name)` deletes an index and frees all it holds. It refuses with `IndexInUse` while any
-directory has the index open, unless `force = true`, and can be called again to finish a deletion that was interrupted.
+directory has the index open, unless `force = true`. Once a deletion has begun the index refuses new opens; if it was
+interrupted, call `delete` again to finish it. That call too fails `IndexInUse`, freeing nothing, while a directory
+still has the index open.
 
 ### A writer and a reader
 

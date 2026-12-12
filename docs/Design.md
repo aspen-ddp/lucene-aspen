@@ -209,14 +209,26 @@ and everything it holds. It fails `NoSuchIndex` for an unknown name. Every trans
 change or a write at a required revision) and is retried by `LeaseManager.retrying`, re-reading first, so an attempt of
 unknown outcome that committed is recognised. A failure surfaces as an `IOException`.
 
-1. **Mark `Deleting`.** Unless `force`, it settled-reads the leases and fails `IndexInUse(name, liveLeases)` if any is
-   unexpired (`LeaseManager.isExpired` with `options.leaseExpiry`, the reclaimer's judgement, against an HLC taken
-   before the read). It then writes `state = Deleting` under the key's revision as read. Every lease insert guards that
-   key as `Active` at its revision, so an insert racing the change aborts and its retry fails `NoSuchIndex`. An insert
-   that committed between the check and the change is seen by a second check after the change; finding one, `delete`
-   writes `Active` back (only if the key is still at its own change's revision) and fails `IndexInUse`, so a directory
-   that came up first keeps the index. From the change on, `AspenIndex.open` fails `NoSuchIndex` and no directory can
-   start on the index. A change of unknown outcome is recognised by the key being at that attempt's revision.
+1. **Mark or confirm `Deleting`.** A call frees only after its own transaction wrote `state = Deleting`, either as
+   the *mark* (`Active` to `Deleting`, under the key's revision as read) or as a *confirmation* (`Deleting` rewritten
+   under the revision `R` at which the call observed it). A non-forced call writes either only after a settled lease
+   read, begun after it observed the state, found no unexpired lease (`LeaseManager.isExpired` with
+   `options.leaseExpiry`, the reclaimer's judgement, against an HLC taken before the read); otherwise it fails
+   `IndexInUse(name, liveLeases)`. A forced call skips the lease read but still marks or confirms.
+   - *Marking an `Active` index.* Unless `force`, a lease check comes first (it only spares opens the mark when the
+     index is plainly in use). Every lease insert guards the `state` key as `Active` at its revision, so an insert
+     racing the mark aborts and its retry fails `NoSuchIndex`. An insert that committed between the check and the mark
+     is seen by a second check after the mark: finding one, the marker writes `Active` back and fails `IndexInUse`, so a
+     directory that came up first keeps the index. The revert requires the key at the mark's own revision `R1`. When the
+     marker's second check is clean it frees without confirming, as only it can revert `R1`.
+   - *Resuming a `Deleting` index* (found so at the start, or marked by another call meanwhile) always confirms, and
+     never reverts: finding an unexpired lease, it fails `IndexInUse` and leaves the index `Deleting`.
+   A confirmation and a revert both require the key at the revision they read, so they exclude each other: if the
+   revert wins, the confirmation aborts and its retry finds `Active` and takes the marking path; if the confirmation
+   wins, the revert aborts and that call fails `IndexInUse` while the confirming call frees the index. So no revert can
+   bring back a half-freed index. Mark, confirmation and revert recognise their own commits of unknown outcome by the
+   key being at one of their attempts' revisions. From the mark on, `AspenIndex.open` fails `NoSuchIndex` and no
+   directory can start on the index.
 2. **Fences.** Every lock's fence object is freed, first, so a writer left open by a forced delete can change no
    metadata: its transactions share a lock on the fence, which fails once the fence is freed, and a freed fence cannot
    be obtained.
@@ -232,12 +244,14 @@ unknown outcome that committed is recognised. A failure surfaces as an `IOExcept
    name goes last, and with the root.
 
 A crash or failure at any point leaves the name registered and the index `Deleting` (or, after step 5, nothing), and
-calling `delete` again resumes: a `Deleting` index skips step 1 and every later step re-reads what is left. No sweeper
-is needed. A forced delete frees files that directories still open on the index are reading: their reads fail with an
-`IOException` (never other data), and closing them is best effort. A directory left open and writing without
-`write.lock` (Lucene's `IndexWriter` always holds it) could insert entries after step 3 read the trees; the objects
-those name would not be freed. Should a concurrent `delete` resume an index while another reverts it in step 1, it
-frees an `Active` index's objects, with the same effect as a forced delete.
+calling `delete` again resumes: it confirms (step 1) and every later step re-reads what is left. No sweeper is needed.
+A crash can also leave an index `Deleting` that a live directory still uses (a marker whose second check found the
+directory's lease, crashed before reverting). A non-forced `delete` then fails `IndexInUse` and frees nothing; the
+index keeps refusing new opens, its open directories keep working, and once their leases are closed or expired a
+`delete` completes. A forced delete frees files that directories still open on the index are reading: their reads
+fail with an `IOException` (never other data), and closing them is best effort. A directory left open and writing
+without `write.lock` (Lucene's `IndexWriter` always holds it) could insert entries after step 3 read the trees; the
+objects those name would not be freed.
 
 ## Key trade-offs
 

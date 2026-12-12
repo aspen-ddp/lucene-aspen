@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.registries.NamespacedUUIDRegistry
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectReader, StopRetrying,
+  Transaction}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
   ObjectRefcount, ObjectRevision}
@@ -50,7 +51,7 @@ private[lucene] object IndexDeletion:
       case e: IOException => Future.failed(e)
       case e => Future.failed(new IOException(s"Deleting index $name failed: $e", e))
 
-  private final class Run(client: AspenClient, name: String, options: DirectoryOptions)(using ExecutionContext):
+  private[lucene] final class Run(client: AspenClient, name: String, options: DirectoryOptions)(using ExecutionContext):
 
     private def settled(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
 
@@ -66,25 +67,35 @@ private[lucene] object IndexDeletion:
 
     // ---- The change to Deleting ----
 
-    /** Marks an `Active` index `Deleting`, unless live leases exist and `force` is not set. The change writes the
-      * `state` key, which every lease insert guards at the revision it read as `Active`: an insert after the change
-      * aborts, and one before it is seen by the check that follows it. The check before the change only spares
-      * opens the change in the usual case of an index in use
+    /** Brings the index to a `Deleting` state this call may free. The rule (see "Closing and deleting an index" in
+      * docs/Design.md): a call frees only after it wrote `Deleting` itself, either as the mark (`Active` to `Deleting`)
+      * or as a confirmation (`Deleting` rewritten under the revision it observed). A non-forced call writes either only
+      * after a settled lease read, begun after it observed the state, found no unexpired lease. Only the marker reverts,
+      * and only at its mark's revision, so a confirmation and a revert exclude each other.
+      *
+      * Every lease insert guards the `state` key at the revision it read as `Active`: an insert after the mark aborts,
+      * and one before it is seen by the check that follows it. The check before the mark only spares opens the mark in
+      * the usual case of an index in use
       */
     def markDeleting(index: AspenIndex, root: KeyValueObjectState, force: Boolean,
                      afterCheck: () => Future[Unit]): Future[Unit] =
       IndexState.fromArray(root.contents(Keys.RootState).value.bytes) match
-        case IndexState.Deleting => Future.unit // resuming
+        case IndexState.Deleting => resume(index, force)
         case IndexState.Active =>
           for
             _ <- if force then Future.unit else refuseIfInUse(index)
             _ <- afterCheck()
             changed <- changeState(index)
-            _ <- if force then Future.unit else
-              refuseIfInUse(index).recoverWith:
-                case e: IndexInUse =>
-                  // A directory came up between the check and the change: it keeps the index
-                  changed.fold(Future.unit)(rev => revert(index, rev)).flatMap(_ => Future.failed(e))
+            _ <- changed match
+              case None => resume(index, force) // another call marked it
+              case Some(_) if force => Future.unit
+              case Some(mark) =>
+                // The marker may skip confirming: only it can revert its mark
+                refuseIfInUse(index).recoverWith:
+                  case e: IndexInUse =>
+                    // A directory came up between the check and the mark: it keeps the index. If a confirmation won
+                    // instead, the confirming call frees it, and this call still fails
+                    revert(index, mark).flatMap(_ => Future.failed(e))
           yield ()
 
     private def refuseIfInUse(index: AspenIndex): Future[Unit] =
@@ -95,9 +106,9 @@ private[lucene] object IndexDeletion:
         if live > 0 then Future.failed(new IndexInUse(name, live)) else Future.unit
 
     /** Writes `Deleting` under the revision read. The `state` key's revision after the change if this call made it,
-      * `None` if another delete did. A commit of unknown outcome is recognised by the key being at its revision
+      * `None` if another call did. A commit of unknown outcome is recognised by the key being at its revision
       */
-    private def changeState(index: AspenIndex): Future[Option[ObjectRevision]] =
+    private[lucene] def changeState(index: AspenIndex): Future[Option[ObjectRevision]] =
       val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
       retrying: _ =>
         settled().read(index.root).flatMap: root =>
@@ -113,17 +124,50 @@ private[lucene] object IndexDeletion:
                 List(Insert(Keys.RootState, IndexState.Deleting.toArray)))
               Future.successful(Some(tx.revision))
 
-    /** Writes `Active` back if the `state` key is still at `rev`, the revision this call's change left it at */
-    private def revert(index: AspenIndex, rev: ObjectRevision): Future[Unit] =
+    /** Confirms an index found `Deleting`: unless `force`, reads the leases after the state and fails `IndexInUse`
+      * (leaving it `Deleting`: a resume never reverts) if one is unexpired; then rewrites `Deleting` under the revision
+      * observed. A revert that wins makes it abort, and the retry finds `Active` and takes the marking path again. A
+      * commit of unknown outcome is recognised by the key being at one of this call's revisions
+      */
+    private def resume(index: AspenIndex, force: Boolean): Future[Unit] =
+      val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
       retrying: _ =>
         settled().read(index.root).flatMap: root =>
-          if root.contents(Keys.RootState).revision != rev then
-            Future.unit // reverted already, by this call's attempt of unknown outcome
+          val vs = root.contents(Keys.RootState)
+          if sent.contains(vs.revision) then
+            Future.successful(None)
+          else if IndexState.fromArray(vs.value.bytes) == IndexState.Active then
+            Future.successful(Some(root)) // reverted
+          else
+            (if force then Future.unit else refuseIfInUse(index)).flatMap: _ =>
+              client.transact: tx =>
+                sent.add(tx.revision)
+                tx.update(index.root, None, None, List(KeyValueUpdate.KeyRevision(Keys.RootState, vs.revision)),
+                  List(Insert(Keys.RootState, IndexState.Deleting.toArray)))
+                Future.successful(None)
+      .flatMap:
+        case None => Future.unit
+        case Some(active) => markDeleting(index, active, force, () => Future.unit)
+
+    /** Writes `Active` back if the `state` key is still at `mark`, the revision this call's mark left it at. True if
+      * this call reverted it (an attempt of unknown outcome is recognised by the key being at one of its revisions),
+      * false if the key had moved on: a confirmation won
+      */
+    private[lucene] def revert(index: AspenIndex, mark: ObjectRevision): Future[Boolean] =
+      val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
+      retrying: _ =>
+        settled().read(index.root).flatMap: root =>
+          val rev = root.contents(Keys.RootState).revision
+          if sent.contains(rev) then
+            Future.successful(true)
+          else if rev != mark then
+            Future.successful(false)
           else
             client.transact: tx =>
-              tx.update(index.root, None, None, List(KeyValueUpdate.KeyRevision(Keys.RootState, rev)),
+              sent.add(tx.revision)
+              tx.update(index.root, None, None, List(KeyValueUpdate.KeyRevision(Keys.RootState, mark)),
                 List(Insert(Keys.RootState, IndexState.Active.toArray)))
-              Future.unit
+              Future.successful(true)
 
     // ---- Freeing ----
 
@@ -213,7 +257,7 @@ private[lucene] object IndexDeletion:
       def deleteAsRead(t: TieredKeyValueList, key: Key, vs: Option[ValueState])(using Transaction): Future[Boolean] =
         vs.fold(Future.successful(false))(v => t.deleteIfPresent(key, None, List(KeyValueUpdate.KeyRevision(key, v.revision))))
 
-      retrying: _ =>
+      retryingOrVanished:
         for
           rc <- root.fold(Future.successful(None))(refcountOf(_, settled()))
           obj <- objects.get(objectKey)
@@ -230,8 +274,18 @@ private[lucene] object IndexDeletion:
                 // A key gone since it was read stages nothing: with nothing else staged, look again
                 if rc.isEmpty && !a && !b then throw Vanished
         yield ()
-      .recoverWith:
-        case Vanished => finish(uuid, root)
+
+    /** `retrying` that also tries again after `Vanished`, within the same `ioTimeout` */
+    private def retryingOrVanished(attempt: => Future[Unit]): Future[Unit] =
+      val deadline = options.ioTimeout.fromNow
+      var n = 0
+      client.retryStrategy.retryUntilSuccessful((e: Throwable) => e match
+        case Vanished => Future.unit
+        case other => StopRetrying.unlessCollision(other)
+      ):
+        n += 1
+        if n > 1 && deadline.isOverdue() then throw StopRetrying(new IOException(s"Timed out after ${options.ioTimeout}"))
+        attempt
 
   /** A registration removed by someone else between its read and the delete: nothing was staged */
   private object Vanished extends Exception("registration vanished") with scala.util.control.NoStackTrace

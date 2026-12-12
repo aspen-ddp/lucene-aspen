@@ -117,7 +117,8 @@ object AspenIndex:
     * while unexpired leases exist (judged with `options.leaseExpiry`), unless `force`. It first marks the index
     * `Deleting`, after which `open` fails `NoSuchIndex` and no directory can start on it, then frees its fences, file
     * chunks and readers objects, trees and root in batched transactions, and removes the name last. If it fails or
-    * crashes midway, calling it again resumes. Directories still open on a forcibly deleted index fail from then on
+    * crashes midway, calling it again resumes; a resume too fails `IndexInUse` while unexpired leases exist (unless
+    * `force`), leaving the index `Deleting`. Directories still open on a forcibly deleted index fail from then on
     */
   def delete(client: AspenClient, name: String, force: Boolean = false, options: DirectoryOptions = DirectoryOptions())
             (using ExecutionContext): Future[Unit] =
