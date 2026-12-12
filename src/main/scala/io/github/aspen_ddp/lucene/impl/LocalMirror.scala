@@ -72,6 +72,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   /** Open local inputs, by file id */
   private val opens = new ConcurrentHashMap[UUID, Integer]()
 
+  /** Holds by file id (see `hold`), counted. Changed under `removal` */
+  private val holds = new ConcurrentHashMap[UUID, Integer]()
+
   // Which commit is shown and which is downloading. Guarded by `state`; no I/O and no waiting while it is held
   private val state = new Object
   /** Serializes removing a local file with protecting one (a target's download call, a commit becoming shown by
@@ -106,10 +109,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         throw new IOException(s"Interrupted: $what", e)
 
   /** The generation of a `segments_N` name; None for any other name */
-  private def segmentsGeneration(name: String): Option[Long] =
-    if name.startsWith(IndexFileNames.SEGMENTS + "_") then
-      scala.util.Try(SegmentInfos.generationFromSegmentsFileName(name)).toOption
-    else None
+  private def segmentsGeneration(name: String): Option[Long] = LocalMirror.segmentsGeneration(name)
 
   private def isSegments(name: String): Boolean = segmentsGeneration(name).isDefined
 
@@ -233,9 +233,35 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
             logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
             false
 
-  /** Whether the shown commit or the running target uses `id`. Under `state` */
+  /** Whether the shown commit or the running target uses `id`, or it is held. Under `state` */
   private def inUse(id: UUID): Boolean = state.synchronized:
-    shownCommit.exists(_.files.values.exists(_ == id)) || running.exists(_.uses(id))
+    shownCommit.exists(_.files.values.exists(_ == id)) || running.exists(_.uses(id)) || holds.containsKey(id)
+
+  /** Keeps the local copies of `ids` from the sweep and `deleteFile` until the returned function is called (once; later
+    * calls do nothing). Holds are counted per id, and work with or without `write.lock`. Nothing frees them but their
+    * release: a holder that crashes takes the process, and the holds, with it
+    */
+  def hold(ids: Set[UUID]): () => Unit =
+    removal.synchronized:
+      ids.foreach(id => holds.merge(id, 1, (a, b) => a + b))
+    val released = new AtomicBoolean(false)
+    () =>
+      if released.compareAndSet(false, true) then
+        removal.synchronized:
+          ids.foreach(id => holds.computeIfPresent(id, (_, n) => if n <= 1 then null else n - 1))
+
+  /** Blocks until every file of `files` is local, holding them against the sweep while it downloads. `Cancelled` and
+    * other failures propagate as thrown. Not bounded as a whole: every Aspen step of a download is bounded by
+    * `ioTimeout`
+    */
+  def ensureLocal(files: Seq[(String, FileEntry)]): Unit =
+    val release = hold(files.map(_._2.fileId).toSet)
+    try waitFor(downloader.ensureLocal(files), s"downloading files of ${index.name}")
+    finally release()
+
+  /** A local input for the file `entry` names if it is local, else `None`: the caller reads it remotely */
+  def openLocalEntry(name: String, entry: FileEntry, context: IOContext): Option[IndexInput] =
+    if store.isLocal(entry.fileId) then openLocal(name, entry.fileId, context) else None
 
   /** Removes the local copy of `id` unless it is in use or open; whether it was removed */
   private def removeIfUnused(id: UUID): Boolean = removal.synchronized:
@@ -429,6 +455,12 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     override def getPendingDeletions(): java.util.Set[String] = throw unsupported
 
 object LocalMirror:
+  /** The generation of a `segments_N` name; None for any other name */
+  private[lucene] def segmentsGeneration(name: String): Option[Long] =
+    if name.startsWith(IndexFileNames.SEGMENTS + "_") then
+      scala.util.Try(SegmentInfos.generationFromSegmentsFileName(name)).toOption
+    else None
+
   /** A target of `generation` that failed `failures` times in a row; not started again before `retryAt` */
   private final case class Failed(generation: Long, failures: Int, retryAt: Long)
 

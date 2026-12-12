@@ -5,7 +5,7 @@ import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig,
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
 import org.apache.lucene.store.{AlreadyClosedException, IOContext, LockObtainFailedException}
 
-import io.github.aspen_ddp.lucene.impl.{Blocking, FileState, FileTable}
+import io.github.aspen_ddp.lucene.impl.{Blocking, FileState, FileTable, NrtCheckpoint}
 
 import scala.concurrent.duration.*
 
@@ -73,6 +73,70 @@ class AspenDirectorySuite extends LuceneAspenSuite:
           (dir.listAll().toSeq, dir.fileLength("a"))
         finally dir.close()
     yield res should be ((Seq("a", "c"), 0L))
+
+  atest("lookupEntries returns Complete entries and fails NoSuchFileException for a missing name"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          Seq("a", "b").foreach(n => dir.createOutput(n, IOContext.DEFAULT).close())
+          val entries = dir.lookupEntries(Seq("a", "b"))
+          entries.keySet should be (Set("a", "b"))
+          entries.values.foreach(_.state should be (FileState.Complete))
+          intercept[java.nio.file.NoSuchFileException](dir.lookupEntries(Seq("a", "missing"))).getMessage should be ("missing")
+        finally dir.close()
+    yield succeed
+
+  atest("openEntry reads a deleted file by its entry until it is reclaimed"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          val out = dir.createOutput("a", IOContext.DEFAULT)
+          out.writeBytes(Array[Byte](5, 6, 7), 0, 3)
+          out.close()
+          val entry = dir.lookupEntries(Seq("a"))("a")
+          dir.deleteFile("a")
+          val in = dir.openEntry("a", entry, IOContext.DEFAULT)
+          try
+            in.length() should be (3L)
+            (in.readByte(), in.readByte(), in.readByte()) should be ((5.toByte, 6.toByte, 7.toByte))
+          finally in.close()
+        finally dir.close()
+    yield succeed
+
+  atest("newestCommitGeneration is -1 on an empty index and N after a commit"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          dir.newestCommitGeneration() should be (-1L)
+          dir.shownCommitGeneration should be (None)
+          val w = new IndexWriter(dir, new IndexWriterConfig())
+          w.addDocument(doc(1, "a"))
+          w.commit()
+          dir.newestCommitGeneration() should be (1L)
+          w.addDocument(doc(2, "a"))
+          w.commit()
+          dir.newestCommitGeneration() should be (2L)
+          w.close()
+        finally dir.close()
+    yield succeed
+
+  atest("publishCheckpoint without write.lock fails IllegalStateException"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          intercept[IllegalStateException](dir.writerEpoch)
+          intercept[IllegalStateException](dir.publishCheckpoint(NrtCheckpoint(1L, 1L, 0L, Array[Byte](1), Vector.empty)))
+          dir.readCheckpoint() should be (None)
+        finally dir.close()
+    yield succeed
 
   atest("use after close throws AlreadyClosedException"):
     for

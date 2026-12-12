@@ -612,6 +612,38 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
           d.listAll()
           mirrorOf(d).store.isLocal(openId) should be (false)
 
+  /** A held file is not swept after the writer deletes it; `lockReader` has the reader hold `write.lock` */
+  private def heldFileSurvivesSweep(lockReader: Boolean): scala.concurrent.Future[org.scalatest.Assertion] =
+    newIndex().flatMap: index =>
+      blockingly:
+        val writer = mirrored(index, os.temp.dir())
+        val reader = mirrored(index, os.temp.dir())
+        withDirs(writer, reader):
+          val out = writer.createOutput("x", IOContext.DEFAULT)
+          out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+          out.close()
+          val entry = reader.lookupEntries(Seq("x"))("x")
+          reader.ensureLocal(Seq("x" -> entry))
+          mirrorOf(reader).store.isLocal(entry.fileId) should be (true)
+          val lock = if lockReader then Some(reader.obtainLock(AspenDirectory.WriteLock)) else None
+          try
+            val release = reader.holdLocal(Set(entry.fileId))
+            writer.deleteFile("x")
+            reader.listAll()
+            mirrorOf(reader).store.isLocal(entry.fileId) should be (true)
+            release()
+            release()
+            reader.listAll()
+            mirrorOf(reader).store.isLocal(entry.fileId) should be (false)
+          finally lock.foreach(_.close())
+          succeed
+
+  atest("a held file is not removed by the sweep or deleteFile until released"):
+    heldFileSurvivesSweep(lockReader = false)
+
+  atest("holds apply while the directory holds write.lock"):
+    heldFileSurvivesSweep(lockReader = true)
+
   atest("start removes ids that are not in the table"):
     newIndex().flatMap: index =>
       blockingly:

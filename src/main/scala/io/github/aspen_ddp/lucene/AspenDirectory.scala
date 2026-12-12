@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, AspenIndexOutput, AspenLock, Blocking, Fence, FenceHolder,
-  FileTable, LeaseManager, LocalMirror, ReclaimReport, Reclaimer}
+import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, AspenIndexOutput, AspenLock, Blocking, Checkpoints, Fence,
+  FenceHolder, FileEntry, FileTable, NrtCheckpoint, LeaseManager, LocalMirror, ReclaimReport, Reclaimer}
 import org.apache.lucene.index.IndexFileNames
 import org.apache.lucene.store.{AlreadyClosedException, Directory, IOContext, IndexInput, IndexOutput, Lock, LockObtainFailedException}
 import scribe.Logging
@@ -9,8 +9,8 @@ import scribe.Logging
 import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
-import java.util.{Collections, Set as JSet}
-import scala.concurrent.ExecutionContext
+import java.util.{Collections, Set as JSet, UUID}
+import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
 /** A Lucene `Directory` over an `AspenIndex`. Every call blocks the calling thread, each bounded by
@@ -183,6 +183,65 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   /** Tests: runs before each lock's release, so a test can make the release fail */
   @volatile private[lucene] var beforeLockRelease: () => Unit = () => ()
+
+  private lazy val checkpoints = new Checkpoints(index, table, options)
+
+  /** Publishes `record` as the index's NRT checkpoint, under the held `write.lock`. `IllegalStateException` if it is
+    * not held; `IllegalArgumentException` if the record's epoch is not the held fence's
+    */
+  private[lucene] def publishCheckpoint(record: NrtCheckpoint): Unit =
+    ensureOpen()
+    val holder = heldFence()
+    if record.epoch != holder.epoch then
+      throw new IllegalArgumentException(
+        s"The checkpoint's epoch ${record.epoch} is not the held fence's ${holder.epoch} in ${index.name}")
+    await(checkpoints.publish(record, holder), "publishing the NRT checkpoint", 3)
+
+  /** The epoch of the held `write.lock`'s fence; `IllegalStateException` if it is not held */
+  private[lucene] def writerEpoch: Long = heldFence().epoch
+
+  private def heldFence(): FenceHolder =
+    fence.getOrElse(throw new IllegalStateException(s"${AspenDirectory.WriteLock} is not held"))
+
+  /** The index's NRT checkpoint, `None` if none was published */
+  private[lucene] def readCheckpoint(): Option[NrtCheckpoint] =
+    ensureOpen()
+    await(checkpoints.read(), "reading the NRT checkpoint", 2)
+
+  /** The entries of `names`; `NoSuchFileException` for the first missing one */
+  private[lucene] def lookupEntries(names: Iterable[String]): Map[String, FileEntry] =
+    ensureOpen()
+    val reader = index.client.withReadTimeout(options.ioTimeout)
+    val found = await(Future.traverse(names.toVector.distinct)(n => table.lookup(n, reader).map(n -> _)),
+      "looking up files", 2)
+    found.map((n, e) => n -> e.getOrElse(throw new NoSuchFileException(n))).toMap
+
+  /** The generation of the newest `segments_N` in the file table, -1 if there is none. Both modes */
+  private[lucene] def newestCommitGeneration(): Long =
+    ensureOpen()
+    await(table.list(), "listing files", 2).flatMap((n, _) => LocalMirror.segmentsGeneration(n)).maxOption.getOrElse(-1L)
+
+  /** An input for the file `entry` names, by the entry rather than the name: it reads a file deleted since the entry
+    * was read, until it is reclaimed. Local if the mirror has the file, else remote
+    */
+  private[lucene] def openEntry(name: String, entry: FileEntry, context: IOContext): IndexInput =
+    ensureOpen()
+    mirror.flatMap(_.openLocalEntry(name, entry, context))
+      .getOrElse(AspenIndexInput.openEntry(name, entry, index, table, leases, options, context))
+
+  /** The generation of the commit the mirror shows; `None` before any, and in remote mode */
+  private[lucene] def shownCommitGeneration: Option[Long] = mirror.flatMap(_.shown).map(_.generation)
+
+  /** Mirror mode: blocks until the files are local. `Cancelled` and other failures propagate as thrown */
+  private[lucene] def ensureLocal(files: Seq[(String, FileEntry)]): Unit =
+    ensureOpen()
+    mirror.getOrElse(throw new IllegalStateException(s"${index.name} is not in mirror mode")).ensureLocal(files)
+
+  /** Mirror mode: keeps the local copies of `ids` from removal until the returned function is called; remote mode: a
+    * no-op
+    */
+  private[lucene] def holdLocal(ids: Set[UUID]): () => Unit =
+    mirror.fold(() => ())(_.hold(ids))
 
   /** Tests: the local mirror, in mirror mode */
   private[lucene] def localMirror: Option[LocalMirror] = mirror
