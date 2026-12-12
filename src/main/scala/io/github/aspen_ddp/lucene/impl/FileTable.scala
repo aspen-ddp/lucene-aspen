@@ -23,6 +23,10 @@ import scala.jdk.CollectionConverters.*
 final class FileTable(index: AspenIndex, options: DirectoryOptions)(using ExecutionContext):
   private val client = index.client
 
+  private val lookupsMade = new java.util.concurrent.atomic.AtomicLong
+  /** Calls of `lookup` so far: lets tests count a directory's name lookups */
+  private[lucene] def lookups: Long = lookupsMade.get
+
   private def tree(key: Key, reader: ObjectReader): TieredKeyValueList =
     index.tree(key, Some(reader))
 
@@ -141,6 +145,7 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
     tree(Keys.ChunksTree, reader).get(Keys.chunkKey(fileId, index)).map(_.map(vs => DataObjectPointer(vs.value.bytes)))
 
   def lookup(name: String, reader: ObjectReader): Future[Option[FileEntry]] =
+    lookupsMade.incrementAndGet()
     tree(Keys.FilesTree, reader).get(Keys.fileKey(name)).map(_.map(entryOf))
 
   /** The pointers of chunks `0 until entry.chunkCount` of the file, in chunk order. Chunks a writer added after `entry`
@@ -211,10 +216,10 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
                   if isMoved(s2, d2) then Future.unit
                   else Future.failed(StopRetrying(new FileAlreadyExistsException(dest)))
 
-  /** Removes the entry `name` and queues it in the pending tree, in phase `Pending`, for reclamation. Fails
-    * `NoSuchFileException` if there is none
+  /** Removes the entry `name` and queues it in the pending tree, in phase `Pending`, for reclamation; returns the file
+    * id it removed. Fails `NoSuchFileException` if there is none
     */
-  def delete(name: String, fence: Option[FenceHolder]): Future[Unit] =
+  def delete(name: String, fence: Option[FenceHolder]): Future[UUID] =
     val key = Keys.fileKey(name)
     val settled = settledReader()
     // The timestamp only orders reclamation; chosen once so that a retry finds its own pending entry by key
@@ -224,20 +229,21 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
 
     // An attempt of unknown outcome committed if its pending entry is there, or if the reclaimer has since freed the
     // file: its readers object is gone, which only the reclaim of a deleted file (or a forced index delete) does
-    def queued(): Future[Boolean] =
+    // Returns the file id of the entry it removed
+    def queued(): Future[Option[UUID]] =
       val pending = tree(Keys.PendingTree, settled)
       Future.sequence(sent.values.asScala.toList.map: e =>
         pending.get(Keys.pendingKey(deletedAt, e.fileId)).flatMap:
-          case Some(_) => Future.successful(true)
-          case None => Reclaimer.refcountOf(e.readers, settled).map(_.isEmpty)
-      ).map(_.exists(identity))
+          case Some(_) => Future.successful(Some(e.fileId))
+          case None => Reclaimer.refcountOf(e.readers, settled).map(r => Option.when(r.isEmpty)(e.fileId))
+      ).map(_.flatten.headOption)
 
     retrying: _ =>
       tree(Keys.FilesTree, settled).get(key).flatMap:
         case None =>
           queued().flatMap:
-            case true => Future.unit
-            case false => Future.failed(new NoSuchFileException(name))
+            case Some(id) => Future.successful(id)
+            case None => Future.failed(new NoSuchFileException(name))
         case Some(vs) =>
           val entry = entryOf(vs)
           sent.put(entry.fileId, entry)
@@ -249,4 +255,4 @@ final class FileTable(index: AspenIndex, options: DirectoryOptions)(using Execut
                 List(TKVLInsert(Keys.pendingKey(deletedAt, entry.fileId),
                   Value(PendingEntry(entry, ReclaimPhase.Pending).toArray), requireDoesNotExist = true)), Nil)
               _ <- tree(Keys.FilesTree, timed).prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
-            yield ())
+            yield ()).map(_ => entry.fileId)

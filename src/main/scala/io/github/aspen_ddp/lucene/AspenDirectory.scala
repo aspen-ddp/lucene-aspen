@@ -23,6 +23,8 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   private val leases = new LeaseManager(index, options)
   private val table = new FileTable(index, options)
+  /** Tests: name lookups this directory has made */
+  private[lucene] def lookups: Long = table.lookups
   /** The local mirror in mirror mode; `None` in remote mode */
   private val mirror = options.mirror.map(m => new LocalMirror(index, table, leases, options, m))
   private val closed = new AtomicBoolean(false)
@@ -73,13 +75,8 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   override def deleteFile(name: String): Unit =
     ensureOpen()
-    mirror match
-      case None => await(table.delete(name, fence), s"deleting $name", 2)
-      case Some(m) =>
-        val id = await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)), s"looking up $name")
-          .map(_.fileId)
-        await(table.delete(name, fence), s"deleting $name", 2)
-        id.foreach(m.fileDeleted)
+    val id = await(table.delete(name, fence), s"deleting $name", 2)
+    mirror.foreach(_.fileDeleted(id))
 
   override def fileLength(name: String): Long =
     ensureOpen()
@@ -114,8 +111,11 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
 
   override def openInput(name: String, context: IOContext): IndexInput =
     ensureOpen()
-    mirror.flatMap(_.openInput(name, context, locked))
-      .getOrElse(AspenIndexInput.open(name, index, table, leases, options, context))
+    mirror match
+      case None => AspenIndexInput.open(name, index, table, leases, options, context)
+      case Some(m) => m.openInput(name, context, locked) match
+        case Right(local) => local
+        case Left(entry) => AspenIndexInput.openEntry(name, entry, index, table, leases, options, context)
 
   /** Fails `LockObtainFailedException` at once if this directory holds the lock already. Otherwise it may take over a
     * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`)

@@ -140,7 +140,7 @@ class FileTableSuite extends LuceneAspenSuite:
       index <- newIndex()
       t = table(index)
       a <- t.create("a", None)
-      _ <- t.delete("a", None)
+      deletedId <- t.delete("a", None)
       gone <- t.lookup("a", client)
       pend = scala.collection.mutable.ArrayBuffer.empty[PendingEntry]
       _ <- index.pending.foreach: (_, _, vs) =>
@@ -148,6 +148,7 @@ class FileTableSuite extends LuceneAspenSuite:
         Future.unit
       none <- t.delete("a", None).failed
     yield
+      deletedId should be (a.fileId)
       gone should be (None)
       pend.toList should be (List(PendingEntry(a, ReclaimPhase.Pending)))
       none.isInstanceOf[NoSuchFileException] should be (true)
@@ -223,13 +224,14 @@ class FileTableSuite extends LuceneAspenSuite:
       moved <- t.lookup("b", client)
       _ <- reportedUnknown()(t.complete("b", a.fileId, 0, None))
       completed <- t.lookup("b", client)
-      _ <- reportedUnknown()(t.delete("b", None))
+      deletedId <- reportedUnknown()(t.delete("b", None))
       deleted <- t.lookup("b", client)
     yield
       net.pendingUnknownCommits should be (0)
       found should be (Some(a))
       moved should be (Some(a))
       completed.map(_.state) should be (Some(FileState.Complete))
+      deletedId should be (a.fileId)
       deleted should be (None)
 
   atest("a delete reported unknown succeeds even if the file was reclaimed before its retry"):
@@ -242,10 +244,11 @@ class FileTableSuite extends LuceneAspenSuite:
       reclaimer = new Reclaimer(index, h, opts)
       a <- t.create("a", None)
       _ <- t.complete("a", a.fileId, 0, None)
-      _ <- reportedUnknown(() => reclaimer.runOnce().map(r => assert(r.filesFreed == 1)))(t.delete("a", None))
+      deletedId <- reportedUnknown(() => reclaimer.runOnce().map(r => assert(r.filesFreed == 1)))(t.delete("a", None))
       gone <- t.lookup("a", client)
       _ <- lm.stop()
     yield
       net.pendingUnknownCommits should be (0)
+      deletedId should be (a.fileId)
       gone should be (None)
 

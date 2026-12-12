@@ -244,11 +244,14 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             val out = r.createOutput("remote.bin", IOContext.DEFAULT)
             out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
             out.close()
+            val before = d.lookups
             val in = d.openInput("remote.bin", IOContext.DEFAULT)
             try
               in shouldBe an [AspenIndexInput]
               in.readByte() should be (1.toByte)
             finally in.close()
+            // The mirror's lookup is the remote open's too
+            d.lookups - before should be (1)
 
   atest("restart downloads only missing files"):
     newIndex().flatMap: index =>
@@ -545,7 +548,10 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
           val in = d.openInput("open.bin", IOContext.DEFAULT)
           try
             in shouldBe a [LocalIndexInput]
+            val before = d.lookups
             d.deleteFile("closed.bin")
+            // The delete itself names the file id it removed
+            d.lookups should be (before)
             mirrorOf(d).store.isLocal(closedId) should be (false)
             d.deleteFile("open.bin")
             mirrorOf(d).store.isLocal(openId) should be (true)

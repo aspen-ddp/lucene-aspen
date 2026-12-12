@@ -325,18 +325,19 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
           (name, t, l))
       next.foreach((n, t, l) => runTarget(n, t, l))
 
-  /** A local input for `name`, or `None` to read it remotely. Not `locked`: a name of the shown commit opens its local
-    * file with no Aspen access. Otherwise the name is looked up; it opens locally if its file id is local
+  /** A local input for `name` (`Right`), or the entry to read it remotely by (`Left`). Not `locked`: a name of the
+    * shown commit opens its local file with no Aspen access. Otherwise the name is looked up; it opens locally if its
+    * file id is local. A name with no entry is `NoSuchFileException`
     */
-  def openInput(name: String, context: IOContext, locked: Boolean): Option[IndexInput] =
+  def openInput(name: String, context: IOContext, locked: Boolean): Either[FileEntry, IndexInput] =
     val fromShown =
       if locked then None
       else shownCommit.flatMap(_.files.get(name)).flatMap(id => openLocal(name, id, context))
-    fromShown.orElse:
+    fromShown.map(Right(_)).getOrElse:
       val entry = Blocking.await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)),
         options.ioTimeout, s"looking up ${index.name}/$name").getOrElse(throw new NoSuchFileException(name))
-      if store.isLocal(entry.fileId) then openLocal(name, entry.fileId, context)
-      else None
+      val local = if store.isLocal(entry.fileId) then openLocal(name, entry.fileId, context) else None
+      local.toRight(entry)
 
   /** None if the local file is gone (removed meanwhile) or cannot be opened: the caller falls back, in the end to a
     * remote read. A local failure is logged, never thrown

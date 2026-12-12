@@ -192,10 +192,17 @@ object AspenIndexInput extends Logging:
   def open(name: String, index: AspenIndex, table: FileTable, leases: LeaseManager, options: DirectoryOptions,
            context: IOContext, afterLookup: () => Unit = () => ())(using ExecutionContext): AspenIndexInput =
     val reader = index.client.withReadTimeout(options.ioTimeout)
+    val entry = Blocking.await(table.lookup(name, reader), options.ioTimeout * 2, s"opening ${index.name}/$name")
+      .getOrElse(throw new NoSuchFileException(name))
+    afterLookup()
+    openEntry(name, entry, index, table, leases, options, context)
+
+  /** `open` of `name` given its `entry`, as just looked up */
+  def openEntry(name: String, entry: FileEntry, index: AspenIndex, table: FileTable, leases: LeaseManager,
+                options: DirectoryOptions, context: IOContext)(using ExecutionContext): AspenIndexInput =
+    val reader = index.client.withReadTimeout(options.ioTimeout)
     val timeout = options.ioTimeout * 2
     val what = s"opening ${index.name}/$name"
-    val entry = Blocking.await(table.lookup(name, reader), timeout, what).getOrElse(throw new NoSuchFileException(name))
-    afterLookup()
     val registration =
       try Blocking.await(leases.register(entry), timeout, what)
       catch
