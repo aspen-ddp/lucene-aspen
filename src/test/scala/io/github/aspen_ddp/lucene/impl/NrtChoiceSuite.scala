@@ -42,3 +42,8 @@ class NrtChoiceSuite extends AnyFunSuite with Matchers:
 
   test("with neither commit nor checkpoint nothing is shown"):
     NrtChoice.choose(None, -1, None, none) should be (None)
+
+  test("a checkpoint built on a commit older than the one shown never wins, even if the listing is stale"):
+    // An unsettled listing may briefly report an older newest commit; the reader must not move backwards
+    NrtChoice.choose(Some(Commit(7)), 6, Some(CheckpointMeta(1, 2, 6)), none) should be (None)
+    NrtChoice.choose(Some(Commit(7)), 7, Some(CheckpointMeta(1, 2, 7)), none) should be (Some(Checkpoint(1, 2, 7)))

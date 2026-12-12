@@ -162,6 +162,29 @@ class NrtPublisherSuite extends LuceneAspenSuite:
           mergedAway.foreach(n => intercept[NoSuchFileException](dir.lookupEntries(Seq(n))))
     yield succeed
 
+  atest("a point whose publish failed after its record committed stays held until a later publish commits"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          (0 until 5).foreach(i => writer.addDocument(doc(s"a$i")))
+          // The record commits, then the publish fails: its outcome is unknown to the publisher
+          dir.afterCheckpointPublished = () => throw new java.io.IOException("injected after the record committed")
+          intercept[java.io.IOException](publisher.publish())
+          dir.afterCheckpointPublished = () => ()
+          val p = record(dir).files.map(_._1)
+          p should not be empty
+          (0 until 5).foreach(i => writer.addDocument(doc(s"b$i")))
+          writer.forceMerge(1)
+          // The record readers see is the failed publish's: its files must survive the merge
+          dir.lookupEntries(p).keySet should be (p.toSet)
+          publisher.publish()
+          val now = record(dir).files.map(_._1).toSet
+          val mergedAway = p.filterNot(now.contains)
+          mergedAway should not be empty
+          mergedAway.foreach(n => intercept[NoSuchFileException](dir.lookupEntries(Seq(n))))
+    yield succeed
+
   atest("a fenced writer's publish fails WriterFenced"):
     for
       index <- newIndex()

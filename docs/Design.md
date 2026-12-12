@@ -280,21 +280,28 @@ small fenced transaction.
   is shown, blocking until it commits. Calls run one at a time; a caller arriving while one runs waits, then publishes
   the newest point. An unchanged point publishes nothing. There is no timer: the application's refresh cadence (or an
   adapter's refresh hook) bounds the publish rate, as it bounds `SearcherManager` refreshes. A failure, `WriterFenced`
-  included, is thrown to the caller. A commit needs no publish: readers see commits directly.
+  included, is thrown to the caller. A commit needs no publish: readers see commits directly. The `IndexWriter` must
+  write straight to the `AspenDirectory`: a wrapper that keeps files out of Aspen (`NRTCachingDirectory`, say) makes
+  publishing fail loudly (`NoSuchFileException` or `IOException` when an entry is looked up), as readers elsewhere
+  could not open those files.
 - **The publisher's hold.** Before writing a point's record the publisher takes `IndexWriter.incRefDeleter` on it, and
-  it releases the previously published point only once the newer record has committed (a failed publish releases the
-  new one instead). So the latest published checkpoint's files are never deleted while its writer lives, even if the
-  application stops publishing while merges continue (as Lucene's replicator `PrimaryNode` holds its current point);
-  files superseded since the last publish wait for the next one. Closing the publisher releases its hold; if the
+  it releases the previously published point only once the newer record has committed. A publish that fails while
+  writing the record may still have committed it (the outcome is unknown), so its point stays held too, until a later
+  record commits or the publisher closes; a failure before the record is written releases the new point at once. So
+  the latest published checkpoint's files are never deleted while its writer lives, even if the application stops
+  publishing while merges continue (as Lucene's replicator `PrimaryNode` holds its current point); files superseded
+  since the last publish wait for the next one. Closing the publisher releases its hold; if the
   writer crashes the hold vanishes with it. Older checkpoints' files, which readers may still be switching to, are
   kept by the reclaim grace (Deletion), not by the writer.
 - **Reader manager.** `AspenNrtReaderManager(directory, executor = None)` is a `ReferenceManager[DirectoryReader]`
   that applications refresh as they refresh a `SearcherManager`. A refresh reads the generation of the newest
-  `segments_N` in the file table and the checkpoint record (the `nrt` pointer is cached once found, so one object read
-  per refresh), and chooses (`NrtChoice`):
+  `segments_N` in the file table (listing the table: O(files) per refresh, as `DirectoryReader`'s `listAll` is) and
+  the checkpoint record (the `nrt` pointer is cached once found, so one object read per refresh), and chooses
+  (`NrtChoice`):
   - The checkpoint wins iff its base generation is at least the newest commit's generation (an index with no commit
-    counts as -1, so a writer that never committed, base 0, wins), it is not *skipped* (below), and it is newer than a
-    checkpoint shown; checkpoints are ordered by `(epoch, version)`.
+    counts as -1, so a writer that never committed, base 0, wins) and at least the generation of a commit shown (an
+    unsettled listing can briefly report an older newest commit, which must not move the reader backwards), it is not
+    *skipped* (below), and it is newer than a checkpoint shown; checkpoints are ordered by `(epoch, version)`.
   - Otherwise the newest commit wins if it is newer than what is shown: than a commit shown, or than the base of a
     checkpoint shown, which holds everything its base commit holds. Else the current reader stays.
 
@@ -402,7 +409,8 @@ filesPinned, leasesRemoved, filesFailed)`) walks whole trees with settled reads 
 so a large tree does not run out of time:
 
 1. Reads every lease (settled) and deletes each one expired at the time taken before the read, at the revision read;
-   a lease renewed meanwhile is kept. Leases are removed before registrations are judged, so a slow instance whose
+   a lease renewed meanwhile is kept (a renewal between the read and the delete fails the delete `KeyNotAtRevision`,
+   and the lease is read again). Leases are removed before registrations are judged, so a slow instance whose
    registrations are removed always finds its lease gone, bumps its generation and reports `LeaseLost` rather than a
    bare error. (The spec ordered this last; doing it first changes nothing else.)
 2. Re-reads the leases, then takes each pending entry, oldest first, except that a `Pending` entry deleted less than
@@ -622,7 +630,9 @@ objects those name would not be freed.
 ## Open work
 
 - Cancelling a mirror NRT reader's checkpoint download once a newer checkpoint supersedes it, and prewarming a newly
-  visible commit's or checkpoint's segments before readers switch to it.
+  visible commit's or checkpoint's segments before readers switch to it. Today a mirror NRT download shares the mirror
+  target's cancellation: a newer commit cancels its files not yet begun, so under frequent commits a refresh can see
+  `Cancelled` and keep its reader (files already local are kept, so progress accumulates across refreshes).
 - A size limit or partial local cache for mirror mode, and an on-disk tier for remote mode.
 - Solr `DirectoryFactory` / OpenSearch store plugin adapters.
 - Off-heap block cache.

@@ -3,7 +3,8 @@
 lucene-aspen stores [Apache Lucene](https://lucene.apache.org) indexes in [Aspen](https://github.com/aspen-ddp/aspen),
 a distributed transactional object store. It is a Scala 3 library for Lucene 10.x. An index lives in Aspen rather than
 on a local disk: one writer, on any host, and any number of readers on any hosts, which see each commit when they
-reopen, or each refresh of the writer with near-real-time readers. The index is as durable as the Aspen pools it is stored in, and a writer can move to another host.
+reopen, or each refresh of the writer with near-real-time readers. The index is as durable as the Aspen pools it is
+stored in, and a writer can move to another host.
 
 [The design document](docs/Design.md) explains how it works and what it suits and does not suit.
 

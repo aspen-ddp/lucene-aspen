@@ -184,6 +184,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   /** Tests: runs before each lock's release, so a test can make the release fail */
   @volatile private[lucene] var beforeLockRelease: () => Unit = () => ()
 
+  /** Tests: runs once a checkpoint record has committed, so a test can make a publish of unknown outcome */
+  @volatile private[lucene] var afterCheckpointPublished: () => Unit = () => ()
+
   private lazy val checkpoints = new Checkpoints(index, table, options)
 
   /** Publishes `record` as the index's NRT checkpoint, under the held `write.lock`. `IllegalStateException` if it is
@@ -196,6 +199,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
       throw new IllegalArgumentException(
         s"The checkpoint's epoch ${record.epoch} is not the held fence's ${holder.epoch} in ${index.name}")
     await(checkpoints.publish(record, holder), "publishing the NRT checkpoint", 3)
+    afterCheckpointPublished()
 
   /** The epoch of the held `write.lock`'s fence; `IllegalStateException` if it is not held */
   private[lucene] def writerEpoch: Long = heldFence().epoch

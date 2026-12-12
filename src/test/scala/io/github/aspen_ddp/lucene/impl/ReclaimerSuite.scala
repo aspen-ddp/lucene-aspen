@@ -246,6 +246,21 @@ class ReclaimerSuite extends LuceneAspenSuite:
       readersGone should be (true)
       leases.keySet should be (Set(s.writer.instanceId))
 
+  atest("a lease renewed between the pass's read and its removal is kept and the pass succeeds"):
+    for
+      s <- setup()
+      reader <- started(s.index, opts)
+      _ = reader.pauseRenewal()
+      _ <- blockingly(Thread.sleep(1500))
+      // The pass has read the lease as expired; the renewal lands before its delete at the revision read
+      report <- s.reclaimer.runOnce(Int.MaxValue, beforeLeaseRemoval = () => reader.renewNow())
+      leases <- LeaseManager.readAll(s.index, client)
+      _ <- reader.stop()
+      _ <- s.stop()
+    yield
+      report should be (ReclaimReport(filesFreed = 0, filesPinned = 0, leasesRemoved = 0))
+      leases.keySet should be (Set(s.writer.instanceId, reader.instanceId))
+
   atest("a replayed registration below the open floor does not pin"):
     for
       s <- setup()

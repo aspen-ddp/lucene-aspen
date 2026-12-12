@@ -18,15 +18,21 @@ import scala.jdk.CollectionConverters.*
   * reader is shown, so the reader shown is always the last point published.
   *
   * The files of the last published point are held with `incRefDeleter` until a newer point's record has committed, so
-  * the latest checkpoint's files outlive merges while the writer lives. Refreshes run one at a time; one whose point is
-  * unchanged publishes nothing. A failure, `WriterFenced` included, is thrown to the caller. `directory` is the one
-  * `writer` writes to, holding `write.lock`. Nothing depends on close: if the writer crashes its holds vanish with it
+  * the latest checkpoint's files outlive merges while the writer lives. A point whose publish failed may still have
+  * been published (the outcome is unknown), so it stays held as well until a later record commits. Refreshes run one
+  * at a time; one whose point is unchanged publishes nothing. A failure, `WriterFenced` included, is thrown to the
+  * caller. `directory` is the one `writer` writes to, holding `write.lock`. Nothing depends on close: if the writer
+  * crashes its holds vanish with it
   */
 final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
   extends ReferenceManager[DirectoryReader] with Logging:
 
   /** The point of the last published record, held in the writer's deleter; `None` once closed */
   private var held: Option[SegmentInfos] = None
+  /** The points whose publish failed since `held` was published: each may be the record readers see, so each is held
+    * in the writer's deleter until a later record commits; empty once closed
+    */
+  private var possiblyPublished: List[SegmentInfos] = Nil
   private var closed = false
 
   locally:
@@ -57,12 +63,13 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
 
   override protected def getRefCount(reference: DirectoryReader): Int = reference.getRefCount
 
-  /** Releases the held point, best effort: a closed writer has released it already */
+  /** Releases the held points, best effort: a closed writer has released them already */
   override protected def afterClose(): Unit =
     val release = synchronized:
       closed = true
-      val h = held
+      val h = held.toList ++ possiblyPublished
       held = None
+      possiblyPublished = Nil
       h
     release.foreach(releaseQuietly)
 
@@ -70,23 +77,36 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
     case r: StandardDirectoryReader => r.getSegmentInfos
     case other => throw new IllegalStateException(s"An NRT reader of the writer is a ${other.getClass.getName}")
 
-  /** Holds `infos`, writes its record, then releases the previously held point. Callers run one at a time (the
+  /** Holds `infos`, writes its record, then releases the previously held points. Callers run one at a time (the
     * constructor, then refreshes under the manager's refresh lock)
     */
   private def publishPoint(infos: SegmentInfos): Unit =
     writer.incRefDeleter(infos)
-    try directory.publishCheckpoint(recordOf(infos))
+    val record =
+      try recordOf(infos)
+      catch
+        case e: Throwable =>
+          try writer.decRefDeleter(infos)
+          catch case e2: Throwable => e.addSuppressed(e2)
+          throw e
+    try directory.publishCheckpoint(record)
     catch
       case e: Throwable =>
-        try writer.decRefDeleter(infos)
-        catch case e2: Throwable => e.addSuppressed(e2)
+        // The record may have committed: its point stays held until a later record commits, or the close
+        val release = synchronized:
+          if closed then Some(infos)
+          else
+            possiblyPublished = infos :: possiblyPublished
+            None
+        release.foreach(releaseQuietly)
         throw e
-    // A close while the record was being written has released the held point; this one is then released as well
+    // A close while the record was being written has released the held points; this one is then released as well
     val release = synchronized:
-      if closed then Some(infos)
+      if closed then List(infos)
       else
-        val previous = held
+        val previous = held.toList ++ possiblyPublished
         held = Some(infos)
+        possiblyPublished = Nil
         previous
     release.foreach(releaseQuietly)
 

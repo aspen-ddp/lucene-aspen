@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.{InvalidObject, KeyValueObjectState, ObjectReader, StopRetrying, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{ByteArrayKeyOrdering, DataObjectPointer, Delete, Key, ObjectPointer, ObjectRefcount, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
@@ -107,16 +107,17 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
     */
   def runOnce(): Future[ReclaimReport] = runOnce(Int.MaxValue)
 
-  /** `afterLeases` runs once the pass has read the leases it judges registrations by, `afterFiles` once every file was
-    * taken: tests change the leases there
+  /** `beforeLeaseRemoval` runs between reading an expired lease and deleting it, `afterLeases` once the pass has read
+    * the leases it judges registrations by, `afterFiles` once every file was taken: tests change the leases there
     */
   private[impl] def runOnce(batchLimit: Int, afterLeases: () => Future[Unit] = () => Future.unit,
-                            afterFiles: () => Future[Unit] = () => Future.unit): Future[ReclaimReport] =
+                            afterFiles: () => Future[Unit] = () => Future.unit,
+                            beforeLeaseRemoval: () => Future[Unit] = () => Future.unit): Future[ReclaimReport] =
     // Taken before the leases are read, so a lease judged expired was expired when it was read
     val now = HLCTimestamp.now
     for
       all <- LeaseManager.readAll(index, walking)
-      removed <- removeExpired(all, now)
+      removed <- removeExpired(all, now, beforeLeaseRemoval)
       leases <- LeaseManager.readAll(index, walking)
       _ <- afterLeases()
       entries <- pendingEntries(now)
@@ -172,25 +173,36 @@ final class Reclaimer(index: AspenIndex, fence: FenceHolder, options: DirectoryO
   /** Deletes each lease expired at `now`, at the revision read. Returns how many this call removed. A lease renewed
     * meanwhile is kept. Any other failure fails the pass: registrations are judged against the leases left
     */
-  private def removeExpired(all: Map[UUID, LeaseState], now: HLCTimestamp): Future[Int] =
+  private def removeExpired(all: Map[UUID, LeaseState], now: HLCTimestamp,
+                            beforeRemoval: () => Future[Unit]): Future[Int] =
     val expired = all.values.filter(l => LeaseManager.isExpired(l, now)).toList
     expired.foldLeft(Future.successful(0)): (acc, l) =>
-      acc.flatMap(n => removeLease(l.instanceId, now).map(r => if r then n + 1 else n))
+      acc.flatMap(n => removeLease(l.instanceId, now, beforeRemoval).map(r => if r then n + 1 else n))
 
-  private def removeLease(id: UUID, now: HLCTimestamp): Future[Boolean] =
+  /** Deletes the lease `id` at the revision read if it is expired at `now`. A renewal between the read and the delete
+    * makes the delete fail `KeyNotAtRevision`; the next attempt reads again and finds it renewed (kept) or gone
+    */
+  private def removeLease(id: UUID, now: HLCTimestamp, beforeRemoval: () => Future[Unit]): Future[Boolean] =
     val key = Keys.leaseKey(id)
     val sent = new AtomicBoolean(false)
-    retrying: _ =>
+    LeaseManager.retryingUntil(client, options.ioTimeout.fromNow, s"after ${options.ioTimeout}",
+      _.isInstanceOf[KeyNotAtRevision]): _ =>
       tree(Keys.LeasesTree, settled()).get(key).flatMap:
         case None => Future.successful(sent.get) // gone: by this call's attempt of unknown outcome, or by the owner's stop
         case Some(vs) if !LeaseManager.isExpired(LeaseState.fromArray(vs.value.bytes), now) =>
           Future.successful(false) // renewed since it was read
         case Some(vs) =>
-          sent.set(true)
-          fenced: tx =>
-            given Transaction = tx
-            writes(Keys.LeasesTree).prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
-          .map(_ => true)
+          beforeRemoval().flatMap: _ =>
+            sent.set(true)
+            fenced: tx =>
+              given Transaction = tx
+              writes(Keys.LeasesTree).prepareUpdates(Nil, Nil, deletesAtRevision = List(key -> vs.revision))
+            .map(_ => true)
+            .recoverWith:
+              case e: KeyNotAtRevision =>
+                // Certainly not committed; the key was seen just now, so no earlier attempt removed it either
+                sent.set(false)
+                Future.failed(e)
 
   /** The leases to judge `state`'s registrations by. A key of an instance missing from the snapshot may be a new
     * instance's: the leases are read again, after `state` was read, so its lease (inserted before it registers) shows

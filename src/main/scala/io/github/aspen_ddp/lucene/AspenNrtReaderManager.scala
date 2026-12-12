@@ -4,7 +4,8 @@ import io.github.aspen_ddp.lucene.impl.{CheckpointMeta, CheckpointView, FileEntr
 import org.apache.lucene.index.{CorruptSegmentInfoException, DirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
   SegmentReader, StandardDirectoryReader}
 import org.apache.lucene.search.ReferenceManager
-import org.apache.lucene.store.{BufferedChecksumIndexInput, ByteBuffersDataInput, ByteBuffersIndexInput}
+import org.apache.lucene.store.{AlreadyClosedException, BufferedChecksumIndexInput, ByteBuffersDataInput,
+  ByteBuffersIndexInput}
 import org.apache.lucene.util.IOUtils
 import scribe.Logging
 
@@ -184,7 +185,8 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
           throw e
 
   /** Mirror mode: makes `record`'s files local; the failure if the download failed but for a gone file (`Cancelled`,
-    * say), which the next refresh tries again. A gone file is thrown, so the checkpoint is skipped
+    * say), which the next refresh tries again. A gone file is thrown, so the checkpoint is skipped; so is
+    * `AlreadyClosedException`, so a refresh racing the directory's close fails as Lucene expects
     */
   private def downloadFailure(record: NrtCheckpoint): Option[Throwable] =
     try
@@ -192,6 +194,7 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
       None
     catch
       case e: IOException if isGone(e) => throw e
+      case e: AlreadyClosedException => throw e
       case NonFatal(e) => Some(e)
 
   /** Opens `record`'s point through its epoch's view, which resolves its names to the entries it records. The record's
