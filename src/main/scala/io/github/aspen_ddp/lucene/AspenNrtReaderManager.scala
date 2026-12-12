@@ -1,10 +1,11 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{CheckpointMeta, CheckpointView, NrtCheckpoint, NrtChoice, Shown}
+import io.github.aspen_ddp.lucene.impl.{CheckpointMeta, CheckpointView, FileEntry, NrtCheckpoint, NrtChoice, Shown}
 import org.apache.lucene.index.{CorruptSegmentInfoException, DirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
   SegmentReader, StandardDirectoryReader}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{BufferedChecksumIndexInput, ByteBuffersDataInput, ByteBuffersIndexInput}
+import org.apache.lucene.util.IOUtils
 import scribe.Logging
 
 import java.io.{FileNotFoundException, IOException}
@@ -18,8 +19,8 @@ import scala.jdk.CollectionConverters.*
   * newest commit and its NRT checkpoint (published by an `AspenNrtPublisher`), so it sees uncommitted documents.
   *
   * A refresh reads the newest commit's generation and the checkpoint record, chooses with `NrtChoice`, and opens the
-  * winner reusing the current reader's unchanged segment readers. A checkpoint is opened through a `CheckpointView`, so
-  * its files are read by the entries the record names. A checkpoint one of whose files is gone is skipped for good
+  * winner reusing the current reader's unchanged segment readers. A checkpoint is opened through its writer epoch's
+  * `CheckpointView`, so its files are read by the entries the record names. A checkpoint one of whose files is gone is skipped for good
   * and the refresh starts again, which then shows a newer checkpoint or the newest commit; a second gone file in one
   * refresh keeps the current reader, and the next refresh retries. The constructor fails if nothing can be opened:
   * `IndexNotFoundException` with neither a commit nor a usable checkpoint. Other failures propagate.
@@ -38,6 +39,12 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
     */
   private val skipped = mutable.LinkedHashSet.empty[(Long, Long)]
   private var skips = 0
+
+  /** The view of each writer epoch whose checkpoint files are held; dropped once it holds none. Guarded by `this` */
+  private val views = mutable.HashMap.empty[Long, CheckpointView]
+
+  /** Tests: how many writer epochs have a view holding files */
+  private[lucene] def heldViews: Int = synchronized(views.size)
 
   /** Tests: how many checkpoints were skipped */
   private[lucene] def skippedCount: Int = synchronized(skips)
@@ -97,26 +104,62 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
       IndexFileNames.fileNameFromGeneration(IndexFileNames.SEGMENTS, "", generation))
     StandardDirectoryReader.open(directory, infos, reusable(old, infos), null, executor.orNull)
 
-  /** Opens `record`'s point through a view resolving its names to the entries it records */
+  /** Opens `record`'s point through its epoch's view, which resolves its names to the entries it records. The record's
+    * names are held while it opens; then each new segment reader holds its own files until it is closed
+    */
   private def openCheckpoint(record: NrtCheckpoint, old: Option[DirectoryReader]): DirectoryReader =
-    val view = new CheckpointView(directory, record.files.toMap)
-    val bytes = new ByteBuffersDataInput(java.util.List.of(ByteBuffer.wrap(record.segmentInfos)))
-    val input = new BufferedChecksumIndexInput(new ByteBuffersIndexInput(bytes, s"NRT checkpoint of $directory"))
-    // The header's suffix is the point's own generation, not its base commit's
-    val infos = SegmentInfos.readCommit(view, input, record.generation)
-    StandardDirectoryReader.open(view, infos, reusable(old, infos), null, executor.orNull)
+    val view = holdFiles(record.epoch, record.files)
+    try
+      val bytes = new ByteBuffersDataInput(java.util.List.of(ByteBuffer.wrap(record.segmentInfos)))
+      val input = new BufferedChecksumIndexInput(new ByteBuffersIndexInput(bytes, s"NRT checkpoint of $directory"))
+      // The header's suffix is the point's own generation, not its base commit's
+      val infos = SegmentInfos.readCommit(view, input, record.generation)
+      val reused = reusable(old, infos)
+      val reader = StandardDirectoryReader.open(view, infos, reused, null, executor.orNull)
+      val before = Option(reused).map(_.asScala.toVector).getOrElse(Vector.empty)
+      val entries = record.files.toMap
+      try
+        reader.leaves().asScala.map(_.reader()).foreach:
+          case sr: SegmentReader if sr.getSegmentInfo.info.dir.eq(view) && !before.exists(_.eq(sr)) =>
+            val names = sr.getSegmentInfo.files().asScala.toVector
+            holdFiles(record.epoch, names.map(n => n -> entries(n)))
+            sr.getReaderCacheHelper.addClosedListener(_ => releaseFiles(view, names))
+          case _ => ()
+      catch
+        case e: Throwable =>
+          IOUtils.closeWhileHandlingException(reader)
+          throw e
+      reader
+    finally releaseFiles(view, record.files.map(_._1))
 
-  /** The segment readers of `old` that `infos` may reuse: those of a segment of `infos` with the same name and id.
-    * After a takeover a segment name may stand for another segment, which Lucene refuses to reopen
+  /** Holds `files` in the view of `epoch`, making the view if there is none */
+  private def holdFiles(epoch: Long, files: Iterable[(String, FileEntry)]): CheckpointView = synchronized:
+    val view = views.getOrElseUpdate(epoch, new CheckpointView(directory, epoch))
+    view.hold(files)
+    view
+
+  /** Releases `names` in `view`; a view left holding nothing is dropped */
+  private def releaseFiles(view: CheckpointView, names: Iterable[String]): Unit = synchronized:
+    if view.release(names) && views.get(view.epoch).exists(_.eq(view)) then views.remove(view.epoch)
+
+  /** The segment readers of `old` that `infos` may reuse: those of a segment of `infos` with the same name and id
+    * (after a takeover a name may stand for another segment, which Lucene refuses to reopen), and either in the same
+    * `Directory` or with the same deletes and field infos (Lucene reopens a reader with new ones only in its own
+    * `Directory`). Any other segment is opened anew
     */
   private def reusable(old: Option[DirectoryReader], infos: SegmentInfos): java.util.List[LeafReader] =
     old match
       case None => null
       case Some(reader) =>
-        val ids = infos.asList().asScala.map(c => c.info.name -> c.info.getId).toMap
+        val segments = infos.asList().asScala.map(c => c.info.name -> c).toMap
+        def reuses(sr: SegmentReader): Boolean =
+          val was = sr.getSegmentInfo
+          segments.get(sr.getSegmentName).exists: now =>
+            java.util.Arrays.equals(now.info.getId, was.info.getId) &&
+              (was.info.dir.eq(now.info.dir) ||
+                (was.getDelGen == now.getDelGen && was.getFieldInfosGen == now.getFieldInfosGen))
         reader.leaves().asScala.map(_.reader()).collect:
-          case sr: SegmentReader if ids.get(sr.getSegmentName).exists(java.util.Arrays.equals(_, sr.getSegmentInfo.info.getId)) =>
-            sr: LeafReader
+          case sr: SegmentReader if reuses(sr) => sr: LeafReader
         .asJava
 
   /** Whether `e` reports a file that is gone: as thrown, or as the cause of an unreadable `.si` */

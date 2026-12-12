@@ -198,7 +198,7 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
             (before.size, after.size, before.forall((n, k) => after.get(n).exists(_ eq k)))
     yield res should be ((1, 2, true))
 
-  atest("deletions published in a segment the reader shows are seen after a refresh"):
+  atest("a refresh from a commit to a checkpoint with changed deletes succeeds"):
     for
       index <- newIndex()
       res <- blockingly:
@@ -216,3 +216,27 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
             manager.maybeRefresh()
             (before, afterCheckpoint, numDocs(manager))
     yield res should be ((10, (3 until 10).map(i => s"c$i").toSet, 6))
+
+  atest("a refresh between two checkpoints of one epoch reuses a segment whose deletes changed"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index, config().setMergePolicy(NoMergePolicy.INSTANCE)): (_, writer, publisher, rd) =>
+          add(writer, "u", 10)
+          publisher.publish()
+          val manager = new AspenNrtReaderManager(rd)
+          val result =
+            try
+              def core(): (Long, AnyRef) = withReader(manager): r =>
+                val sr = r.leaves().get(0).reader().asInstanceOf[SegmentReader]
+                (sr.getSegmentInfo.getDelGen, sr.getCoreCacheHelper.getKey)
+              val (genBefore, keyBefore) = core()
+              writer.deleteDocuments((0 until 3).map(i => new Term("id", s"u$i"))*)
+              publisher.publish()
+              manager.maybeRefresh()
+              val (genAfter, keyAfter) = core()
+              (genAfter > genBefore, keyAfter eq keyBefore, numDocs(manager), manager.heldViews)
+            finally manager.close()
+          // Closing the manager closes its reader, which releases every name it held
+          (result, manager.heldViews)
+    yield res should be (((true, true, 7, 1), 0))

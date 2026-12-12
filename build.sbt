@@ -26,7 +26,8 @@ lazy val root = (project in file(".")).
     // Forked, so the JVM options below apply. Aspen's logging is silenced in the forked JVM by LuceneAspenSuite
     Test / fork := true,
     Test / testForkedParallel := true,
-    Test / javaOptions ++= quietJvm,
+    // -ea, so Lucene's own assertions check how the library uses it
+    Test / javaOptions ++= "-ea" +: quietJvm,
   )
 
 // JVM options that keep test output clean: Lucene's Vector API, and the JDK's warnings about zstd-jni's native library
