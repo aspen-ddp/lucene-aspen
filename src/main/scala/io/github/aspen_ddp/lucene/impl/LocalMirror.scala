@@ -67,6 +67,11 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   // Which commit is shown and which is downloading. Guarded by `state`; no I/O and no waiting while it is held
   private val state = new Object
+  /** Serializes removing a local file with protecting one (a target's download call, a commit becoming shown by
+    * `listAll`), so a file is never removed between its protection being checked and its removal. Taken before
+    * `state`, never inside it; held only for local file operations, never while waiting on Aspen
+    */
+  private val removal = new Object
   @volatile private var shownCommit: Option[ShownCommit] = None
   /** The target being downloaded */
   private var running: Option[Target] = None
@@ -138,6 +143,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism)
     d.beforeFile = id => beforeFile(id)
     downloaderRef = d
+    val seenBefore = s.localIds()
     var listing = list()
     val dropped = s.dropMismatched(listing.collect {
       case (_, e) if e.state == FileState.Complete => e.fileId -> e.length
@@ -162,27 +168,72 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
               logger.info(s"Mirror of ${index.name}: $name lost a file while it downloaded (${e.getMessage}), retrying")
               failedBefore = Some(name)
               listing = list()
+    // seenBefore was taken before the first listing, so before the last one too
+    sweepQuietly(seenBefore, listing.map(_._2.fileId).toSet)
 
   /** The table's names, sorted. Not `locked`: every `segments_N` but the shown one is hidden, and the shown commit's
     * names are listed even if they are gone from the table. Either way, the newest commit is made shown if it is
     * complete locally, or else downloaded in the background
     */
   def listAll(locked: Boolean): Array[String] =
+    // Taken before the listing: a file completed after the listing began is never swept by this call
+    val seenBefore =
+      try Some(store.localIds())
+      catch
+        case NonFatal(e) =>
+          logger.warn(s"Mirror of ${index.name}: could not list the local files, skipping the sweep: $e")
+          None
     val listing = list()
     advance(listing.toMap)
     val names = listing.map(_._1)
-    if locked then names.sorted.toArray
+    val result =
+      if locked then names.sorted.toArray
+      else
+        val c = shownCommit
+        val visible = names.filter(n => !isSegments(n) || c.exists(_.segmentsName == n))
+        (visible ++ c.toSeq.flatMap(_.files.keys)).distinct.sorted.toArray
+    seenBefore.foreach(seen => sweepQuietly(seen, listing.map(_._2.fileId).toSet))
+    result
+
+  /** The sweep, its failures logged and never thrown */
+  private def sweepQuietly(seenBefore: Set[UUID], listed: Set[UUID]): Unit =
+    try
+      val removed = sweep(seenBefore, listed)
+      if removed.nonEmpty then logger.debug(s"Mirror of ${index.name}: swept ${removed.size} local files")
+    catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: the sweep failed: $e")
+
+  /** Removes the local files the index no longer needs; returns their ids. An id is removed only if it was seen locally
+    * before the listing `listed` began (`seenBefore`), is not in that listing, is not used by the shown commit or the
+    * running target, and no input of this directory has it open. Checked per id at removal time, under `removal`
+    */
+  private[lucene] def sweep(seenBefore: Set[UUID], listed: Set[UUID]): Set[UUID] =
+    if closed.get() then Set.empty
     else
-      val c = shownCommit
-      val visible = names.filter(n => !isSegments(n) || c.exists(_.segmentsName == n))
-      (visible ++ c.toSeq.flatMap(_.files.keys)).distinct.sorted.toArray
+      val candidates = seenBefore -- listed
+      candidates.filter: id =>
+        try removeIfUnused(id)
+        catch
+          case NonFatal(e) =>
+            logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
+            false
+
+  /** Whether the shown commit or the running target uses `id`. Under `state` */
+  private def inUse(id: UUID): Boolean = state.synchronized:
+    shownCommit.exists(_.files.values.exists(_ == id)) || running.exists(_.uses(id))
+
+  /** Removes the local copy of `id` unless it is in use or open; whether it was removed */
+  private def removeIfUnused(id: UUID): Boolean = removal.synchronized:
+    if inUse(id) || opens.containsKey(id) || !store.isLocal(id) then false
+    else
+      store.remove(id)
+      true
 
   private def advance(listing: Map[String, FileEntry]): Unit =
     if !closed.get() then
       newest(listing.keys).filter(_._2 > generationOf(shownCommit)).foreach: (name, generation) =>
         completeLocally(name, generation, listing) match
-          case Some(c) => show(c)
-          case None => want(name, generation, listing)
+          case Some(c) if showIfLocal(c) => ()
+          case _ => want(name, generation, listing)
 
   private def completeLocally(name: String, generation: Long, listing: Map[String, FileEntry]): Option[ShownCommit] =
     try
@@ -194,13 +245,18 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         logger.warn(s"Mirror of ${index.name}: could not check whether $name is local: $e")
         None
 
-  /** Makes `c` shown if it is newer. A running target older than it is cancelled */
-  private def show(c: ShownCommit): Unit =
-    val cancel = state.synchronized:
-      if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
-      if wanted.exists(_._2 <= c.generation) then wanted = None
-      running.filter(_.generation < c.generation)
-    cancel.foreach(_.cancel())
+  /** Makes `c` shown if it is newer, provided all its files are still local: checked under `removal`, so a sweep cannot
+    * remove one in between. A running target older than it is cancelled. False if a file is no longer local
+    */
+  private def showIfLocal(c: ShownCommit): Boolean =
+    val cancel = removal.synchronized:
+      if !c.files.values.forall(store.isLocal) then None
+      else Some(state.synchronized:
+        if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+        if wanted.exists(_._2 <= c.generation) then wanted = None
+        running.filter(_.generation < c.generation))
+    cancel.foreach(_.foreach(_.cancel()))
+    cancel.isDefined
 
   private def want(name: String, generation: Long, listing: Map[String, FileEntry]): Unit =
     val (start, cancel) = state.synchronized:
@@ -222,12 +278,19 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     */
   private final class Target(val generation: Long):
     @volatile private var cancelled = false
+    /** Every file id this target has asked for, during its parse and after: the sweep keeps them */
+    private val files = ConcurrentHashMap.newKeySet[UUID]()
+    def uses(id: UUID): Boolean = files.contains(id)
     def cancel(): Unit =
       cancelled = true
       downloader.cancelPending()
-    /** Makes a download call; if the target was cancelled meanwhile, that call is cancelled too */
-    def call(files: Seq[(String, FileEntry)]): Future[Unit] =
-      val f = downloader.ensureLocal(files)
+    /** Makes a download call; if the target was cancelled meanwhile, that call is cancelled too. The files are
+      * protected from the sweep before the downloader checks which are local, so none is removed after that check
+      */
+    def call(requested: Seq[(String, FileEntry)]): Future[Unit] =
+      removal.synchronized:
+        requested.foreach((_, e) => files.add(e.fileId))
+      val f = downloader.ensureLocal(requested)
       if cancelled then downloader.cancelPending()
       f
 
@@ -272,7 +335,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     * remote read. A local failure is logged, never thrown
     */
   private def openLocal(name: String, id: UUID, context: IOContext): Option[IndexInput] =
-    opens.merge(id, 1, (a, b) => a + b)
+    // Under `removal`: a sweep either sees this count or has removed the file already, and the open below falls back
+    removal.synchronized { opens.merge(id, 1, (a, b) => a + b) }
     try Some(new LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, context), () => release(id)))
     catch
       case _: NoSuchFileException | _: java.io.FileNotFoundException =>
@@ -291,13 +355,12 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     if locked then None
     else shownCommit.flatMap(_.files.get(name)).flatMap(store.length)
 
-  /** After `deleteFile`: removes the local copy unless an input has it open or the shown commit uses it (the sweep
-    * removes those later)
+  /** After `deleteFile`: removes the local copy unless an input has it open or the shown commit or running target uses
+    * it (the sweep removes those later)
     */
   def fileDeleted(id: UUID): Unit =
-    if !opens.containsKey(id) && !shownCommit.exists(_.files.values.exists(_ == id)) then
-      try store.remove(id)
-      catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
+    try removeIfUnused(id)
+    catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
 
   /** Idempotent. Stops starting downloads; files in flight finish on their own */
   def close(): Unit =

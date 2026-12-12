@@ -419,3 +419,125 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
                 finally reader.close()
             finally w.close()
         finally pool.shutdownNow()
+
+  atest("files of a dropped commit are removed once no input has them open"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            commit(w, "b", 3)
+            val d = mirrored(index, root)
+            withDirs(d):
+              val old = mirrorOf(d).shown.get
+              val reader = DirectoryReader.open(d)
+              try
+                w.forceMerge(1)
+                w.commit()
+                eventually:
+                  d.listAll()
+                  generation(d) should be > (old.generation)
+                d.listAll()
+                val dropped = old.files.values.toSet -- mirrorOf(d).shown.get.files.values
+                val held = old.files.collect { case (n, id) if n.endsWith(".cfs") => id }.toSet
+                held should not be (empty)
+                held.foreach(id => mirrorOf(d).store.isLocal(id) should be (true))
+                count(reader, "a") should be (3)
+                reader.close()
+                d.listAll()
+                dropped.foreach(id => mirrorOf(d).store.isLocal(id) should be (false))
+                mirrorOf(d).shown.get.files.values.foreach(id => mirrorOf(d).store.isLocal(id) should be (true))
+                succeed
+              finally reader.close()
+          finally w.close()
+
+  atest("a file completed after the listing began is kept"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val d = mirrored(index, root)
+        withDirs(d):
+          val out = d.createOutput("fresh.bin", IOContext.DEFAULT)
+          out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+          out.close()
+          val id = mirrorOf(d).store.localIds()
+          id should have size (1)
+          mirrorOf(d).sweep(seenBefore = Set.empty, listed = Set.empty) should be (empty)
+          mirrorOf(d).store.isLocal(id.head) should be (true)
+
+  atest("deleteFile removes the local copy unless an input has it open"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val d = mirrored(index, root)
+        withDirs(d):
+          def write(name: String): UUID =
+            val before = mirrorOf(d).store.localIds()
+            val out = d.createOutput(name, IOContext.DEFAULT)
+            out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+            out.close()
+            val added = mirrorOf(d).store.localIds() -- before
+            added should have size (1)
+            added.head
+          val closedId = write("closed.bin")
+          val openId = write("open.bin")
+          val in = d.openInput("open.bin", IOContext.DEFAULT)
+          try
+            in shouldBe a [LocalIndexInput]
+            d.deleteFile("closed.bin")
+            mirrorOf(d).store.isLocal(closedId) should be (false)
+            d.deleteFile("open.bin")
+            mirrorOf(d).store.isLocal(openId) should be (true)
+            d.listAll()
+            mirrorOf(d).store.isLocal(openId) should be (true)
+            in.readByte() should be (1.toByte)
+          finally in.close()
+          d.listAll()
+          mirrorOf(d).store.isLocal(openId) should be (false)
+
+  atest("start removes ids that are not in the table"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          commit(w, "a", 3)
+          w.close()
+          mirrored(index, root).close()
+          val stray = root / index.id.toString / UUID.randomUUID().toString
+          os.write(stray, Array[Byte](1, 2, 3))
+          val d = mirrored(index, root)
+          withDirs(d):
+            os.exists(stray) should be (false)
+            mirrorOf(d).shown.get.files.values.foreach(id => mirrorOf(d).store.isLocal(id) should be (true))
+            val reader = DirectoryReader.open(d)
+            try reader.numDocs should be (3)
+            finally reader.close()
+
+  atest("mirror readers do not pin remote files"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            commit(w, "b", 3)
+            val d = mirrored(index, root)
+            withDirs(d):
+              val reader = DirectoryReader.open(d)
+              try
+                w.forceMerge(1)
+                w.commit()
+                val report = r.reclaimNow()
+                report.filesPinned should be (0)
+                report.filesFreed should be > (0)
+                count(reader, "a") should be (3)
+                count(reader, "b") should be (3)
+              finally reader.close()
+          finally w.close()
