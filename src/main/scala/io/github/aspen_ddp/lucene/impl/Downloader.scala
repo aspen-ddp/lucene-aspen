@@ -22,9 +22,9 @@ import scala.util.{Failure, Success, Try}
 private[impl] final class Cancelled extends IOException("the download was cancelled before it began")
 
 /** Makes Aspen-stored files local. A file is registered in its readers object while it downloads, so the reclaimer
-  * cannot free it mid-download; the registration is released as soon as the bytes are read. Chunks are read whole and
-  * not through the block cache, written in order to a temp, checked against the Lucene footer when there is one, and
-  * then committed to the `LocalStore`
+  * cannot free it mid-download; the registration is released once the bytes are read, verified and committed to the
+  * `LocalStore`, or the download failed. Chunks are read whole and not through the block cache, written in order to a
+  * temp, checked against the Lucene footer when there is one, and then committed
   */
 final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager, store: LocalStore,
                        options: DirectoryOptions, parallelism: Int)(using ExecutionContext) extends Logging:
@@ -118,7 +118,8 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
           Failure(new NoSuchFileException(name, null, "the file was deleted"))
         case other => other
       .flatMap: registration =>
-        val done = readAll(name, entry)
+        // Delegated: a synchronous throw still reaches the unregistration below
+        val done = Future.delegate(readAll(name, entry))
         done.transformWith: result =>
           unregister(name, registration).transform(_ => result)
 

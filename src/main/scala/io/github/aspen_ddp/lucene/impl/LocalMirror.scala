@@ -43,6 +43,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   /** Tests: forwarded to the LocalStore's `beforeTempWrite`, read at every local write */
   @volatile private[lucene] var beforeTempWrite: () => Unit = () => ()
 
+  /** Tests: runs in `listAll` right after the table listing (so before the sweep), given the file ids it lists */
+  @volatile private[lucene] var afterListing: Set[UUID] => Unit = _ => ()
+
   /** Tests: files whose download began; 0 before start */
   private[lucene] def downloadsStarted: Long =
     val d = downloaderRef
@@ -185,6 +188,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
           logger.warn(s"Mirror of ${index.name}: could not list the local files, skipping the sweep: $e")
           None
     val listing = list()
+    val listed = listing.map(_._2.fileId).toSet
+    afterListing(listed)
     advance(listing.toMap)
     val names = listing.map(_._1)
     val result =
@@ -193,7 +198,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         val c = shownCommit
         val visible = names.filter(n => !isSegments(n) || c.exists(_.segmentsName == n))
         (visible ++ c.toSeq.flatMap(_.files.keys)).distinct.sorted.toArray
-    seenBefore.foreach(seen => sweepQuietly(seen, listing.map(_._2.fileId).toSet))
+    seenBefore.foreach(seen => sweepQuietly(seen, listed))
     result
 
   /** The sweep, its failures logged and never thrown */
@@ -285,14 +290,15 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     def cancel(): Unit =
       cancelled = true
       downloader.cancelPending()
-    /** Makes a download call; if the target was cancelled meanwhile, that call is cancelled too. The files are
-      * protected from the sweep before the downloader checks which are local, so none is removed after that check
+    /** Makes a download call; if the target was cancelled or the mirror closed meanwhile, that call is cancelled too.
+      * The files are protected from the sweep before the downloader checks which are local, so none is removed after
+      * that check
       */
     def call(requested: Seq[(String, FileEntry)]): Future[Unit] =
       removal.synchronized:
         requested.foreach((_, e) => files.add(e.fileId))
       val f = downloader.ensureLocal(requested)
-      if cancelled then downloader.cancelPending()
+      if cancelled || closed.get() then downloader.cancelPending()
       f
 
   /** Downloads target commit `name`; `running` is set to it already */
@@ -340,8 +346,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     removal.synchronized { opens.merge(id, 1, (a, b) => a + b) }
     try Some(LocalIndexInput(s"LocalIndexInput(${index.name}/$name)", store.openInput(id, context), () => release(id)))
     catch
-      case _: NoSuchFileException | _: java.io.FileNotFoundException =>
+      case e @ (_: NoSuchFileException | _: java.io.FileNotFoundException) =>
         release(id)
+        logger.debug(s"Mirror of ${index.name}: the local copy of $name is gone, reading it remotely: $e")
         None
       case NonFatal(e) =>
         release(id)
@@ -363,9 +370,12 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     try removeIfUnused(id)
     catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
 
-  /** Idempotent. Stops starting downloads; files in flight finish on their own */
+  /** Idempotent. Stops starting downloads, the running target's later calls included; files in flight finish on their
+    * own
+    */
   def close(): Unit =
     if closed.compareAndSet(false, true) then
+      state.synchronized(running).foreach(_.cancel())
       val d = downloaderRef
       if d != null then d.cancelPending()
       val s = storeRef

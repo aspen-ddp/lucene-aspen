@@ -457,16 +457,32 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
   atest("a file completed after the listing began is kept"):
     newIndex().flatMap: index =>
       blockingly:
-        val root = os.temp.dir()
-        val d = mirrored(index, root)
+        val d = mirrored(index, os.temp.dir())
         withDirs(d):
-          val out = d.createOutput("fresh.bin", IOContext.DEFAULT)
-          out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
-          out.close()
-          val id = mirrorOf(d).store.localIds()
-          id should have size (1)
-          mirrorOf(d).sweep(seenBefore = Set.empty, listed = Set.empty) should be (empty)
-          mirrorOf(d).store.isLocal(id.head) should be (true)
+          val m = mirrorOf(d)
+          val once = new AtomicBoolean(false)
+          val fresh = new java.util.concurrent.atomic.AtomicReference[Option[UUID]](None)
+          val oldListing = new java.util.concurrent.atomic.AtomicReference[Set[UUID]](Set.empty)
+          // Between this listAll's table listing and its sweep: a file written through, so local and with a table
+          // entry the listing lacks
+          m.afterListing = listed =>
+            if once.compareAndSet(false, true) then
+              oldListing.set(listed)
+              val before = m.store.localIds()
+              val out = d.createOutput("fresh.bin", IOContext.DEFAULT)
+              out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+              out.close()
+              fresh.set((m.store.localIds() -- before).headOption)
+          // The listing predates the write, so its names lack fresh.bin
+          try d.listAll() should not contain ("fresh.bin")
+          finally m.afterListing = _ => ()
+          val id = fresh.get.getOrElse(fail("the write-through made no local file"))
+          oldListing.get should not contain (id)
+          // Sweep rule 1 kept it: it was not seen locally before the listing began
+          m.store.isLocal(id) should be (true)
+          // Negative control: with the local ids taken after the write, the same listing's sweep removes the file
+          m.sweep(seenBefore = m.store.localIds(), listed = oldListing.get) should be (Set(id))
+          m.store.isLocal(id) should be (false)
 
   atest("local inputs, clones and slices report isLoaded as unknown, keep MMap's capabilities; closing a clone keeps the file"):
     newIndex().flatMap: index =>
