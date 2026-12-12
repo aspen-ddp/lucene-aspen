@@ -279,3 +279,76 @@ class IndexDeletionSuite extends LuceneAspenSuite:
   atest("delete of an unknown name fails NoSuchIndex"):
     AspenIndex.delete(client, "nope").failed.map: e =>
       e shouldBe a [NoSuchIndex]
+
+  /** `f` the first time, nothing after */
+  private def once(f: () => Future[Unit]): () => Future[Unit] =
+    val done = new java.util.concurrent.atomic.AtomicBoolean(false)
+    () => if done.compareAndSet(false, true) then f() else Future.unit
+
+  /** An index with files, closed, and every object it holds */
+  private def populated(): Future[(AspenIndex, Vector[ObjectPointer])] =
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val dir = AspenDirectory.open(index, opts)(using executionContext)
+        try populate(dir) finally dir.close()
+      objects <- allObjects(index)
+    yield (index, objects)
+
+  Seq(IndexDeletion.Phase.Fences, IndexDeletion.Phase.Trees).foreach: phase =>
+    atest(s"delete resumes after the $phase phase"):
+      for
+        (_, objects) <- populated()
+        _ <- IndexDeletion.run(client, testName, force = false, opts, until = phase)
+        opened <- AspenIndex.open(client, testName).failed
+        _ <- AspenIndex.delete(client, testName)
+        gone <- allGone(objects)
+        _ <- nameIsFree(testName)
+      yield
+        opened shouldBe a [NoSuchIndex]
+        gone should be (true)
+
+  atest("a delete overtaken by another that completes succeeds"):
+    for
+      (_, objects) <- populated()
+      _ <- IndexDeletion.run(client, testName, force = false, opts, until = IndexDeletion.Phase.Marked)
+      // This call read the root as Deleting; another call then deletes the index completely
+      _ <- IndexDeletion.run(client, testName, force = false, opts,
+        afterRootRead = once(() => AspenIndex.delete(client, testName)))
+      gone <- allGone(objects)
+      _ <- nameIsFree(testName)
+    yield gone should be (true)
+
+  atest("a lease insert racing the change to Deleting aborts, and its retry fails NoSuchIndex"):
+    val entered = scala.concurrent.Promise[Unit]()
+    val gate = scala.concurrent.Promise[Unit]()
+    for
+      index <- newIndex()
+      lm = new impl.LeaseManager(index, opts)
+      // The insert has read the state as Active; the mark commits before the insert is sent
+      _ = lm.beforeLeaseInsert = () =>
+        entered.trySuccess(())
+        gate.future
+      starting = lm.start()
+      _ <- entered.future
+      _ <- IndexDeletion.run(client, testName, force = false, opts, until = IndexDeletion.Phase.Marked)
+      _ = gate.success(())
+      e <- starting.failed
+      leases <- impl.LeaseManager.readAll(index, client)
+      _ <- AspenIndex.delete(client, testName)
+    yield
+      e shouldBe a [NoSuchIndex]
+      leases should be (Map.empty)
+
+  atest("a confirmation that finds the mark reverted takes the marking path and completes"):
+    for
+      (index, objects) <- populated()
+      marker = new IndexDeletion.Run(client, testName, opts)(using executionContext)
+      mark <- marker.changeState(index)
+      // After this call's lease check found nothing, the marker reverts: the confirmation aborts and finds Active
+      _ <- IndexDeletion.run(client, testName, force = false, opts,
+        beforeConfirm = once(() => marker.revert(index, mark.get).map(r => assert(r))))
+      gone <- allGone(objects)
+      _ <- nameIsFree(testName)
+    yield gone should be (true)
+

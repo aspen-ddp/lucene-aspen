@@ -226,9 +226,13 @@ naming the chunk; never as other data. The application reopens its `DirectoryRea
 depends on it: an unreleased lock or lease expires.
 
 `AspenIndex.delete(client, name, force = false, options = DirectoryOptions())` (`impl.IndexDeletion`) deletes an index
-and everything it holds. It fails `NoSuchIndex` for an unknown name. Every transaction contains a pin (a refcount
-change or a write at a required revision) and is retried by `LeaseManager.retrying`, re-reading first, so an attempt of
-unknown outcome that committed is recognised. A failure surfaces as an `IOException`.
+and everything it holds. It fails `NoSuchIndex` for an unknown name. Every transaction contains a pin (a refcount change
+or a write at a required revision) and is retried by `LeaseManager.retrying`, re-reading first, so an attempt of unknown
+outcome that committed is recognised. A failure surfaces as an `IOException`. The change to `Deleting` (step 1, with its
+lease checks and every mark, confirmation and resume it cycles through) is bounded by one `ioTimeout` from its start; a
+revert has its own. Two deletes may run at once: one that finds an object it reads freed by the other (Aspen proves it
+deleted) starts over once, and finds what the other left (the name alone, which it removes) or nothing, and succeeds, as
+a resume does.
 
 1. **Mark or confirm `Deleting`.** A call frees only after its own transaction wrote `state = Deleting`, either as
    the *mark* (`Active` to `Deleting`, under the key's revision as read) or as a *confirmation* (`Deleting` rewritten

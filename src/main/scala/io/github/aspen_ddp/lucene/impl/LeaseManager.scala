@@ -66,6 +66,9 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   /** Registration commits sent so far, retries included: lets tests see that registrations did not collide */
   private[impl] def registrationCommits: Long = registrationCommitsSent.get
 
+  /** Tests: runs between a lease insert's read of the index state and its transaction */
+  @volatile private[lucene] var beforeLeaseInsert: () => Future[Unit] = () => Future.unit
+
   /** Tests: runs at the start of each renewal attempt, after its check that the manager is not stopped */
   @volatile private[impl] var beforeRenewalAttempt: () => Future[Unit] = () => Future.unit
 
@@ -164,12 +167,13 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
       if IndexState.fromArray(state.value.bytes) == IndexState.Deleting then
         Future.failed(StopRetrying(new NoSuchIndex(index.name)))
       else
-        client.transact: tx =>
-          given Transaction = tx
-          // A lease insert replayed after `stop` leaves a lease that nothing renews, which expires
-          tx.replaySafe("a lease replayed after stop is never renewed and expires")
-          tx.guardKeys(index.root, None, List(SharedKeyGuard.Item.Present(Keys.RootState, state.revision)))
-          leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requireDoesNotExist = true)), Nil)
+        beforeLeaseInsert().flatMap: _ =>
+          client.transact: tx =>
+            given Transaction = tx
+            // A lease insert replayed after `stop` leaves a lease that nothing renews, which expires
+            tx.replaySafe("a lease replayed after stop is never renewed and expires")
+            tx.guardKeys(index.root, None, List(SharedKeyGuard.Item.Present(Keys.RootState, state.revision)))
+            leases.prepareUpdates(List(TKVLInsert(leaseKey, leaseValue(), requireDoesNotExist = true)), Nil)
 
   /** Renews the lease key now. A renewal that follows another waits for it */
   def renewNow(): Future[Unit] =

@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.KeyValueObjectState.ValueState
 import io.github.aspen_ddp.aspen.client.registries.NamespacedUUIDRegistry
 import io.github.aspen_ddp.aspen.client.tkvl.{KVObjectRootManager, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectReader, Transaction}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, KeyValueObjectState, ObjectReader, StopRetrying,
+  Transaction}
 import io.github.aspen_ddp.aspen.common.{HLCTimestamp, Radicle}
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyValueObjectPointer, ObjectPointer,
   ObjectRevision}
@@ -12,6 +13,7 @@ import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, IndexInUse, NoS
 
 import java.io.IOException
 import java.util.UUID
+import scala.concurrent.duration.Deadline
 import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
@@ -26,19 +28,26 @@ private[lucene] object IndexDeletion:
   /** Every tree of the index root */
   private val TreeKeys = List(Keys.FilesTree, Keys.ChunksTree, Keys.PendingTree, Keys.LeasesTree, Keys.LocksTree)
 
-  /** Deletes the index `name`, stopping after `until`. `afterCheck` runs between the lease check and the change to
-    * `Deleting` (tests open a directory there)
+  /** Deletes the index `name`, stopping after `until`. Test hooks: `afterCheck` runs between the lease check and the
+    * mark (tests open a directory there), `afterRootRead` once the root's state was read, `beforeConfirm` before each
+    * confirmation is sent.
+    *
+    * Another call may complete the deletion while this one runs, freeing what this one reads. A read that Aspen proves
+    * freed makes this call start over once: it then finds what the other left (the name alone, which it removes) or
+    * nothing, and succeeds, as a resume does
     */
   def run(client: AspenClient, name: String, force: Boolean, options: DirectoryOptions, until: Phase = Phase.Done,
-          afterCheck: () => Future[Unit] = () => Future.unit)(using ExecutionContext): Future[Unit] =
-    val deletion = new Run(client, name, options)
-    val steps =
+          afterCheck: () => Future[Unit] = () => Future.unit, afterRootRead: () => Future[Unit] = () => Future.unit,
+          beforeConfirm: () => Future[Unit] = () => Future.unit)(using ExecutionContext): Future[Unit] =
+    def steps(): Future[Unit] =
+      val deletion = new Run(client, name, options, beforeConfirm)
       for
         uuid <- client.getRegisteredId(AspenIndex.RegistryNamespace, name).recoverWith:
           case _: NoSuchElementException => Future.failed(new NoSuchIndex(name))
         root <- client.getRegisteredKeyValueObject(uuid).map(Some(_)).recover:
           case _: NoSuchElementException => None // only the name is left: a crash between two of its removals
         state <- root.fold(Future.successful(None))(deletion.readRoot)
+        _ <- afterRootRead()
         _ <- state match
           case None => if until == Phase.Done then deletion.finish(uuid, root) else Future.unit // the root was freed
           case Some(s) =>
@@ -46,13 +55,40 @@ private[lucene] object IndexDeletion:
               IndexConfigRecord.fromArray(s.contents(Keys.RootConfig).value.bytes))
             deletion.markDeleting(index, s, force, afterCheck).flatMap(_ => deletion.free(index, uuid, until))
       yield ()
-    steps.recoverWith:
+    steps().recoverWith:
+      case e if provesFreed(e) =>
+        // Freed under this call: by another call completing the deletion. Gone altogether is success
+        steps().recover:
+          case _: NoSuchIndex => ()
+    .recoverWith:
       case e: IOException => Future.failed(e)
       case e => Future.failed(new IOException(s"Deleting index $name failed: $e", e))
 
-  private[lucene] final class Run(client: AspenClient, name: String, options: DirectoryOptions)(using ExecutionContext):
+  /** True when `e`, or a cause of it, is Aspen proving that an object was freed */
+  private def provesFreed(e: Throwable): Boolean = e match
+    case null => false
+    case i: InvalidObject => i.provesDeletion
+    case s: StopRetrying => provesFreed(s.reason)
+    case other => (other.getCause ne other) && provesFreed(other.getCause)
+
+  private[lucene] final class Run(client: AspenClient, name: String, options: DirectoryOptions,
+                                   beforeConfirm: () => Future[Unit] = () => Future.unit)(using ExecutionContext):
 
     private def settled(): ObjectReader = client.settledReaderBy(options.ioTimeout.fromNow)
+
+    /** The change to `Deleting`, with its lease checks and every confirmation, mark and resume it cycles through, is
+      * bounded by one `ioTimeout` from its start. A revert, which only undoes this call's mark, has its own
+      */
+    private var markingBy: Option[Deadline] = None
+
+    private def markingDeadline: Deadline = synchronized:
+      if markingBy.isEmpty then markingBy = Some(options.ioTimeout.fromNow)
+      markingBy.get
+
+    private def markingReader(): ObjectReader = client.settledReaderBy(markingDeadline)
+
+    private def marking[T](attempt: Int => Future[T]): Future[T] =
+      LeaseManager.retryingUntil(client, markingDeadline, s"changing the state of index $name to Deleting")(attempt)
 
     private def retrying[T](attempt: Int => Future[T]): Future[T] = LeaseManager.retrying(client, options.ioTimeout)(attempt)
 
@@ -97,7 +133,7 @@ private[lucene] object IndexDeletion:
     private def refuseIfInUse(index: AspenIndex): Future[Unit] =
       // Taken before the leases are read, so a lease judged expired was expired when it was read
       val now = HLCTimestamp.now
-      LeaseManager.readAll(index, settled()).flatMap: leases =>
+      LeaseManager.readAll(index, markingReader()).flatMap: leases =>
         val live = leases.values.count(l => !LeaseManager.isExpired(l, now))
         if live > 0 then Future.failed(new IndexInUse(name, live)) else Future.unit
 
@@ -106,8 +142,8 @@ private[lucene] object IndexDeletion:
       */
     private[lucene] def changeState(index: AspenIndex): Future[Option[ObjectRevision]] =
       val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
-      retrying: _ =>
-        settled().read(index.root).flatMap: root =>
+      marking: _ =>
+        markingReader().read(index.root).flatMap: root =>
           val vs = root.contents(Keys.RootState)
           if sent.contains(vs.revision) then
             Future.successful(Some(vs.revision))
@@ -127,15 +163,15 @@ private[lucene] object IndexDeletion:
       */
     private def resume(index: AspenIndex, force: Boolean): Future[Unit] =
       val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
-      retrying: _ =>
-        settled().read(index.root).flatMap: root =>
+      marking: _ =>
+        markingReader().read(index.root).flatMap: root =>
           val vs = root.contents(Keys.RootState)
           if sent.contains(vs.revision) then
             Future.successful(None)
           else if IndexState.fromArray(vs.value.bytes) == IndexState.Active then
             Future.successful(Some(root)) // reverted
           else
-            (if force then Future.unit else refuseIfInUse(index)).flatMap: _ =>
+            (if force then Future.unit else refuseIfInUse(index)).flatMap(_ => beforeConfirm()).flatMap: _ =>
               client.transact: tx =>
                 sent.add(tx.revision)
                 tx.update(index.root, None, None, List(KeyValueUpdate.KeyRevision(Keys.RootState, vs.revision)),
@@ -146,8 +182,10 @@ private[lucene] object IndexDeletion:
         case Some(active) => markDeleting(index, active, force, () => Future.unit)
 
     /** Writes `Active` back if the `state` key is still at `mark`, the revision this call's mark left it at. True if
-      * this call reverted it (an attempt of unknown outcome is recognised by the key being at one of its revisions),
-      * false if the key had moved on: a confirmation won
+      * this call reverted it (an attempt of unknown outcome is recognised by the key being at one of its revisions).
+      * False if the key had moved on: a confirmation won, or an attempt of unknown outcome did revert it and another
+      * call has marked the index since, before the re-read. Either way this call no longer holds a mark, and fails
+      * `IndexInUse`
       */
     private[lucene] def revert(index: AspenIndex, mark: ObjectRevision): Future[Boolean] =
       val sent = ConcurrentHashMap.newKeySet[ObjectRevision]()
