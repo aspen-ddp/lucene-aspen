@@ -53,6 +53,32 @@ class LocalStoreSuite extends AnyFunSuite with Matchers:
     finally s.close()
   }
 
+  test("a failed open through an aliased (symlinked) root does not drop the OS lock held for other processes") {
+    val root = os.temp.dir()
+    val alias = os.temp.dir() / "alias"
+    os.symlink(alias, root)
+    val id = UUID.randomUUID()
+    val s = LocalStore.open(alias, id)
+    try
+      a[MirrorInUse] should be thrownBy LocalStore.open(root, id)
+      a[MirrorInUse] should be thrownBy LocalStore.open(alias, id)
+      val src = os.temp.dir() / "TryLock.java"
+      os.write(src,
+        """import java.nio.channels.FileChannel;
+          |import java.nio.file.*;
+          |public class TryLock {
+          |  public static void main(String[] a) throws Exception {
+          |    FileChannel c = FileChannel.open(Path.of(a[0]), StandardOpenOption.WRITE);
+          |    System.exit(c.tryLock() == null ? 0 : 1);
+          |  }
+          |}
+          |""".stripMargin)
+      val java = os.Path(System.getProperty("java.home")) / "bin" / "java"
+      val r = os.proc(java, src, (root / id.toString / "mirror.lock")).call(check = false)
+      withClue(r.out.text() + r.err.text())(r.exitCode shouldBe 0)
+    finally s.close()
+  }
+
   test("two indexes share a root") {
     val root = os.temp.dir()
     val a = LocalStore.open(root, UUID.randomUUID())

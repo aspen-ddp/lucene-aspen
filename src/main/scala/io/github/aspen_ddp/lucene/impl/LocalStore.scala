@@ -22,6 +22,7 @@ import scala.util.control.NonFatal
   */
 final class LocalStore private (
     val dir: os.Path,
+    private val key: os.Path,
     private val channel: FileChannel,
     private val lock: FileLock,
     private val mmap: MMapDirectory
@@ -68,14 +69,20 @@ final class LocalStore private (
 
   def openInput(id: UUID, context: IOContext): IndexInput = mmap.openInput(id.toString, context)
 
+  private val closed = new java.util.concurrent.atomic.AtomicBoolean(false)
+
   def close(): Unit =
+    if closed.compareAndSet(false, true) then
+      doClose()
+
+  private def doClose(): Unit =
     try mmap.close()
     catch case NonFatal(_) => ()
     try lock.release()
     catch case NonFatal(_) => ()
     try channel.close()
     catch case NonFatal(_) => ()
-    LocalStore.held.remove(dir)
+    LocalStore.held.remove(key)
 
   private[impl] def syncDir(): Unit = LocalStore.syncDir(dir)
 
@@ -134,22 +141,28 @@ object LocalStore:
 
   def open(root: os.Path, indexId: UUID): LocalStore =
     val dir = root / indexId.toString
-    if !held.add(dir) then
+    // Keyed on the real path, so aliases (symlinked roots) of one directory collide here
+    val key =
+      try
+        os.makeDir.all(dir)
+        os.Path(dir.toNIO.toRealPath())
+      catch
+        case NonFatal(e) => throw new IOException(s"Mirror directory $dir: create failed: $e", e)
+    if !held.add(key) then
       throw new MirrorInUse(dir.toString)
-    try openHeld(dir, indexId)
+    try openHeld(dir, key, indexId)
     catch
       case e: Throwable =>
-        held.remove(dir)
+        held.remove(key)
         throw e
 
-  private def openHeld(dir: os.Path, indexId: UUID): LocalStore =
+  private def openHeld(dir: os.Path, key: os.Path, indexId: UUID): LocalStore =
     def wrap[A](what: String)(f: => A): A =
       try f
       catch
         case e: MirrorInUse => throw e
         case NonFatal(e) => throw new IOException(s"Mirror directory $dir: $what failed: $e", e)
 
-    wrap("create") { os.makeDir.all(dir) }
     val channel = wrap("open lock") {
       FileChannel.open((dir / LockName).toNIO, StandardOpenOption.CREATE, StandardOpenOption.WRITE)
     }
@@ -185,7 +198,7 @@ object LocalStore:
         os.list(dir).filter(_.last.endsWith(".tmp")).foreach(p => os.remove(p))
       }
       mmap = wrap("mmap") { new MMapDirectory(dir.toNIO) }
-      new LocalStore(dir, channel, lock, mmap)
+      new LocalStore(dir, key, channel, lock, mmap)
     catch
       case e: Throwable =>
         if mmap != null then Try(mmap.close())
