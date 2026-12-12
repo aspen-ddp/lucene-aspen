@@ -4,6 +4,10 @@ import java.net.InetAddress
 import scala.concurrent.duration.*
 import scala.util.Try
 
+/** A local mirror of the index's files: the directory it lives in and how many files are downloaded at once */
+final case class MirrorOptions(path: os.Path, downloadParallelism: Int = 4):
+  require(downloadParallelism > 0, s"downloadParallelism ($downloadParallelism) must be positive")
+
 /** Tuning of an `AspenDirectory`. The defaults are the design's: see `docs/Design.md` */
 final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds,
                                   leaseExpiry: FiniteDuration = 30.seconds,
@@ -14,7 +18,8 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
                                   readAheadBlocks: Int = 8,
                                   blockCache: BlockCache = BlockCache.shared,
                                   ioTimeout: FiniteDuration = 60.seconds,
-                                  holder: String = DirectoryOptions.localHostName):
+                                  holder: String = DirectoryOptions.localHostName,
+                                  mirror: Option[MirrorOptions] = None):
   // Leases store their expiry in whole milliseconds, and the renewal is scheduled in them
   require(leaseRenewInterval >= 1.milli, s"leaseRenewInterval ($leaseRenewInterval) must be at least 1 millisecond")
   require(leaseRenewInterval < leaseExpiry,

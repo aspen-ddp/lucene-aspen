@@ -63,3 +63,8 @@ message LeaseState {
   uint64 open_floor = 5;
   uint64 lease_expiry_millis = 6; // the holder's leaseExpiry: every judge uses this, never its own; > 0
 }
+
+message MirrorManifest {
+  uint32 format_version = 1;
+  bytes index_id = 2;             // 16 bytes, big-endian UUID of the mirrored index
+}

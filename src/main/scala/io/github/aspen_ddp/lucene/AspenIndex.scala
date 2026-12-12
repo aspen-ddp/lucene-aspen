@@ -13,7 +13,7 @@ import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
 
 /** A named index: its root object and the trees it holds. Obtained from `AspenIndex.create` or `AspenIndex.open` */
-final class AspenIndex(val client: AspenClient, val name: String, val root: KeyValueObjectPointer,
+final class AspenIndex(val client: AspenClient, val name: String, val id: UUID, val root: KeyValueObjectPointer,
                        val config: IndexConfigRecord):
 
   /** The tree under `key` of the root, reading through `reader` if given (else the client) */
@@ -68,7 +68,7 @@ object AspenIndex:
     // of unknown outcome is not repeated, as it may still commit: the registry says whether it did
     def attempt(record: IndexConfigRecord, metadata: ObjectAllocator): Future[AspenIndex] =
       LeaseManager.retrying(client, options.ioTimeout): _ =>
-        createAll(record, metadata).map(ptr => new AspenIndex(client, name, ptr, record)).recoverWith:
+        createAll(record, metadata).map(ptr => new AspenIndex(client, name, uuid, ptr, record)).recoverWith:
           case _: KeyAlreadyExists => Future.failed(StopRetrying(new IndexNameInUse(name)))
           case err: TransactionOutcomeUnknown =>
             recognise(client, name, uuid, err, options).transform(identity, StopRetrying(_))
@@ -125,7 +125,7 @@ object AspenIndex:
         config = IndexConfigRecord.fromArray(state.contents(Keys.RootConfig).value.bytes)
         status = IndexState.fromArray(state.contents(Keys.RootState).value.bytes)
         index <- status match
-          case IndexState.Active => Future.successful(new AspenIndex(client, name, ptr, config))
+          case IndexState.Active => Future.successful(new AspenIndex(client, name, uuid, ptr, config))
           case IndexState.Deleting => Future.failed(new NoSuchIndex(name))
       yield index
     steps.recoverWith:

@@ -65,7 +65,7 @@ private[lucene] object IndexDeletion:
         _ <- state match
           case None => if until == Phase.Done then deletion.finish(uuid, root) else Future.unit // the root was freed
           case Some(s) =>
-            val index = new AspenIndex(client, name, s.pointer,
+            val index = new AspenIndex(client, name, uuid, s.pointer,
               IndexConfigRecord.fromArray(s.contents(Keys.RootConfig).value.bytes))
             deletion.markDeleting(index, s, force, afterCheck).flatMap(_ => deletion.free(index, uuid, until))
       yield ()

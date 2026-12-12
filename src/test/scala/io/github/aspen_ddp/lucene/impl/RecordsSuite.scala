@@ -43,6 +43,13 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     // A lease without its holder's expiry cannot be judged
     an [IOException] should be thrownBy LeaseState.fromArray(codec.LeaseState.parseFrom(l.toArray).withLeaseExpiryMillis(0).toByteArray)
 
+  test("MirrorManifest round-trips and rejects another format version"):
+    val m = MirrorManifest(UUID.randomUUID())
+    MirrorManifest.fromArray(m.toArray) shouldBe m
+    val bad = codec.MirrorManifest(2, ByteString.copyFrom(new Array[Byte](16))).toByteArray
+    val e = intercept[IOException](MirrorManifest.fromArray(bad))
+    e.getMessage shouldBe "Unsupported MirrorManifest format version 2"
+
   test("chunk keys sort by index and fall in the file's range"):
     val id = UUID.randomUUID()
     val other = UUID.randomUUID()

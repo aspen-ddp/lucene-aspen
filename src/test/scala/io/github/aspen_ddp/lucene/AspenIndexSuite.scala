@@ -25,6 +25,20 @@ class AspenIndexSuite extends LuceneAspenSuite:
       opened.config should be (created.config)
       created.config.chunkSize should be (4096)
 
+  atest("create and open agree on the index id, and two indexes differ"):
+    for
+      created <- newIndex()
+      opened <- AspenIndex.open(client, testName)
+      other <- newIndex(testName + "-other")
+    yield
+      opened.id should be (created.id)
+      other.id should not be created.id
+
+  test("MirrorOptions requires a positive parallelism"):
+    an [IllegalArgumentException] should be thrownBy MirrorOptions(os.pwd, 0)
+    MirrorOptions(os.pwd).downloadParallelism should be (4)
+    DirectoryOptions().mirror should be (None)
+
   atest("created index holds state and empty trees"):
     for
       index <- newIndex()

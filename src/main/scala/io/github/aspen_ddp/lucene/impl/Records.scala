@@ -131,3 +131,13 @@ object LeaseState:
     checkVersion(m.formatVersion, "LeaseState")
     if m.leaseExpiryMillis <= 0 then throw new java.io.IOException(s"Malformed LeaseState: lease expiry ${m.leaseExpiryMillis}")
     LeaseState(uuidFrom(m.instanceId), m.holder, HLCTimestamp(m.renewedAt), m.openFloor, m.leaseExpiryMillis.millis)
+
+/** The mirror directory's claim to one index: a mirror is never reused for another */
+case class MirrorManifest(indexId: UUID):
+  def toArray: Array[Byte] = codec.MirrorManifest(FormatVersion, uuidBytes(indexId)).toByteArray
+
+object MirrorManifest:
+  def fromArray(arr: Array[Byte]): MirrorManifest =
+    val m = codec.MirrorManifest.parseFrom(arr)
+    checkVersion(m.formatVersion, "MirrorManifest")
+    MirrorManifest(uuidFrom(m.indexId))

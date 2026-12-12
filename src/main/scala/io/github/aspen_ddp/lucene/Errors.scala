@@ -15,3 +15,6 @@ class IndexInUse(val name: String, val liveLeases: Int)
 class WriterFenced(msg: String) extends IOException(msg)
 
 class LeaseLost(msg: String) extends IOException(msg)
+
+class MirrorInUse(val path: String)
+  extends IOException(s"Mirror directory $path is in use by another AspenDirectory")
