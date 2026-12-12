@@ -59,7 +59,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 Each file has a readers object, a small KeyValue object listing the directory instances that have it open. Every
 chunk except a file's last is full, so the chunk for an offset is a division.
 
-Near-real-time checkpoint (storage implemented; the publisher and reader manager are planned): the root may also hold
+Near-real-time checkpoint (storage and the publisher implemented; the reader manager is planned): the root may also hold
 `nrt`, the pointer of one DataObject on the metadata allocator holding the latest `NrtCheckpoint` record
 (`impl.Checkpoints`): the publishing writer's fence epoch, the `SegmentInfos` version and the generation of the commit
 it builds on, the `SegmentInfos` bytes, and the full file entry of every file they name, so readers open those files by
@@ -69,6 +69,15 @@ revision read. Every publish shares the lock on the writer's fence, so a taken-o
 root key is written once, so publishes do not collide with lease inserts. A record larger than the metadata
 allocator's `maxObjectSize` (roughly 100 bytes per file) fails the publish with an `IOException`, leaving the previous
 record. A record of an unknown format version reads as no checkpoint.
+
+The writer publishes with `AspenNrtPublisher`, a `ReferenceManager[DirectoryReader]` over the writer's NRT reader
+(opened with `writeAllDeletes`, so deletions are in `.liv` files in Aspen). Each `publish()` (`maybeRefreshBlocking`)
+refreshes that reader and, if the point changed, writes its record before the new reader is shown; calls run one at a
+time and an unchanged point publishes nothing. The record's files must all be `Complete`. The publisher holds the last
+published point's files with `IndexWriter.incRefDeleter`, releasing them only after a newer record commits, so the
+latest checkpoint's files outlive merges while its writer lives; the hold vanishes if the writer crashes. A writer
+that never committed records base generation 0 (`getLastGeneration()` of a new `SegmentInfos`), which still orders
+before the first commit (generation 1).
 
 ## Writing and committing
 

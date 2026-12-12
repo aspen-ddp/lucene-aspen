@@ -1,0 +1,110 @@
+package io.github.aspen_ddp.lucene
+
+import io.github.aspen_ddp.lucene.impl.{FileState, NrtCheckpoint}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, SegmentInfos, StandardDirectoryReader}
+import org.apache.lucene.search.ReferenceManager
+import org.apache.lucene.store.{ByteBuffersDataOutput, ByteBuffersIndexOutput}
+import org.apache.lucene.util.IOUtils
+import scribe.Logging
+
+import java.io.IOException
+import scala.jdk.CollectionConverters.*
+
+/** The writer side of near-real-time visibility: at each refresh it publishes the `IndexWriter`'s point (its
+  * `SegmentInfos` and the entry of every file) as the index's NRT checkpoint, which readers on other hosts open.
+  *
+  * The managed reference is the writer's NRT reader, opened with `writeAllDeletes`, so deletions are in `.liv` files
+  * in Aspen. The writer's host can `acquire()` it to search the published point. A refresh publishes before the new
+  * reader is shown, so the reader shown is always the last point published.
+  *
+  * The files of the last published point are held with `incRefDeleter` until a newer point's record has committed, so
+  * the latest checkpoint's files outlive merges while the writer lives. Refreshes run one at a time; one whose point is
+  * unchanged publishes nothing. A failure, `WriterFenced` included, is thrown to the caller. `directory` is the one
+  * `writer` writes to, holding `write.lock`. Nothing depends on close: if the writer crashes its holds vanish with it
+  */
+final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
+  extends ReferenceManager[DirectoryReader] with Logging:
+
+  /** The point of the last published record, held in the writer's deleter; `None` once closed */
+  private var held: Option[SegmentInfos] = None
+  private var closed = false
+
+  locally:
+    val reader = DirectoryReader.open(writer, true, true)
+    try publishPoint(infosOf(reader))
+    catch
+      case e: Throwable =>
+        IOUtils.closeWhileHandlingException(reader)
+        throw e
+    current = reader
+
+  /** Publishes the writer's newest point, blocking until its record commits; `maybeRefreshBlocking` by its NRT name */
+  def publish(): Unit = maybeRefreshBlocking()
+
+  override protected def refreshIfNeeded(old: DirectoryReader): DirectoryReader =
+    val next = DirectoryReader.openIfChanged(old, writer, true)
+    if next != null then
+      try publishPoint(infosOf(next))
+      catch
+        case e: Throwable =>
+          IOUtils.closeWhileHandlingException(next)
+          throw e
+    next
+
+  override protected def decRef(reference: DirectoryReader): Unit = reference.decRef()
+
+  override protected def tryIncRef(reference: DirectoryReader): Boolean = reference.tryIncRef()
+
+  override protected def getRefCount(reference: DirectoryReader): Int = reference.getRefCount
+
+  /** Releases the held point, best effort: a closed writer has released it already */
+  override protected def afterClose(): Unit =
+    val release = synchronized:
+      closed = true
+      val h = held
+      held = None
+      h
+    release.foreach(releaseQuietly)
+
+  private def infosOf(reader: DirectoryReader): SegmentInfos = reader match
+    case r: StandardDirectoryReader => r.getSegmentInfos
+    case other => throw new IllegalStateException(s"An NRT reader of the writer is a ${other.getClass.getName}")
+
+  /** Holds `infos`, writes its record, then releases the previously held point. Callers run one at a time (the
+    * constructor, then refreshes under the manager's refresh lock)
+    */
+  private def publishPoint(infos: SegmentInfos): Unit =
+    writer.incRefDeleter(infos)
+    try directory.publishCheckpoint(recordOf(infos))
+    catch
+      case e: Throwable =>
+        try writer.decRefDeleter(infos)
+        catch case e2: Throwable => e.addSuppressed(e2)
+        throw e
+    // A close while the record was being written has released the held point; this one is then released as well
+    val release = synchronized:
+      if closed then Some(infos)
+      else
+        val previous = held
+        held = Some(infos)
+        previous
+    release.foreach(releaseQuietly)
+
+  private def recordOf(infos: SegmentInfos): NrtCheckpoint =
+    val buffer = new ByteBuffersDataOutput()
+    val out = new ByteBuffersIndexOutput(buffer, "NRT checkpoint", "NRT checkpoint")
+    try infos.write(out)
+    finally out.close()
+    val names = infos.files(false).asScala.toVector.sorted
+    val entries = directory.lookupEntries(names)
+    val files = names.map: name =>
+      val entry = entries(name)
+      if entry.state != FileState.Complete then
+        throw new IOException(s"File $name of NRT point version ${infos.getVersion} is ${entry.state}, not Complete")
+      name -> entry
+    NrtCheckpoint(directory.writerEpoch, infos.getVersion, infos.getLastGeneration, buffer.toArrayCopy, files)
+
+  private def releaseQuietly(infos: SegmentInfos): Unit =
+    try writer.decRefDeleter(infos)
+    catch
+      case e: Exception => logger.warn(s"Releasing NRT point version ${infos.getVersion} of $directory: $e")

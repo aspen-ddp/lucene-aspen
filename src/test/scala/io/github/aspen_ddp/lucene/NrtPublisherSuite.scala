@@ -1,0 +1,195 @@
+package io.github.aspen_ddp.lucene
+
+import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
+import io.github.aspen_ddp.lucene.impl.{FileState, Keys, NrtCheckpoint}
+import org.apache.lucene.document.{Document, Field, StringField}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, NoMergePolicy, SegmentInfos, SerialMergeScheduler,
+  StandardDirectoryReader, Term}
+import org.apache.lucene.store.{BufferedChecksumIndexInput, ByteBuffersDataInput, ByteBuffersIndexInput, Directory,
+  LockObtainFailedException}
+
+import java.nio.ByteBuffer
+import java.nio.file.NoSuchFileException
+import scala.concurrent.duration.*
+import scala.concurrent.{ExecutionContext, Future}
+import scala.jdk.CollectionConverters.*
+import scala.util.Try
+
+class NrtPublisherSuite extends LuceneAspenSuite:
+  private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
+    reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, holder = "nrt")
+  /** Leases that expire soon after renewal stops, for the takeover scenario */
+  private val fast = opts.copy(leaseRenewInterval = 100.millis, leaseExpiry = 1500.millis)
+
+  private def open(index: AspenIndex, o: DirectoryOptions = opts): AspenDirectory =
+    AspenDirectory.open(index, o)(using executionContext)
+
+  private def doc(id: String, kind: String = "doc"): Document =
+    val d = new Document()
+    d.add(new StringField("id", id, Field.Store.YES))
+    d.add(new StringField("kind", kind, Field.Store.NO))
+    d
+
+  private def config(): IndexWriterConfig =
+    new IndexWriterConfig().setMergeScheduler(new SerialMergeScheduler())
+
+  /** Runs `body` with a writer and its publisher on a new directory of `index`, closing all three after */
+  private def withPublisher[T](index: AspenIndex, iwc: IndexWriterConfig = config())(
+      body: (AspenDirectory, IndexWriter, AspenNrtPublisher) => T): T =
+    val dir = open(index)
+    try
+      val writer = new IndexWriter(dir, iwc)
+      try
+        val publisher = new AspenNrtPublisher(writer, dir)
+        try body(dir, writer, publisher)
+        finally publisher.close()
+      finally writer.close()
+    finally dir.close()
+
+  private def record(dir: AspenDirectory): NrtCheckpoint =
+    dir.readCheckpoint().getOrElse(fail("no checkpoint was published"))
+
+  /** The point a record holds; its generation is the record's base generation */
+  private def infosOf(dir: Directory, r: NrtCheckpoint): SegmentInfos =
+    val in = new ByteBuffersIndexInput(new ByteBuffersDataInput(java.util.List.of(ByteBuffer.wrap(r.segmentInfos))), "nrt")
+    SegmentInfos.readCommit(dir, new BufferedChecksumIndexInput(in), r.baseGeneration)
+
+  /** The revision of the checkpoint object */
+  private def checkpointRevision(index: AspenIndex): Any =
+    val revision = for
+      root <- client.read(index.root)
+      ptr = DataObjectPointer(root.contents(Keys.RootNrt).value.bytes)
+      state <- client.read(ptr)
+    yield state.revision
+    impl.Blocking.await(revision, 10.seconds, "reading the checkpoint's revision")
+
+  private def causes(e: Throwable): List[Throwable] =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).toList
+
+  atest("construction publishes the writer's current point"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withPublisher(index): (dir, _, _) =>
+          val r = record(dir)
+          (infosOf(dir, r).size(), r.baseGeneration, r.epoch == dir.writerEpoch, r.files)
+    // A new writer's SegmentInfos has last generation 0, not -1: generations start at 1, so 0 still precedes any commit
+    yield res should be ((0, 0L, true, Vector.empty))
+
+  atest("publish after adding documents writes a record naming every file of the point with its entry"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          (0 until 10).foreach(i => writer.addDocument(doc(s"d$i")))
+          publisher.publish()
+          val r = record(dir)
+          val infos = infosOf(dir, r)
+          infos.totalMaxDoc() should be (10)
+          r.version should be (infos.getVersion)
+          val names = r.files.map(_._1)
+          names.toSet should be (infos.files(false).asScala.toSet)
+          names.size should be (names.toSet.size)
+          names.exists(_.startsWith("segments")) should be (false)
+          val looked = dir.lookupEntries(names)
+          r.files.foreach: (n, e) =>
+            e should be (looked(n))
+            e.state should be (FileState.Complete)
+    yield succeed
+
+  atest("deletions are written to disk"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        // No merge, which would expunge the deletions instead of writing them
+        withPublisher(index, config().setMergePolicy(NoMergePolicy.INSTANCE)): (dir, writer, publisher) =>
+          (0 until 10).foreach(i => writer.addDocument(doc(s"d$i", if i < 3 then "gone" else "kept")))
+          writer.commit()
+          writer.deleteDocuments(new Term("kind", "gone"))
+          publisher.publish()
+          val r = record(dir)
+          // The publisher holds the point, so its names still resolve in the directory
+          val reader = StandardDirectoryReader.open(dir, infosOf(dir, r), null, null, null)
+          try (r.files.exists(_._1.endsWith(".liv")), reader.numDocs())
+          finally reader.close()
+    yield res should be ((true, 7))
+
+  atest("an unchanged point is not published again"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          writer.addDocument(doc("a"))
+          publisher.publish()
+          val before = checkpointRevision(index)
+          publisher.publish()
+          before == checkpointRevision(index)
+    yield res should be (true)
+
+  atest("the last published point's files survive merges until a newer publish"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          (0 until 5).foreach(i => writer.addDocument(doc(s"a$i")))
+          publisher.publish()
+          val p = record(dir).files.map(_._1)
+          (0 until 5).foreach(i => writer.addDocument(doc(s"b$i")))
+          writer.forceMerge(1)
+          dir.lookupEntries(p).keySet should be (p.toSet)
+          publisher.publish()
+          val now = record(dir).files.map(_._1).toSet
+          val mergedAway = p.filterNot(now.contains)
+          mergedAway should not be empty
+          mergedAway.foreach(n => intercept[NoSuchFileException](dir.lookupEntries(Seq(n))))
+    yield succeed
+
+  atest("a fenced writer's publish fails WriterFenced"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, fast)
+        val b = open(index, fast)
+        try
+          val writer = new IndexWriter(a, config())
+          try
+            val publisher = new AspenNrtPublisher(writer, a)
+            try
+              // Added before the takeover: Lucene validates the lock as soon as a document opens a new file
+              writer.addDocument(doc("late"))
+              a.stopLeaseRenewal()
+              val deadline = 20.seconds.fromNow
+              var lock: Option[org.apache.lucene.store.Lock] = None
+              while lock.isEmpty do
+                try lock = Some(b.obtainLock(AspenDirectory.WriteLock))
+                catch
+                  case e: LockObtainFailedException =>
+                    if deadline.isOverdue() then throw e
+                    Thread.sleep(100)
+              try
+                val failure = Try(publisher.publish()).failed.toOption
+                failure.map(causes(_).exists(_.isInstanceOf[WriterFenced]))
+              finally lock.foreach(_.close())
+            finally Try(publisher.close())
+          finally Try(writer.rollback())
+        finally
+          a.close()
+          b.close()
+    yield res should be (Some(true))
+
+  atest("concurrent publish calls run one at a time and the last caller sees its documents published"):
+    given ExecutionContext = ExecutionContext.global
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withPublisher(index): (dir, writer, publisher) =>
+          def worker(t: Int): Future[Unit] = Future:
+            (0 until 5).foreach: round =>
+              (0 until 4).foreach(i => writer.addDocument(doc(s"$t-$round-$i")))
+              publisher.publish()
+          impl.Blocking.await(Future.sequence(Seq(worker(0), worker(1))), 60.seconds, "publishing threads")
+          val r = record(dir)
+          val current = publisher.acquire()
+          try (r.version == current.getVersion, infosOf(dir, r).totalMaxDoc(), current.numDocs())
+          finally publisher.release(current)
+    yield res should be ((true, 40, 40))
