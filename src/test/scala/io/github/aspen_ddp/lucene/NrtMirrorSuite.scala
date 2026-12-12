@@ -1,0 +1,207 @@
+package io.github.aspen_ddp.lucene
+
+import io.github.aspen_ddp.lucene.impl.NrtCheckpoint
+import org.apache.lucene.document.{Document, Field, StringField}
+import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SerialMergeScheduler}
+import org.scalatest.concurrent.Eventually.*
+import org.scalatest.time.{Millis, Seconds, Span}
+
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import scala.concurrent.duration.*
+import scala.concurrent.{ExecutionContext, Future}
+
+/** `AspenNrtReaderManager` over a mirror-mode reader directory: a checkpoint is shown once its files are local, and
+  * they stay local while a reader uses them. Directories run on the global context, because tests block in the
+  * mirror's download hook
+  */
+class NrtMirrorSuite extends LuceneAspenSuite:
+  private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
+    reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, holder = "nrt-mirror")
+
+  private given PatienceConfig = PatienceConfig(timeout = Span(30, Seconds), interval = Span(50, Millis))
+
+  private val global = ExecutionContext.global
+
+  private def doc(id: String): Document =
+    val d = new Document()
+    d.add(new StringField("id", id, Field.Store.YES))
+    d
+
+  private def config(): IndexWriterConfig = new IndexWriterConfig().setMergeScheduler(new SerialMergeScheduler())
+
+  private def add(writer: IndexWriter, prefix: String, n: Int): Unit =
+    (0 until n).foreach(i => writer.addDocument(doc(s"$prefix$i")))
+
+  private def numDocs(manager: AspenNrtReaderManager): Int =
+    val r = manager.acquire()
+    try r.numDocs()
+    finally manager.release(r)
+
+  /** Waits until the mirror of `rd` shows the newest commit, so no download of it is left running */
+  private def awaitShown(rd: AspenDirectory): Unit =
+    eventually:
+      rd.listAll()
+      rd.shownCommitGeneration should be (Some(rd.newestCommitGeneration()))
+
+  private def isLocal(rd: AspenDirectory, id: UUID): Boolean = rd.localMirror.get.store.isLocal(id)
+
+  /** A gate for the mirror's downloads: every file signals `entered` and waits in `beforeFile` until `open` */
+  private class Gate:
+    private val latch = new CountDownLatch(1)
+    val entered = new CountDownLatch(1)
+    def hook: UUID => Unit = _ =>
+      entered.countDown()
+      if !latch.await(30, TimeUnit.SECONDS) then throw new IOException("gate never opened")
+    def open(): Unit = latch.countDown()
+
+  /** Runs `body` with a remote writer directory, its writer and publisher, and a mirror reader directory */
+  private def withWriter[T](index: AspenIndex, parallelism: Int = 4)(
+      body: (AspenDirectory, IndexWriter, AspenNrtPublisher, AspenDirectory) => T): T =
+    val dir = AspenDirectory.open(index, opts)(using global)
+    try
+      val writer = new IndexWriter(dir, config())
+      try
+        val publisher = new AspenNrtPublisher(writer, dir)
+        try
+          val root = os.temp.dir()
+          val rd = AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(root, parallelism))))(using global)
+          try body(dir, writer, publisher, rd)
+          finally rd.close()
+        finally publisher.close()
+      finally writer.close()
+    finally dir.close()
+
+  private def withManager[T](dir: AspenDirectory)(body: AspenNrtReaderManager => T): T =
+    val manager = new AspenNrtReaderManager(dir)
+    try body(manager)
+    finally manager.close()
+
+  /** The file ids of `old`'s entries whose names the writer's directory no longer lists */
+  private def deletedSince(old: NrtCheckpoint, writerDir: AspenDirectory): Map[String, UUID] =
+    val listed = writerDir.listAll().toSet
+    old.files.collect { case (n, e) if !listed.contains(n) => n -> e.fileId }.toMap
+
+  atest("a mirror reader downloads a checkpoint's files and then shows it"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          withManager(rd): manager =>
+            add(writer, "u", 5)
+            publisher.publish()
+            manager.maybeRefresh()
+            val record = rd.readCheckpoint().get
+            (record.files.forall((_, e) => isLocal(rd, e.fileId)), numDocs(manager))
+    yield res should be ((true, 10))
+
+  atest("a commit still downloading is not beaten by an older checkpoint"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            val gate = new Gate
+            try
+              add(writer, "u", 5)
+              publisher.publish()
+              rd.localMirror.get.beforeFile = gate.hook
+              add(writer, "d", 3)
+              writer.commit()
+              manager.maybeRefresh()
+              val whileDownloading = numDocs(manager)
+              gate.open()
+              eventually:
+                manager.maybeRefresh()
+                numDocs(manager) should be (13)
+              (whileDownloading, numDocs(manager))
+            finally gate.open()
+    yield res should be ((5, 13))
+
+  atest("a cancelled checkpoint download keeps the current reader and the next refresh succeeds"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        // One file at a time, so files not yet begun are left when the download is cancelled
+        withWriter(index, parallelism = 1): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            val gate = new Gate
+            try
+              add(writer, "u", 5)
+              publisher.publish()
+              val before = manager.acquire()
+              try
+                rd.localMirror.get.beforeFile = gate.hook
+                val refresh = Future(manager.maybeRefreshBlocking())(using global)
+                gate.entered.await(30, TimeUnit.SECONDS) should be (true)
+                rd.localMirror.get.downloader.cancelPending()
+                gate.open()
+                scala.concurrent.Await.result(refresh, 30.seconds)
+                val after = manager.acquire()
+                val kept = try after eq before finally manager.release(after)
+                // The download was cut short: files not begun before the cancel are still remote
+                val cutShort = !rd.readCheckpoint().get.files.forall((_, e) => isLocal(rd, e.fileId))
+                manager.maybeRefresh()
+                (kept, cutShort, manager.skippedCount, manager.heldLocal, numDocs(manager))
+              finally manager.release(before)
+            finally gate.open()
+    yield res should be ((true, true, 0, 1, 10))
+
+  atest("closing a checkpoint reader releases its held files"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (dir, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          add(writer, "u", 5)
+          publisher.publish()
+          val first = rd.readCheckpoint().get
+          withManager(rd): manager =>
+            val old = manager.acquire()
+            val (gone, keptWhileAcquired) =
+              try
+                writer.forceMerge(1)
+                publisher.publish()
+                val gone = deletedSince(first, dir)
+                rd.listAll() // sweeps
+                val kept = gone.values.forall(isLocal(rd, _))
+                manager.maybeRefresh()
+                (gone, kept)
+              finally manager.release(old)
+            rd.listAll()
+            (gone.nonEmpty, keptWhileAcquired, gone.values.exists(isLocal(rd, _)), numDocs(manager))
+    yield res should be ((true, true, false, 10))
+
+  atest("closing the manager releases every hold"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (dir, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          add(writer, "u", 5)
+          publisher.publish()
+          val first = rd.readCheckpoint().get
+          val manager = new AspenNrtReaderManager(rd)
+          val reader = manager.acquire()
+          try
+            val heldBefore = manager.heldLocal
+            writer.forceMerge(1)
+            publisher.publish()
+            // The deleted .si files are not open: only the manager's hold keeps them
+            val goneSi = deletedSince(first, dir).filter(_._1.endsWith(".si")).values.toSet
+            manager.close()
+            rd.listAll() // sweeps
+            (heldBefore, goneSi.nonEmpty, manager.heldLocal, goneSi.exists(isLocal(rd, _)))
+          finally manager.release(reader)
+    yield res should be ((1, true, 0, false))

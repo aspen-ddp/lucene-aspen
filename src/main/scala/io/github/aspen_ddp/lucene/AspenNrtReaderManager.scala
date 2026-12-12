@@ -14,6 +14,7 @@ import java.nio.file.NoSuchFileException
 import java.util.concurrent.{ConcurrentHashMap, ExecutorService}
 import scala.collection.mutable
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 /** The reader side of near-real-time visibility: a `ReferenceManager` whose reader shows the newer of the index's
   * newest commit and its NRT checkpoint (published by an `AspenNrtPublisher`), so it sees uncommitted documents.
@@ -24,6 +25,11 @@ import scala.jdk.CollectionConverters.*
   * and the refresh starts again, which then shows a newer checkpoint or the newest commit; a second gone file in one
   * refresh keeps the current reader, and the next refresh retries. The constructor fails if nothing can be opened:
   * `IndexNotFoundException` with neither a commit nor a usable checkpoint. Other failures propagate.
+  *
+  * Over a mirror-mode directory the newest commit is the file table's, and a winner is shown only once it is local: a
+  * commit once the mirror shows it (the refresh starts its download), a checkpoint once the manager has downloaded its
+  * files. Until then the current reader stays; a download that fails but for a gone file (cancelled, say) is tried
+  * again at the next refresh. A checkpoint's local copies are held from the sweep while a reader on it is open.
   *
   * `executor`, if given, opens segment readers in parallel. Nothing depends on close: a reader's open files are
   * registered under `directory`'s lease, which expires on its own. See docs/Design.md
@@ -46,6 +52,17 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
   /** Tests: how many writer epochs have a view holding files */
   private[lucene] def heldViews: Int = synchronized(views.size)
 
+  /** Mirror mode: the release of each hold on local copies, of a checkpoint downloading or opening or shown by a reader
+    * still open. Released by that reader's closed listener, at once if no reader opens, and all by `afterClose`
+    */
+  private val localHolds = ConcurrentHashMap.newKeySet[() => Unit]()
+
+  /** Whether `directory` mirrors the index locally: a checkpoint is then shown only once its files are local */
+  private val mirrored = directory.options.mirror.isDefined
+
+  /** Tests: how many holds on local copies are taken */
+  private[lucene] def heldLocal: Int = localHolds.size
+
   /** Tests: how many checkpoints were skipped */
   private[lucene] def skippedCount: Int = synchronized(skips)
 
@@ -60,6 +77,12 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
   override protected def tryIncRef(reference: DirectoryReader): Boolean = reference.tryIncRef()
 
   override protected def getRefCount(reference: DirectoryReader): Int = reference.getRefCount
+
+  /** Releases every hold on local copies: a reader still acquired reads its files on, remotely once they are gone */
+  override protected def afterClose(): Unit =
+    localHolds.asScala.toVector.foreach: release =>
+      localHolds.remove(release)
+      release()
 
   /** A reader on the newest commit or checkpoint if it is not what `old` shows, else `None`. With no `old` reader (the
     * constructor) a second gone file is thrown rather than giving `None`
@@ -77,11 +100,13 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
         case None => done = true
         case Some(target) =>
           try
-            val reader = target match
-              case Shown.Commit(generation) => openCommit(generation, old)
-              case _: Shown.Checkpoint => openCheckpoint(record.get, old)
-            track(reader, target)
-            result = Some(reader)
+            val opened = target match
+              case Shown.Commit(generation) =>
+                commitToOpen(generation, old.isEmpty).map(g => openCommit(g, old) -> Shown.Commit(g))
+              case checkpoint: Shown.Checkpoint =>
+                openCheckpoint(record.get, old).map(_ -> checkpoint)
+            opened.foreach((reader, shown) => track(reader, shown))
+            result = opened.map(_._1)
             done = true
           catch
             case e: IOException if isGone(e) =>
@@ -98,16 +123,65 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
                 done = true
     result
 
+  /** The commit to open when `generation` is the newest: itself, unless the mirror does not show it yet. Then the
+    * mirror is told to download it (by `listAll`) and the current reader stays (`None`); the constructor, which has
+    * none to keep, opens it at once, reading remotely what is not yet local
+    */
+  private def commitToOpen(generation: Long, constructing: Boolean): Option[Long] =
+    if !mirrored || directory.shownCommitGeneration.exists(_ >= generation) then Some(generation)
+    else
+      directory.listAll() // starts or advances the download of the newest commit
+      Option.when(constructing)(generation)
+
   /** Opens commit `generation` in the directory itself */
   private def openCommit(generation: Long, old: Option[DirectoryReader]): DirectoryReader =
     val infos = SegmentInfos.readCommit(directory,
       IndexFileNames.fileNameFromGeneration(IndexFileNames.SEGMENTS, "", generation))
     StandardDirectoryReader.open(directory, infos, reusable(old, infos), null, executor.orNull)
 
+  /** Opens `record`'s point; in mirror mode only once its files are local, else `None` to keep the current reader. Its
+    * local copies are held from before the download until the reader opened is closed, or at once if none is
+    */
+  private def openCheckpoint(record: NrtCheckpoint, old: Option[DirectoryReader]): Option[DirectoryReader] =
+    if !mirrored then Some(openView(record, old))
+    else
+      val held = directory.holdLocal(record.files.map(_._2.fileId).toSet)
+      localHolds.add(held)
+      val release = () =>
+        localHolds.remove(held)
+        held()
+      try
+        if downloaded(record, old.isEmpty) then
+          val reader = openView(record, old)
+          reader.getReaderCacheHelper.addClosedListener(_ => release())
+          Some(reader)
+        else
+          release()
+          None
+      catch
+        case e: Throwable =>
+          release()
+          throw e
+
+  /** Mirror mode: makes `record`'s files local; false if the download failed but for a gone file (`Cancelled`, say),
+    * which keeps the current reader until the next refresh tries again. A gone file is thrown, and so is any failure
+    * while `constructing`
+    */
+  private def downloaded(record: NrtCheckpoint, constructing: Boolean): Boolean =
+    try
+      directory.ensureLocal(record.files)
+      true
+    catch
+      case e: IOException if isGone(e) => throw e
+      case NonFatal(e) if !constructing =>
+        logger.info(s"Keeping the current reader of $directory: NRT checkpoint (${record.epoch}, ${record.version}) " +
+          s"is not local, the next refresh tries again ($e)")
+        false
+
   /** Opens `record`'s point through its epoch's view, which resolves its names to the entries it records. The record's
     * names are held while it opens; then each new segment reader holds its own files until it is closed
     */
-  private def openCheckpoint(record: NrtCheckpoint, old: Option[DirectoryReader]): DirectoryReader =
+  private def openView(record: NrtCheckpoint, old: Option[DirectoryReader]): DirectoryReader =
     val view = holdFiles(record.epoch, record.files)
     try
       val bytes = new ByteBuffersDataInput(java.util.List.of(ByteBuffer.wrap(record.segmentInfos)))
