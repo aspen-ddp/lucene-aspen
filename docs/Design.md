@@ -66,7 +66,9 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   writes are durable once it closes). `close` completes only the file the output created: an entry of the name with
   another file id (deleted and created again) is `NoSuchFileException`. An output created while `write.lock` is held
   keeps that lock's fence to the end, so after the lock is released or taken over its flushes and `close` fail
-  `WriterFenced` and its file stays `Writing`; it never completes unfenced.
+  `WriterFenced` and its file stays `Writing`; it never completes unfenced. Conversely an output created before this
+  directory obtained `write.lock` holds no fence and stays unfenced for its whole life, even once the lock is held.
+  Lucene's `IndexWriter` always obtains the lock before it creates any output, so this does not arise with it.
 - Each lock is a fence object, as in amoeba-disk (`Fence.obtain`, `AspenLock`). Its first use allocates the fence
   DataObject (epoch 0, released) and inserts its pointer under the lock's name in the `locks` tree in one transaction
   (`requireDoesNotExist`); a racing first use re-reads and uses the winner's. Taking the lock overwrites the fence with
