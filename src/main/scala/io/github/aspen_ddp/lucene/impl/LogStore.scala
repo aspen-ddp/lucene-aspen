@@ -1,14 +1,14 @@
 package io.github.aspen_ddp.lucene.impl
 
-import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, ObjectReader, StopRetrying, Transaction,
-  TransactionOutcomeUnknown}
-import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, ObjectReader, StopRetrying, Transaction}
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
-import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, KeyAlreadyExists, ObjectRevision, Value}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LogPosition, UnsupportedContentIda}
 
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import scala.collection.mutable.ArrayBuffer
 import scala.concurrent.{ExecutionContext, Future}
 
@@ -112,37 +112,77 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
   /** Commits one batch laid out by `LogFrames.layout`: one transaction, guarded by `fence`, appending `layout.tail` at
     * `tail` (required exactly when the tail is not empty), allocating each new segment on the content allocator with
     * its bytes and inserting its segment key. A batch that appends nothing rewrites the state key at `stateRevision`
-    * with the bytes it holds, as its pin. Aborted attempts are retried; one that aborted because the fence moved ends
-    * `WriterFenced`. An attempt of unknown outcome ends the batch with an `IOException`: it may have committed, and
-    * retrying it blindly could write the batch twice
+    * with the bytes it holds, as its pin. Aborted attempts and attempts of unknown outcome are retried until
+    * `ioTimeout`; one that aborted because the fence moved ends `WriterFenced`. Before each retry, an earlier attempt
+    * that committed is recognised by the revision its transaction left (`committedEarlier`), so a batch is never
+    * written twice
     */
   def commitBatch(fence: FenceHolder, layout: Layout, tail: Option[AppendPosition], state: Array[Byte],
                   stateRevision: ObjectRevision): Future[BatchCommitted] =
     require(layout.tail.isEmpty == tail.isEmpty, "an append position is needed exactly when the batch has a tail")
+    require(tail.nonEmpty || layout.newSegments.nonEmpty, "a batch writes something")
+    // What each attempt sent would leave, by its transaction's revision: the revision of the tail segment, or of the
+    // first new segment key, once that attempt committed
+    val sent = new ConcurrentHashMap[ObjectRevision, BatchCommitted]()
+    val firstKey = Keys.logSegmentKey(name, layout.newSegments.headOption.map(_._1).getOrElse(0L))
     index.contentAllocator.flatMap: content =>
-      retrying(_.isInstanceOf[InitialNodeAlreadyExists]): _ =>
-        guarded(fence)(client.transact: tx =>
-          given Transaction = tx
-          fence.guard(tx)
-          // The append at the revision held is the pin when there is one
-          val appended = tail.map(at => tx.append(at, DataBuffer(layout.tail)))
-          val pin = Option.when(appended.isEmpty)(TKVLInsert(stateKey, Value(state), requiredRevision = Some(stateRevision)))
-          for
-            created <- allocateAll(content, layout.newSegments)
-            inserts = created.map(s => TKVLInsert(Keys.logSegmentKey(name, s.number), Value(s.pointer.toArray),
-              requireDoesNotExist = true)).toList ++ pin
-            _ <- logs(timed).prepareUpdates(inserts, Nil)
-          yield BatchCommitted(appended, created, pin.map(_ => tx.revision)))
-        .recoverWith:
-          // Task 4 recognises an attempt of unknown outcome by the state it would leave; until then it breaks the log
-          case e: TransactionOutcomeUnknown =>
-            Future.failed(StopRetrying(new IOException(s"A batch of log $name has an unknown outcome", e)))
-          case e: AppendNotSupported => Future.failed(StopRetrying(new UnsupportedContentIda(e.ida.toString)))
-          case e: KeyAlreadyExists =>
-            // Only another writer adds segments: one that took the fence over, unless the log is damaged
-            FileTable.fencedBy(client, options, fence).flatMap: fenced =>
-              Future.failed(StopRetrying(fenced.getOrElse(
-                new IOException(s"Log $name already holds a segment this batch creates", e))))
+      retrying(_.isInstanceOf[InitialNodeAlreadyExists]): n =>
+        val earlier = if n == 1 then Future.successful(None) else committedEarlier(fence, tail, firstKey, sent)
+        earlier.flatMap:
+          case Some(committed) => Future.successful(committed)
+          case None =>
+            guarded(fence)(client.transact: tx =>
+              given Transaction = tx
+              fence.guard(tx)
+              // The append at the revision held is the pin when there is one
+              val appended = tail.map(at => tx.append(at, DataBuffer(layout.tail)))
+              val pin = Option.when(appended.isEmpty)(
+                TKVLInsert(stateKey, Value(state), requiredRevision = Some(stateRevision)))
+              for
+                created <- allocateAll(content, layout.newSegments)
+                inserts = created.map(s => TKVLInsert(Keys.logSegmentKey(name, s.number), Value(s.pointer.toArray),
+                  requireDoesNotExist = true)).toList ++ pin
+                _ <- logs(timed).prepareUpdates(inserts, Nil)
+              yield
+                val committed = BatchCommitted(appended, created, pin.map(_ => tx.revision))
+                sent.put(tx.revision, committed)
+                committed)
+            .recoverWith:
+              case e: AppendNotSupported => Future.failed(StopRetrying(new UnsupportedContentIda(e.ida.toString)))
+              // Only another writer adds segments: one that took the fence over, unless the log is damaged
+              case e: KeyAlreadyExists => fencedOr(fence, new IOException(
+                s"Log $name already holds a segment this batch creates", e))
+              // Only another writer rewrites the state: one that took the fence over, unless the log is damaged
+              case e: KeyNotAtRevision => fencedOr(fence, new IOException(
+                s"The state of log $name changed under a batch", e))
+
+  /** The batch an earlier attempt of `commitBatch` committed, if one did. A batch with a tail is recognised by the tail
+    * segment's revision being one an attempt sent (as `AspenIndexOutput.append` does), one without by its first new
+    * segment key's revision; the batch is one transaction, so either proves all of it. A tail segment or segment key
+    * changed by no attempt was changed by another writer: `WriterFenced` if the fence moved, else an `IOException`
+    */
+  private def committedEarlier(fence: FenceHolder, tail: Option[AppendPosition], firstKey: Key,
+                               sent: ConcurrentHashMap[ObjectRevision, BatchCommitted]): Future[Option[BatchCommitted]] =
+    val reader = settled()
+    tail match
+      case Some(at) =>
+        reader.readAppendPosition(at.pointer).flatMap: p =>
+          Option(sent.get(p.revision)) match
+            case Some(committed) => Future.successful(Some(committed.copy(tail = Some(p))))
+            case None if p.revision == at.revision => Future.successful(None)
+            case None => fencedOr(fence, new IOException(s"The last segment of log $name changed under a batch"))
+      case None =>
+        logs(reader).get(firstKey).flatMap:
+          case None => Future.successful(None)
+          case Some(vs) =>
+            Option(sent.get(vs.revision)) match
+              case Some(committed) => Future.successful(Some(committed))
+              case None => fencedOr(fence, new IOException(s"Log $name already holds a segment this batch creates"))
+
+  /** Stops retrying with `WriterFenced` if the fence moved, else with `otherwise` */
+  private def fencedOr[T](fence: FenceHolder, otherwise: IOException): Future[T] =
+    FileTable.fencedBy(client, options, fence).flatMap: fenced =>
+      Future.failed(StopRetrying(fenced.getOrElse(otherwise)))
 
   /** Allocates the segments one after the other, within the caller's transaction */
   private def allocateAll(content: io.github.aspen_ddp.aspen.client.ObjectAllocator, segments: Seq[(Long, Array[Byte])])

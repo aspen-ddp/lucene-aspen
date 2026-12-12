@@ -1,9 +1,12 @@
 package io.github.aspen_ddp.lucene
 
+import io.github.aspen_ddp.aspen.TestNetwork
+import io.github.aspen_ddp.aspen.common.transaction.{DataUpdate, KeyValueUpdate, TransactionDescription}
 import io.github.aspen_ddp.lucene.impl.{Blocking, Keys}
 import org.apache.lucene.store.{Lock, LockObtainFailedException}
 
 import scala.concurrent.duration.*
+import java.util.concurrent.{CyclicBarrier, Executors}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.util.{Random, Try}
 
@@ -29,6 +32,35 @@ class AspenLogSuite extends LuceneAspenSuite:
 
   private def causes(e: Throwable): List[Throwable] =
     Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).toList
+
+  private def tclient = net.client.asInstanceOf[TestNetwork.TClient]
+
+  /** A batch transaction of the log `name`: it appends to a segment or writes a segment key */
+  private def isBatchOf(name: String)(txd: TransactionDescription): Boolean =
+    val prefix = Keys.logSegmentKey(name, 0).bytes.dropRight(java.lang.Long.BYTES)
+    txd.requirements.exists:
+      case _: DataUpdate => true
+      case kv: KeyValueUpdate => kv.requirements.exists(_.key.bytes.startsWith(prefix))
+      case _ => false
+
+  /** Runs `f` with the first batch transaction of log `name` committing but reported unknown, as FileTableSuite's
+    * `reportedUnknown` does; waits for `f` and checks that the report was used up
+    */
+  private def reportedUnknown[T](name: String)(f: => Future[T]): T =
+    val retried = new java.util.concurrent.atomic.AtomicInteger(0)
+    tclient.beforeRetry = _ =>
+      retried.incrementAndGet()
+      Future.unit
+    net.reportCommitAsUnknown(isBatchOf(name))
+    try
+      val r = await(f)
+      net.pendingUnknownCommits should be (0)
+      retried.get should be >= 1
+      r
+    finally tclient.beforeRetry = _ => Future.unit
+
+  /** The failure of `f`, as it failed */
+  private def failureOf(f: Future[?]): Throwable = Try(Await.result(f, 60.seconds)).failed.get
 
   /** Takes `write.lock` on `dir`, waiting while another instance's lease keeps it */
   private def takeLock(dir: AspenDirectory): Lock =
@@ -215,7 +247,7 @@ class AspenLogSuite extends LuceneAspenSuite:
             positions should be (positions.sorted)
             positions.distinct.size should be (200)
             readAll(log, LogPosition.Zero).map(_._1) should be (positions)
-            log.batchesSent should be < 200L
+            log.batchesCommitted should be < 200L
           finally lock.close()
         finally dir.close()
     yield res
@@ -232,13 +264,13 @@ class AspenLogSuite extends LuceneAspenSuite:
             log.end
             val joined = (0 until 10).map(i => log.enqueue(Seq(record(i, 100))))
             await(Future.sequence(joined.map(_._2))(using implicitly, executionContext))
-            log.batchesSent should be (1L)
+            log.batchesCommitted should be (1L)
             // A record over the limit is sent alone, its neighbours in batches of their own
             val big = log.enqueue(Seq(record(10, 5000)))
             val after = log.enqueue(Seq(record(11, 100)))
             await(after._2)
             await(big._2)
-            log.batchesSent should be (3L)
+            log.batchesCommitted should be (3L)
             readAll(log, LogPosition.Zero).map(_._1) should be (joined.flatMap(_._1) ++ big._1 ++ after._1)
           finally lock.close()
         finally dir.close()
@@ -267,3 +299,179 @@ class AspenLogSuite extends LuceneAspenSuite:
         finally dir.close()
     yield res
 
+
+  atest("concurrent appends share transactions"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        val pool = Executors.newFixedThreadPool(8)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            log.end
+            val barrier = new CyclicBarrier(8)
+            given ExecutionContext = ExecutionContext.fromExecutor(pool)
+            // 64 appends started at once from 8 threads
+            val started = Future.sequence((0 until 8).map: t =>
+              Future:
+                barrier.await()
+                (0 until 8).map(j => t * 8 + j).map(i => i -> log.append(record(i, 100 + i))))
+            val appended = await(started).flatten
+            val positions = appended.map((i, f) => i -> await(f)).toMap
+            positions.values.toSet.size should be (64)
+            log.batchesCommitted should be < 64L
+            val all = readAll(log, LogPosition.Zero)
+            all.map(_._1) should be (positions.values.toVector.sorted)
+            all.map(r => r._1 -> r._2.toVector).toMap should be (
+              positions.map((i, p) => p -> record(i, 100 + i).toVector))
+          finally lock.close()
+        finally
+          pool.shutdown()
+          dir.close()
+    yield res
+
+  atest("enqueue returns positions at once and its future completes once durable"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            // The linger holds the batch open, so nothing is durable when enqueue returns
+            val log = new AspenLog(dir, "tlog", "h1", LogOptions(linger = 1.second))
+            val before = log.end
+            val (positions, done) = log.enqueue(Seq(record(1, 100), record(2, 200)))
+            positions.size should be (2)
+            positions.head should be >= before
+            positions should be (positions.sorted)
+            done.isCompleted should be (false)
+            log.end should be (before)
+            await(done)
+            log.end should be > positions.last
+            log.readAt(positions(0)).toVector should be (record(1, 100).toVector)
+            log.readAt(positions(1)).toVector should be (record(2, 200).toVector)
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("an append reported unknown is neither lost nor duplicated"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val log = new AspenLog(dir, "tlog", "h1")
+            log.end should be (LogPosition.Zero)
+            // (b) The log is empty: the batch only starts a new segment
+            val p1 = reportedUnknown("tlog")(log.append(record(1, 100)))
+            // (a) The batch appends to the current segment
+            val p2 = reportedUnknown("tlog")(log.append(record(2, 200)))
+            // And the log goes on appending
+            val p3 = await(log.append(record(3, 300)))
+            val expected = Vector(p1 -> record(1, 100).toVector, p2 -> record(2, 200).toVector,
+              p3 -> record(3, 300).toVector)
+            readAll(log, LogPosition.Zero).map(r => (r._1, r._2.toVector)) should be (expected)
+            // A fresh handle sees each record once
+            val fresh = new AspenLog(dir, "tlog", "h1")
+            fresh.end should be (log.end)
+            readAll(fresh, LogPosition.Zero).map(r => (r._1, r._2.toVector)) should be (expected)
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  atest("a batch sent after a takeover fails WriterFenced and is not replayed"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, fast)
+        val b = open(index, fast)
+        try
+          a.obtainLock(AspenDirectory.WriteLock)
+          val logA = new AspenLog(a, "tlog", "h1")
+          val records = (0 until 10).map(i => record(i, 150))
+          val kept = records.map(r => await(logA.append(r)))
+          val endA = logA.end
+          a.stopLeaseRenewal()
+          val lock = takeLock(b)
+          try
+            val failure = failureOf(logA.append(record(10, 150)))
+            failure.isInstanceOf[WriterFenced] should be (true)
+            failureOf(logA.append(record(11, 150))) should be theSameInstanceAs failure
+            Try(logA.enqueue(Seq(record(12, 150)))).failed.get should be theSameInstanceAs failure
+            val logB = new AspenLog(b, "tlog", "h1")
+            readAll(logB, LogPosition.Zero).map(r => (r._1, r._2.toVector)) should be (
+              kept.zip(records.map(_.toVector)))
+            logB.end should be (endA)
+          finally lock.close()
+        finally
+          a.close()
+          b.close()
+    yield res
+
+  atest("a broken log fails every later call with the same cause"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, fast)
+        val b = open(index, fast)
+        try
+          a.obtainLock(AspenDirectory.WriteLock)
+          // Small batches, so that batches queue behind the one in flight
+          val logA = new AspenLog(a, "tlog", "h1", LogOptions(maxBatchBytes = 1000))
+          val kept = await(logA.append(record(0, 100)))
+          a.stopLeaseRenewal()
+          val lock = takeLock(b)
+          try
+            val appends = (1 to 20).map(i => logA.append(record(i, 400)))
+            val enqueued = (21 to 25).map(i => logA.enqueue(Seq(record(i, 400))))
+            val cause = failureOf(appends.head)
+            cause.isInstanceOf[WriterFenced] should be (true)
+            // The batch in flight and every queued one fail with the breaking cause
+            appends.foreach(f => failureOf(f) should be theSameInstanceAs cause)
+            enqueued.foreach(e => failureOf(e._2) should be theSameInstanceAs cause)
+            // So does every later call
+            failureOf(logA.append(record(30, 10))) should be theSameInstanceAs cause
+            failureOf(logA.append(Seq(record(31, 10), record(32, 10)))) should be theSameInstanceAs cause
+            Try(logA.enqueue(Seq(record(33, 10)))).failed.get should be theSameInstanceAs cause
+            Try(logA.end).failed.get should be theSameInstanceAs cause
+            Try(logA.start).failed.get should be theSameInstanceAs cause
+            Try(logA.read(LogPosition.Zero)).failed.get should be theSameInstanceAs cause
+            Try(logA.readAt(kept)).failed.get should be theSameInstanceAs cause
+            failureOf(logA.trimBefore(kept)) should be theSameInstanceAs cause
+            readAll(new AspenLog(b, "tlog", "h1"), LogPosition.Zero).map(_._1) should be (Vector(kept))
+          finally lock.close()
+        finally
+          a.close()
+          b.close()
+    yield res
+
+  atest("a batch that only starts a segment, sent after a successor wrote the log, fails WriterFenced"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, fast)
+        val b = open(index, fast)
+        try
+          a.obtainLock(AspenDirectory.WriteLock)
+          val logA = new AspenLog(a, "tlog", "h1")
+          logA.end should be (LogPosition.Zero)
+          a.stopLeaseRenewal()
+          val lock = takeLock(b)
+          try
+            // B's first batch rewrites the state key and creates segment 0, both of which A's batch would write
+            val logB = new AspenLog(b, "tlog", "h1")
+            val kept = await(logB.append(record(1, 100)))
+            val failure = failureOf(logA.append(record(2, 100)))
+            failure.isInstanceOf[WriterFenced] should be (true)
+            readAll(logB, LogPosition.Zero).map(r => (r._1, r._2.toVector)) should be (
+              Vector(kept -> record(1, 100).toVector))
+          finally lock.close()
+        finally
+          a.close()
+          b.close()
+    yield res

@@ -32,10 +32,11 @@ trait LogCursor extends Iterator[(LogPosition, Array[Byte])] with java.io.Closea
   * takes the lock over (or the lock is released) appends fail `WriterFenced`.
   *
   * Appends are batched, one batch in flight; each batch is one Aspen transaction, so a log never holds part of one.
-  * A batch that fails, or whose outcome is unknown, fails every append in it and breaks the log: every later call fails
-  * with the same cause, and the owner opens the log anew. Reads are settled, so a successor writer sees every batch an
-  * earlier one committed. Blocking calls wait for the bind for up to `ioTimeout` × 4. See "Design: the core log" in
-  * docs/superpowers/specs/2026-12-12-durable-translog-design.md
+  * An attempt of unknown outcome is recognised by the state it leaves before it is retried. A batch that fails, or whose
+  * outcome stays unknown past `ioTimeout`, fails every append in it and every queued one, and breaks the log: every
+  * later call fails with the same cause, and the owner opens the log anew. Reads are settled, so a successor writer
+  * sees every batch an earlier one committed. Blocking calls wait for the bind for up to `ioTimeout` × 4. See "Design:
+  * the core log" in docs/superpowers/specs/2026-12-12-durable-translog-design.md
   */
 final class AspenLog(directory: AspenDirectory, val name: String, val historyId: String,
                      options: LogOptions = LogOptions()) extends Logging:
@@ -82,13 +83,13 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   private val queue = mutable.Queue.empty[Batch]
   private var inFlight = false
   private var lingering = false
-  private var sent = 0L
+  private var committedCount = 0L
 
   /** Tests: runs once a failed bind has failed its waiting appends, before its own future fails */
   @volatile private[lucene] var afterBindFailed: () => Unit = () => ()
 
-  /** Tests: the batches sent so far */
-  private[lucene] def batchesSent: Long = lock.synchronized(sent)
+  /** Tests: the batches committed so far */
+  private[lucene] def batchesCommitted: Long = lock.synchronized(committedCount)
 
   // --- binding
 
@@ -236,7 +237,6 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   /** Under `lock`: commits `batch` after the durable end */
   private def send(batch: Batch): Unit =
     inFlight = true
-    sent += 1
     batch.closed = true
     val base = durableEnd
     val inSegment = durableInSegment
@@ -273,6 +273,7 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
           else
             appendAt = committed.tail
           committed.stateRevision.foreach(r => stateRevision = Some(r))
+          committedCount += 1
           inFlight = false
         batch.joined.foreach(_.trySuccess(()))
         lock.synchronized(pumpLocked())
@@ -356,7 +357,9 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
 
   /** Frees the records before `position`. Not built yet */
   def trimBefore(position: LogPosition): Future[Unit] =
-    Future.failed(new UnsupportedOperationException(s"Trimming log $name is not supported yet"))
+    lock.synchronized(broken) match
+      case Some(e) => Future.failed(e)
+      case None => Future.failed(new UnsupportedOperationException(s"Trimming log $name is not supported yet"))
 
   /** Failures as callers see them: `IOException`s, and `IllegalStateException` / `IllegalArgumentException` for misuse */
   private def asReported(e: Throwable): Throwable = e match
