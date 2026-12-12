@@ -42,17 +42,27 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
   def block(chunk: Int, block: Int): Future[Array[Byte]] =
     cache.get(key(chunk, block), loadOne(chunk, block))
 
-  /** Copies the file's bytes `[pos, pos + len)` into `dst` from `off` */
-  def read(pos: Long, dst: Array[Byte], off: Int, len: Int): Future[Unit] =
+  /** The blocks covering the file's bytes `[pos, pos + len)`, each with the file position it starts at, once every one
+    * of them has loaded. Nothing is copied anywhere: the caller copies them (`copy`) after waiting, so a failed or
+    * abandoned read never writes into its buffer later
+    */
+  def blocks(pos: Long, len: Int): Future[Vector[(Long, Array[Byte])]] =
     require(pos >= 0 && len >= 0 && pos + len <= length, s"read of [$pos, ${pos + len}) outside [0, $length)")
+    Future.sequence(fetch(pos, len, onlyMissing = false).map((c, b, f) => f.map(blockStart(c, b) -> _)))
+
+  /** Copies the file's bytes `[pos, pos + len)` from `loaded` (as `blocks(pos, len)` returned them) into `dst` from
+    * `off`
+    */
+  def copy(loaded: Vector[(Long, Array[Byte])], pos: Long, dst: Array[Byte], off: Int, len: Int): Unit =
     val end = pos + len
-    val copies = fetch(pos, len, onlyMissing = false).map: (c, b, f) =>
-      f.map: data =>
-        val start = blockStart(c, b)
-        val from = math.max(pos, start)
-        val to = math.min(end, start + data.length)
-        System.arraycopy(data, (from - start).toInt, dst, off + (from - pos).toInt, (to - from).toInt)
-    Future.sequence(copies).map(_ => ())
+    loaded.foreach: (start, data) =>
+      val from = math.max(pos, start)
+      val to = math.min(end, start + data.length)
+      System.arraycopy(data, (from - start).toInt, dst, off + (from - pos).toInt, (to - from).toInt)
+
+  /** Copies the file's bytes `[pos, pos + len)` into `dst` from `off`, once all of them have loaded */
+  def read(pos: Long, dst: Array[Byte], off: Int, len: Int): Future[Unit] =
+    blocks(pos, len).map(copy(_, pos, dst, off, len))
 
   /** Starts loading the blocks covering `[pos, pos + len)`, clipped to the file, that are not cached */
   def prefetch(pos: Long, len: Long): Unit =

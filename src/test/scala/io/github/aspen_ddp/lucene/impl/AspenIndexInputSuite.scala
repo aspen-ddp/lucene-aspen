@@ -437,3 +437,24 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
       failed.getMessage should be ("boom")
       retried.toList should be (List[Byte](9))
       cache.stats should be ((hits = 9L, misses = 3L))
+
+  atest("a bulk read that fails writes nothing into the caller's buffer afterwards"):
+    val cache = new BlockCache(1L << 20)
+    val entry = FileEntry(UUID.randomUUID(), FileState.Complete, 1024L, 4096, 1, null)
+    // Both blocks are being loaded already, so the read takes them from the cache and never reads Aspen
+    val first = Promise[Array[Byte]]()
+    val second = Promise[Array[Byte]]()
+    cache.get(BlockKey(entry.fileId, 0, 0, 512), first.future)
+    cache.get(BlockKey(entry.fileId, 0, 512, 512), second.future)
+    val chunks = new ChunkReader(entry, Vector(null), null, cache, 512)(using executionContext)
+    val dst = new Array[Byte](1024)
+    val read = chunks.read(0, dst, 0, 1024)
+    first.failure(new IOException("boom"))
+    for
+      failure <- read.failed
+      _ = second.success(Array.fill[Byte](512)(7))
+      _ <- second.future
+      _ <- blockingly(Thread.sleep(100))
+    yield
+      failure.getMessage should be ("boom")
+      dst.forall(_ == 0) should be (true)

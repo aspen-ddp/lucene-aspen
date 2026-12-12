@@ -135,7 +135,8 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
         left -= k
       else if left > file.options.blockSize then
         ensureOpen()
-        file.await(chunks.read(abs, dst, off, left))
+        // Copied here, after the wait: a read that failed or timed out leaves `dst` alone
+        chunks.copy(file.await(chunks.blocks(abs, left)), abs, dst, off, left)
         if readAhead then chunks.prefetchAfter(abs + left - 1, file.options.readAheadBlocks)
         left = 0
       else

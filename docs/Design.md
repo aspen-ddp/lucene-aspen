@@ -124,8 +124,9 @@ chunk except a file's last is full, so the chunk for an offset is a division.
   so the next read retries. Written bytes never change and file ids are never reused, so blocks are never invalidated,
   only evicted.
 - An input holds the bytes of its current block, so `readByte` and short reads copy from it without a cache lookup.
-  A read of more than a block reads all its blocks at once through the cache. Reads block the caller, bounded by
-  `ioTimeout`; every failure is an `IOException`.
+  A read of more than a block reads all its blocks at once through the cache, and copies them into the caller's buffer
+  only once all have loaded, on the caller's thread, so a read that failed or timed out never writes into it later.
+  Reads block the caller, bounded by `ioTimeout`; every failure is an `IOException`.
 - **Read-ahead:** an input opened with `DataAccessHint.SEQUENTIAL` or a merge context (`updateIOContext` changes it)
   starts loading the `readAheadBlocks` (default 8) blocks after each block it loads, without waiting.
   `prefetch(offset, length)` starts loading the blocks covering the range that are not cached. `isLoaded` is unknown.
