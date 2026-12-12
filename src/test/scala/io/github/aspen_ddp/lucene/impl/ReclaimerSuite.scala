@@ -10,7 +10,7 @@ import org.apache.lucene.store.IOContext
 import java.io.IOException
 import java.nio.file.NoSuchFileException
 import java.util.UUID
-import scala.concurrent.Future
+import scala.concurrent.{Await, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Random
 
@@ -132,7 +132,7 @@ class ReclaimerSuite extends LuceneAspenSuite:
       freed should be (ReclaimReport(filesFreed = 1, filesPinned = 0, leasesRemoved = 0))
       readersGone should be (true)
 
-  atest("a registration racing the free either pins the file or fails NoSuchFileException"):
+  atest("a registration or an open racing the free either pins the file or fails NoSuchFileException"):
     for
       s <- setup()
       reader <- started(s.index, opts)
@@ -142,22 +142,36 @@ class ReclaimerSuite extends LuceneAspenSuite:
           for
             entry <- write(s, name, 5000)
             chunks <- s.table.chunkPointers(entry, client)
+            // Odd rounds open an input, which looks the entry up before the delete and registers during the pass, so
+            // AspenIndexInput's mapping of a freed readers object is exercised too
+            lookedUp = Promise[Unit]()
+            go = Promise[Unit]()
+            opening = Option.when(i % 2 == 1)(blockingly(AspenIndexInput.open(name, s.index, s.table, reader,
+              opts.copy(blockCache = new BlockCache(1L << 24)), IOContext.DEFAULT, afterLookup = () =>
+                lookedUp.success(())
+                Await.ready(go.future, 30.seconds))(using executionContext)))
+            _ <- if opening.isDefined then lookedUp.future else Future.unit
             _ <- s.table.delete(name, None)
             run = s.reclaimer.runOnce()
             // Started at staggered points of the pass, so that some land before the free and some after it
-            reg = blockingly(Thread.sleep((i % 10) * 2L)).flatMap(_ => reader.register(entry))
-              .map(Right(_)).recover { case e: NoSuchFileException => Left(e) }
+            reg = blockingly(Thread.sleep((i % 10) * 2L)).flatMap: _ =>
+              opening match
+                case None => reader.register(entry).map(r => () => reader.unregister(r))
+                case Some(in) =>
+                  go.success(())
+                  in.map(input => () => blockingly(input.close()))
+            .map(Right(_)).recover { case e: NoSuchFileException => Left(e) }
             r <- reg
             _ <- run
             readersGone <- gone(entry.readers)
             chunksGone <- Future.sequence(chunks.map(gone))
             outcome <- r match
-              case Right(registration) =>
+              case Right(release) =>
                 // Registered: the file must still be there, readable, until the registration goes
                 if readersGone || chunksGone.exists(identity) then Future.successful("freed while registered")
                 else
                   for
-                    _ <- reader.unregister(registration)
+                    _ <- release()
                     _ <- s.reclaimer.runOnce()
                     after <- gone(entry.readers)
                   yield if after then "pinned" else "not freed after close"

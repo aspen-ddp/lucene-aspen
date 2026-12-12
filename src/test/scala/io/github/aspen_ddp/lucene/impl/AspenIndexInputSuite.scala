@@ -458,3 +458,62 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
     yield
       failure.getMessage should be ("boom")
       dst.forall(_ == 0) should be (true)
+
+  atest("a read of a freed chunk under a registration of an earlier lease generation is LeaseLost"):
+    val bytes = randomBytes(9000)
+    for
+      index <- newIndex()
+      t = new FileTable(index, opts)
+      _ <- write(index, t, "f", bytes)
+      // Never lost by its own clock: only the generation can tell
+      lm = new LeaseManager(index, opts, () => 0L)
+      _ <- lm.start()
+      _ = lm.pauseRenewal()
+      in <- open(index, t, lm, "f")
+      // The lease is removed (as the reclaimer removes an expired one); the next renewal re-inserts it, a new generation
+      vs <- index.leases.get(Keys.leaseKey(lm.instanceId))
+      _ <- client.transact: tx =>
+        given io.github.aspen_ddp.aspen.client.Transaction = tx
+        index.leases.prepareUpdates(Nil, Nil, deletesAtRevision = List(Keys.leaseKey(lm.instanceId) -> vs.get.revision))
+      _ <- lm.renewNow()
+      entry <- t.lookup("f", client).map(_.get)
+      ptrs <- t.chunkPointers(entry, client)
+      st <- client.read(ptrs(1))
+      _ <- client.transact: tx =>
+        tx.setRefcount(ptrs(1), st.refcount, st.refcount.update(0))
+        Future.unit
+      failure <- blockingly:
+        try { in.seek(5000); in.readByte(); None } catch case e: IOException => Some(e)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      lm.isLost should be (false)
+      (in.registration.generation, lm.generation) should be ((0L, 1L))
+      failure.get shouldBe a [LeaseLost]
+
+  atest("clones read concurrently from several threads, missing the cache at once"):
+    val bytes = randomBytes(40000, seed = 5)
+    val cache = new BlockCache(1L << 24)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f", cache)
+      clones = (0 until 8).map(_ => in.clone())
+      start = new java.util.concurrent.CountDownLatch(1)
+      results <- Future.sequence(clones.zipWithIndex.map: (c, i) =>
+        blockingly:
+          start.await()
+          val rnd = new Random(i)
+          (0 until 200).forall: _ =>
+            val pos = rnd.nextInt(bytes.length)
+            val len = rnd.nextInt(math.min(1500, bytes.length - pos) + 1)
+            val buf = new Array[Byte](len)
+            c.seek(pos)
+            c.readBytes(buf, 0, len)
+            java.util.Arrays.equals(buf, java.util.Arrays.copyOfRange(bytes, pos, pos + len))
+      .toList.prepended(blockingly(start.countDown()).map(_ => true)))
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      results.forall(identity) should be (true)
+      cache.stats.misses should be <= cache.stats.hits
+

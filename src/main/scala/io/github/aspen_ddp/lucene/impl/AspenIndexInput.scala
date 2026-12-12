@@ -186,14 +186,16 @@ object AspenIndexInput extends Logging:
   /** Opens `name`: looks up its entry, registers in its readers object, then reads its chunk pointers. A missing entry,
     * or a readers object that has been freed (the file was deleted and reclaimed), is `NoSuchFileException`; any other
     * failure, a timeout included, is an `IOException`. The input reads `[0, entry.length)` as looked up, so a file
-    * still being written is readable up to the length committed then
+    * still being written is readable up to the length committed then. `afterLookup` runs between the lookup and the
+    * registration (tests race a reclaim there)
     */
   def open(name: String, index: AspenIndex, table: FileTable, leases: LeaseManager, options: DirectoryOptions,
-           context: IOContext)(using ExecutionContext): AspenIndexInput =
+           context: IOContext, afterLookup: () => Unit = () => ())(using ExecutionContext): AspenIndexInput =
     val reader = index.client.withReadTimeout(options.ioTimeout)
     val timeout = options.ioTimeout * 2
     val what = s"opening ${index.name}/$name"
     val entry = Blocking.await(table.lookup(name, reader), timeout, what).getOrElse(throw new NoSuchFileException(name))
+    afterLookup()
     val registration =
       try Blocking.await(leases.register(entry), timeout, what)
       catch
