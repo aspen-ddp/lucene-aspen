@@ -11,6 +11,7 @@ import java.util.zip.CRC32
 import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
+import scribe.Logging
 
 /** Writes one file as a sequence of chunk objects. Bytes are buffered; a flush appends them to the current chunk and
   * starts a new chunk, as the allocation's initial content, in a transaction that also adds it to the file's entry.
@@ -21,9 +22,10 @@ import scala.util.control.NonFatal
   * and every further write, and `close`, throws `IOException`. See "Writing and committing" in docs/Design.md
   */
 final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, index: AspenIndex,
-                             fence: Option[FenceHolder], options: DirectoryOptions)
+                             fence: Option[FenceHolder], options: DirectoryOptions,
+                             local: Option[LocalStore] = None)
                             (using ExecutionContext)
-  extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", name):
+  extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", name) with Logging:
 
   private val client = index.client
   private val chunkSize = entry.chunkSize
@@ -41,6 +43,15 @@ final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, i
 
   private var closed = false
   private var broken = false
+
+  // The local mirror's temp, written ahead of Aspen on the caller's thread. A local failure only ends write-through
+  private var temp: Option[LocalTemp] =
+    local.flatMap: store =>
+      try Some(store.openTemp(entry.fileId))
+      catch
+        case NonFatal(e) =>
+          logger.warn(s"No local copy of $name: ${e.getMessage}")
+          None
 
   override def getFilePointer: Long = written
 
@@ -71,18 +82,42 @@ final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, i
   override def close(): Unit =
     if !closed then
       closed = true
-      if broken then throw new IOException(s"Output $name is broken by an earlier failure; the file was not completed")
-      flush()
-      guard(table.complete(name, entry.fileId, written, fence), 1, s"completing $name")
+      if broken then
+        abandonTemp()
+        throw new IOException(s"Output $name is broken by an earlier failure; the file was not completed")
+      try
+        flush()
+        guard(table.complete(name, entry.fileId, written, fence), 1, s"completing $name")
+      catch
+        case NonFatal(e) =>
+          abandonTemp()
+          throw e
+      commitTemp()
 
   private def ensureOpen(): Unit =
     if closed then throw new IOException(s"Output $name is closed")
     if broken then throw new IOException(s"Output $name is broken by an earlier failure")
 
+  private def abandonTemp(): Unit =
+    temp.foreach(_.abandon())
+    temp = None
+
+  private def commitTemp(): Unit =
+    temp.foreach: t =>
+      try t.commit()
+      catch case NonFatal(e) => logger.warn(s"Local copy of $name not kept: ${e.getMessage}")
+    temp = None
+
   private def flush(): Unit =
     if buffered > 0 then
       val data = java.util.Arrays.copyOf(buffer, buffered)
       buffered = 0
+      temp.foreach: t =>
+        try t.write(data, 0, data.length)
+        catch
+          case NonFatal(e) =>
+            logger.warn(s"Local write of $name failed, no local copy: ${e.getMessage}")
+            abandonTemp()
       guard(writeOut(data, 0), data.length / chunkSize + 2, s"writing $name")
 
   /** Waits for `f`, which is made of up to `ops` Aspen operations each bounded by `ioTimeout`. A failure breaks the
@@ -94,6 +129,7 @@ final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, i
     catch
       case NonFatal(e) =>
         broken = true
+        abandonTemp()
         throw e
 
   /** Sends `data` from `off`, splitting at chunk boundaries, one operation after the other */

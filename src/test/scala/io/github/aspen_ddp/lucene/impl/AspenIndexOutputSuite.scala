@@ -11,8 +11,15 @@ import scala.util.Random
 class AspenIndexOutputSuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(ioTimeout = 10.seconds, writeBufferSize = 1024, holder = "test")
 
-  private def output(index: AspenIndex, t: FileTable, name: String, fence: Option[FenceHolder] = None) =
-    t.create(name, fence).map(e => new AspenIndexOutput(name, e, t, index, fence, opts)(using executionContext))
+  private def output(index: AspenIndex, t: FileTable, name: String, fence: Option[FenceHolder] = None,
+                       local: Option[LocalStore] = None) =
+    t.create(name, fence).map(e => new AspenIndexOutput(name, e, t, index, fence, opts, local)(using executionContext))
+
+  private def withStore[T](index: AspenIndex)(f: LocalStore => Future[T]): Future[T] =
+    val store = LocalStore.open(os.temp.dir(), index.id)
+    f(store).transformWith(r => Future(store.close()).flatMap(_ => Future.fromTry(r)))
+
+  private def temps(store: LocalStore): Seq[os.Path] = os.list(store.dir).filter(_.last.endsWith(".tmp"))
 
   /** Writes `bytes` in odd-sized slices */
   private def writeAll(out: AspenIndexOutput, bytes: Array[Byte]): Unit =
@@ -200,3 +207,74 @@ class AspenIndexOutputSuite extends LuceneAspenSuite:
       failedWriting shouldBe a [java.nio.file.NoSuchFileException]
       afterWriting should be (a2)
       failedComplete shouldBe a [java.nio.file.NoSuchFileException]
+
+  atest("write-through: after close the local file holds the written bytes"):
+    val bytes = randomBytes(10000)
+    newIndex().flatMap: index =>
+      withStore(index): store =>
+        val t = new FileTable(index, opts)
+        for
+          out <- output(index, t, "a", local = Some(store))
+          _ <- blockingly:
+            writeAll(out, bytes)
+            out.close()
+          e <- t.lookup("a", client).map(_.get)
+        yield
+          store.isLocal(e.fileId) should be (true)
+          os.read.bytes(store.dir / e.fileId.toString) should be (bytes)
+          temps(store) should be (Seq.empty)
+
+  atest("no local file before close"):
+    newIndex().flatMap: index =>
+      withStore(index): store =>
+        val t = new FileTable(index, opts)
+        for
+          out <- output(index, t, "a", local = Some(store))
+          e <- t.lookup("a", client).map(_.get)
+          _ <- blockingly(writeAll(out, randomBytes(5000)))
+          before = store.isLocal(e.fileId)
+          _ <- blockingly(out.close())
+        yield
+          before should be (false)
+          store.isLocal(e.fileId) should be (true)
+
+  atest("a local failure does not fail the output"):
+    newIndex().flatMap: index =>
+      withStore(index): store =>
+        val t = new FileTable(index, opts)
+        store.beforeTempWrite = () => throw new IOException("disk full")
+        for
+          out <- output(index, t, "a", local = Some(store))
+          _ <- blockingly:
+            writeAll(out, randomBytes(5000))
+            out.close()
+          e <- t.lookup("a", client).map(_.get)
+        yield
+          e.state should be (FileState.Complete)
+          e.length should be (5000L)
+          store.isLocal(e.fileId) should be (false)
+          temps(store) should be (Seq.empty)
+
+  atest("an Aspen failure abandons the temp"):
+    newIndex().flatMap: index =>
+      withStore(index): store =>
+        val t = new FileTable(index, opts)
+        val lm = new LeaseManager(index, opts)
+        val lm2 = new LeaseManager(index, opts)
+        for
+          _ <- lm.start()
+          h <- Fence.obtain(index, "write.lock", lm, opts)
+          out <- output(index, t, "a", Some(h), Some(store))
+          e <- t.lookup("a", client).map(_.get)
+          _ <- blockingly(new AspenLock(h, index, lm, opts).close())
+          _ <- lm2.start()
+          _ <- Fence.obtain(index, "write.lock", lm2, opts)
+          r <- blockingly:
+            try { out.writeBytes(randomBytes(2000), 0, 2000); None } catch case ex: IOException => Some(ex)
+          _ <- blockingly(try out.close() catch case _: IOException => ())
+          _ <- lm.stop()
+          _ <- lm2.stop()
+        yield
+          r.isDefined should be (true)
+          temps(store) should be (Seq.empty)
+          store.isLocal(e.fileId) should be (false)
