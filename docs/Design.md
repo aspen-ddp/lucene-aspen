@@ -191,22 +191,26 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   commit and complete locally (it and every file it names are local, as a commit of this directory's own writer is
   through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
   `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
-  downloads in the background; once done it is shown, from the next `listAll` on. There is one target at a time: a
-  newer commit cancels the files of the running target that have not begun (files in flight finish) and becomes the
-  target once that one ends; files already local are kept. A failed target is logged and dropped, and the next
-  `listAll` takes the newest commit again; the shown commit is served throughout. Downloads are started only by `open`
-  and `listAll`, and readers refresh by polling `openIfChanged`, so there is no poller.
+  downloads in the background; once done it is shown, from the next `listAll` on. There is one target at a time: a newer
+  commit cancels the files of the running target that have not begun (files in flight finish) and becomes the target
+  once that one ends; files already local are kept. A failed target is logged and dropped, and a later `listAll` takes
+  the newest commit again: a commit whose target failed is not tried again for 1 s, doubling with each failure in a row
+  up to 60 s, so one that keeps failing (a full disk, say) is not retried and logged at every `listAll`, while a newer
+  commit is tried at once. The shown commit is served throughout. Downloads are started only by `open` and `listAll`,
+  and readers refresh by polling `openIfChanged`, so there is no poller.
 - **Inputs.** Any other name (and every name while `write.lock` is held) is looked up in the file table. If its file id
   is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
   if the local open fails (logged; at debug if the local file was removed meanwhile), it is read remotely through
-  `AspenIndexInput`, e.g. `pending_segments_N`, files of a commit not shown yet, or a file whose write-through failed.
-  Open local inputs are counted per file id; the master input's `close` releases its count, and closing a clone or
-  slice changes nothing. A local input, its clones and its slices wrap the `MMapDirectory`'s inputs and forward every
-  read, `prefetch`, `updateIOContext` and `isEfficientFor`; over a `MemorySegmentAccessInput` (as MMap inputs are)
-  they are `MemorySegmentAccessInput`s too, forwarding the memory segments and positional reads, so Lucene's
-  vectorized postings decoding and off-heap vector scorers apply as on an `MMapDirectory`. They differ in one thing:
-  they report `isLoaded` as unknown, which `BaseDirectoryTestCase` requires of a directory that is not an
-  `MMapDirectory` (Lucene itself never uses the hint).
+  `AspenIndexInput`, opened from the entry already looked up, e.g. `pending_segments_N`, files of a commit not shown
+  yet, or a file whose write-through failed. Local files are named by file id, so the `MMapDirectory` groups them into
+  shared arenas by the segment of the name each was opened under, as `GROUP_BY_SEGMENT` groups a plain index's files.
+  Open local inputs are counted per file id; the master input's `close` releases its count, and closing a clone or slice
+  changes nothing. A local input, its clones and its slices wrap the `MMapDirectory`'s inputs and forward every read,
+  `prefetch`, `updateIOContext` and `isEfficientFor`; over a `MemorySegmentAccessInput` (as MMap inputs are) they are
+  `MemorySegmentAccessInput`s too, forwarding the memory segments and positional reads, so Lucene's vectorized postings
+  decoding and off-heap vector scorers apply as on an `MMapDirectory`. They differ in one thing: they report `isLoaded`
+  as unknown, which `BaseDirectoryTestCase` requires of a directory that is not an `MMapDirectory` (Lucene itself never
+  uses the hint).
 - **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
   table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
@@ -218,15 +222,16 @@ mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mi
   deleted; the output carries on remote-only and the write never fails for it. A failure in Aspen behaves as in remote
   mode, and the temporary file is deleted.
 - **Removing local files.** The sweep runs after each `listAll` and at `open`; each `listAll` lists the local
-  subdirectory before the file table. It removes a local file only if its id was seen locally before that listing
-  began (so a file a download or write-through completed after it is kept), is absent from the listing, is not used by
-  the shown commit or the running target (including files fetched while the target was parsed), and no input of this
-  directory has it open. `deleteFile` also removes the local copy, unless it is open or used by the shown commit or
-  the target (the sweep removes it later). A mirror reader holds no registration on a file it reads locally, so readers
-  of old commits do not keep the reclaimer from freeing those files in Aspen.
+  subdirectory before the file table. It removes a local file only if its id was seen locally before that listing began
+  (so a file a download or write-through completed after it is kept), is absent from the listing, is not used by the
+  shown commit or the running target (including files fetched while the target was parsed), and no input of this
+  directory has it open. `deleteFile` also removes the local copy (the delete returns the file id it removed), unless it
+  is open or used by the shown commit or the target (the sweep removes it later). A mirror reader holds no registration
+  on a file it reads locally, so readers of old commits do not keep the reclaimer from freeing those files in Aspen.
 - **Failures and crashes.** A local failure never fails a write to Aspen and never yields wrong bytes: a failed
-  download keeps the commit hidden (later `listAll` calls retry it), and a failed local open or write-through falls
-  back to remote reads. Each failure is logged, with no rate limiting. A crash leaves complete files, which the next
+  download keeps the commit hidden (later `listAll` calls retry it, backed off), and a failed local open or
+  write-through falls back to remote reads. Each failure is logged; only a failing target is rate-limited, by its
+  back-off. A crash leaves complete files, which the next
   `open` checks and reuses, temporary files, which it deletes, and `mirror.lock` free. `close` stops starting
   downloads (the running target's later download calls included) and releases the lock; files in flight finish on
   their own.
@@ -264,9 +269,13 @@ numbers are per instance, start at 0 and are never reused. Opens of one file in 
 count, with `register` and `unregister` of a file id run one at a time): the first open inserts it (`DoesNotExist`,
 marked replay-safe because a replay after the close is below the open floor), the last close deletes it under its key
 revision. Nothing per file is renewed. The sequence is in the in-memory open set before its insert is sent and leaves
-it only after its delete committed; the renewal computes `openFloor` (lowest open sequence, else the next unused one)
-from that set under the same lock, so the floor never rises above a key that may exist. If an insert fails with an
-unknown outcome or a delete fails, the sequence stays in the open set (the floor stays low) rather than risk that.
+it only after its delete committed, or once its registration failed; the renewal computes `openFloor` (lowest open
+sequence, else the next unused one) from that set under the same lock, so the floor never rises above the key of a
+registration in use. A registration whose insert failed is in use by nothing, since the open fails, even if the insert
+had an unknown outcome and commits after all: its key is then below the floor, stale, and the reclaimer removes it.
+(Waiting until such an insert could no longer commit has no bound, since Aspen may hold an undecided transaction
+while a store is offline, and would keep the floor low meanwhile.) If a delete fails, the sequence stays in the open
+set (the floor stays low), since that registration was in use.
 Registering in a readers object that has been freed fails `NoSuchFileException`, which Lucene's commit loading
 retries.
 
@@ -479,9 +488,5 @@ objects those name would not be freed.
 - Near-real-time publishing of flushed segments to remote readers (mirror readers would download a checkpoint's files
   with the mirror's `Downloader` before switching to it).
 - A size limit or partial local cache for mirror mode, and an on-disk tier for remote mode.
-- Mirror mode refinements (Todo.txt): group local files' MMap arenas by segment (local files are named by id, so
-  `MMapDirectory`'s per-segment grouping never applies); drop the extra Aspen lookups of `deleteFile` and of a
-  remote-fallback `openInput`; back off a download target that keeps failing instead of retrying and logging it on
-  every `listAll`.
 - Solr `DirectoryFactory` / OpenSearch store plugin adapters.
 - Off-heap block cache.
