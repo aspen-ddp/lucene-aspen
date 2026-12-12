@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
-import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectReader, StopRetrying, Transaction, TransactionAborted}
+import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectReader, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, KeyValueObjectPointer, Value}
 import io.github.aspen_ddp.aspen.common.transaction.{KeyValueUpdate, SharedKeyGuard}
@@ -13,7 +13,6 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
 import scala.collection.mutable
-import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.{Deadline, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success}
@@ -25,8 +24,9 @@ final case class Registration(fileId: UUID, readers: KeyValueObjectPointer, seq:
   * leases" in docs/Design.md.
   *
   * Invariant: a sequence number is in `open` before its key insert is sent and leaves it only after its key delete
-  * has committed (or the insert is known never to have committed), and every renewal computes the open floor from
-  * `open` under `lock`. So the floor never rises above a key that may exist.
+  * has committed, or once its registration has failed, and every renewal computes the open floor from `open` under
+  * `lock`. So the floor never rises above the key of a registration in use. A failed registration is used by nothing:
+  * if its insert committed after all, its key is below the floor, stale, and the reclaimer removes it.
   */
 final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonicNanos: () => Long = System.nanoTime)
                         (using ec: ExecutionContext) extends Logging:
@@ -228,11 +228,11 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
               Success(Registration(entry.fileId, entry.readers, seq, gen))
             case Failure(e) => Failure(asIOException(e))
 
-  /** Inserts `readerKey(instanceId, seq)`. On failure the sequence leaves the open set only if its key cannot exist */
+  /** Inserts `readerKey(instanceId, seq)`. On failure the sequence leaves the open set, even if the insert may have
+    * committed: the caller gets the failure, so nothing uses the key
+    */
   private def insertKey(readers: KeyValueObjectPointer, seq: Long, fileId: UUID): Future[Unit] =
     val key = Keys.readerKey(instanceId, seq)
-    // How each commit that was sent ended, when it failed. Failed reads sent nothing and are not recorded
-    val sendFailures = new java.util.concurrent.ConcurrentLinkedQueue[Throwable]
     retrying(): _ =>
       reader.read(readers).flatMap: state =>
         if state.contents.contains(key) then
@@ -243,21 +243,10 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
             tx.replaySafe("a registration replayed after its close is below the instance's open floor, and the reclaimer removes it")
             tx.update(readers, None, None, List(KeyValueUpdate.DoesNotExist(key)), List(Insert(key, Array.emptyByteArray)))
             Future.unit
-          .transform:
-            case Failure(e) =>
-              sendFailures.add(e)
-              Failure(e)
-            case ok => ok
     .recoverWith:
       case e =>
-        val mayHaveCommitted = LeaseManager.mayHaveCommitted(sendFailures.asScala.toList)
-        val gone = freed(e, readers, fileId)
-        if gone.isDefined || !mayHaveCommitted then
-          lock.synchronized(open -= seq)
-        else
-          // The key may exist: keep the sequence open, so the floor stays below it
-          logger.warn(s"Registration $seq of $instanceId in $fileId failed with its outcome unknown: $e")
-        Future.failed(gone.getOrElse(e))
+        lock.synchronized(open -= seq)
+        Future.failed(freed(e, readers, fileId).getOrElse(e))
 
   private def freed(e: Throwable, readers: KeyValueObjectPointer, fileId: UUID): Option[Throwable] = e match
     case i: InvalidObject if i.provesDeletion => Some(new NoSuchFileException(fileId.toString, null, "file was deleted"))
@@ -345,13 +334,6 @@ object LeaseManager:
       attempt(n)
     .recoverWith:
       case e: StopRetrying => Future.failed(e.reason)
-
-  /** Whether a registration insert may exist, given how each of its sent commits failed: only a definite abort says it
-    * does not. An unknown outcome, or any other failure of a commit that was sent, may have committed. A deadline that
-    * stops further attempts adds no outcome, so it never turns a possible commit into an impossible one
-    */
-  private[impl] def mayHaveCommitted(sendFailures: Seq[Throwable]): Boolean =
-    sendFailures.exists(!_.isInstanceOf[TransactionAborted])
 
   /** Every lease of the index by instance id */
   def readAll(index: AspenIndex, reader: ObjectReader)(using ExecutionContext): Future[Map[UUID, LeaseState]] =

@@ -183,6 +183,30 @@ class LeaseManagerSuite extends LuceneAspenSuite:
       elapsed should be < 5.seconds
       keys should be (Set.empty[Key])
 
+  atest("a registration that fails after its insert committed unreported leaves no open sequence; its key is stale"):
+    val tclient = net.client.asInstanceOf[io.github.aspen_ddp.aspen.TestNetwork.TClient]
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts.copy(ioTimeout = 200.millis))
+      _ <- lm.start()
+      _ = lm.pauseRenewal()
+      ptr <- newReaders(index)
+      // The insert commits but is reported unknown, and its retry begins past ioTimeout, so register fails
+      _ = net.reportCommitAsUnknown(_.primaryObject.id == ptr.id)
+      _ = tclient.beforeRetry = _ => blockingly(Thread.sleep(300))
+      failure <- lm.register(entry(ptr)).failed.andThen(_ => tclient.beforeRetry = _ => Future.unit)
+      keys <- readerKeys(ptr)
+      _ <- lm.renewNow()
+      leases <- LeaseManager.readAll(index, client)
+      _ <- lm.stop()
+    yield
+      net.pendingUnknownCommits should be (0)
+      failure shouldBe a [java.io.IOException]
+      keys should have size (1)
+      // Nothing uses the failed registration: the floor passes its sequence, and the reclaimer removes its key
+      leases(lm.instanceId).openFloor should be (1L)
+      Reclaimer.staleRegistration(keys.head, leases, HLCTimestamp.now) should be (true)
+
   atest("stop removes the lease"):
     for
       index <- newIndex()
@@ -251,14 +275,3 @@ class LeaseManagerSuite extends LuceneAspenSuite:
     yield
       results.size should be (50)
       results.forall(identity) should be (true)
-
-class LeaseManagerDecisionSuite extends org.scalatest.funsuite.AnyFunSuite with org.scalatest.matchers.should.Matchers:
-  import io.github.aspen_ddp.aspen.client.{TransactionAborted, TransactionOutcomeUnknown}
-
-  test("a registration sequence may be dropped only when every sent commit definitely aborted"):
-    LeaseManager.mayHaveCommitted(Nil) should be (false)
-    LeaseManager.mayHaveCommitted(List.fill(3)(TransactionAborted(null))) should be (false)
-    LeaseManager.mayHaveCommitted(List(TransactionOutcomeUnknown(null))) should be (true)
-    // An unknown outcome followed by a deadline stop (no further outcome recorded) stays possibly committed
-    LeaseManager.mayHaveCommitted(List(TransactionOutcomeUnknown(null), TransactionAborted(null))) should be (true)
-    LeaseManager.mayHaveCommitted(List(new RuntimeException("timeout after send"))) should be (true)
