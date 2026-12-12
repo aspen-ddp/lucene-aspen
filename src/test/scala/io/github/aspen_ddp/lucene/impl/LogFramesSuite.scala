@@ -1,0 +1,154 @@
+package io.github.aspen_ddp.lucene.impl
+
+import io.github.aspen_ddp.lucene.LogPosition
+import org.scalatest.funsuite.AnyFunSuite
+import org.scalatest.matchers.should.Matchers
+
+import java.io.IOException
+import scala.collection.mutable
+import scala.util.Random
+
+class LogFramesSuite extends AnyFunSuite with Matchers:
+  private val history = "history-1"
+
+  /** An in-memory log: applies successive layouts as AspenLog's transactions would */
+  private class MemLog(val segmentSize: Int, val historyId: String = history):
+    val segs = mutable.TreeMap[Long, Array[Byte]]()
+    var end: LogPosition = LogPosition.Zero
+
+    def append(records: Seq[Array[Byte]]): Seq[LogPosition] =
+      val l = LogFrames.layout(records, end, segs.contains(end.segment), segmentSize, historyId)
+      if segs.contains(end.segment) then
+        segs(end.segment) = segs(end.segment) ++ l.tail
+      else
+        l.tail shouldBe empty
+      l.newSegments.foreach((n, b) => segs(n) = b)
+      l.newSegments.foreach(_._2.length should be <= segmentSize)
+      segs.values.foreach(_.length should be <= segmentSize)
+      end = l.end
+      l.positions
+
+    def decoded(from: LogPosition = LogPosition.Zero): Seq[(LogPosition, Array[Byte])] =
+      LogFrames.decode(from, segs.toSeq).toSeq
+
+  private def bytes(r: Random, n: Int): Array[Byte] =
+    val a = new Array[Byte](n)
+    r.nextBytes(a)
+    a
+
+  test("records round-trip in order across many segments, with their positions"):
+    val r = new Random(42)
+    val log = new MemLog(1024)
+    val records = Seq.fill(500)(bytes(r, r.nextInt(701)))
+    val positions = mutable.ArrayBuffer[LogPosition]()
+    var rest = records
+    while rest.nonEmpty do
+      val (batch, others) = rest.splitAt(1 + r.nextInt(20))
+      positions ++= log.append(batch)
+      rest = others
+    log.segs.size should be > 100
+    val decoded = log.decoded()
+    decoded.map(_._2.toSeq) shouldBe records.map(_.toSeq)
+    decoded.map(_._1) shouldBe positions.toSeq
+
+  test("a record larger than several segments spans them and decodes whole"):
+    val r = new Random(1)
+    val log = new MemLog(512)
+    val big = bytes(r, 5000)
+    val pos = log.append(Seq(big))
+    pos shouldBe Seq(LogPosition(0, LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length))
+    log.segs.size should be >= 10
+    val decoded = log.decoded()
+    decoded.size shouldBe 1
+    decoded.head._1 shouldBe pos.head
+    decoded.head._2.toSeq shouldBe big.toSeq
+
+  test("a frame header is never split"):
+    for room <- 1 to 7 do
+      val r = new Random(room)
+      val log = new MemLog(256)
+      val hdr = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+      // frame of 8 + n bytes leaves `room` bytes in segment 0
+      val n = 256 - hdr - LogFrames.FrameHeaderBytes - room
+      val a = bytes(r, n)
+      val b = bytes(r, 10)
+      log.append(Seq(a)) shouldBe Seq(LogPosition(0, hdr))
+      log.end shouldBe LogPosition(0, 256 - room)
+      log.segs(0).length shouldBe 256 - room
+      val pb = log.append(Seq(b))
+      val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+      pb shouldBe Seq(LogPosition(1, hdr1))
+      val decoded = log.decoded()
+      decoded.map(_._1) shouldBe Seq(LogPosition(0, hdr), LogPosition(1, hdr1))
+      decoded.map(_._2.toSeq) shouldBe Seq(a.toSeq, b.toSeq)
+      // a position in the short segment's unused tail means the next segment's first frame
+      log.decoded(LogPosition(0, 256 - room)).map(_._1) shouldBe Seq(LogPosition(1, hdr1))
+
+  test("a record exactly filling a segment"):
+    val r = new Random(7)
+    val log = new MemLog(256)
+    val hdr = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+    val a = bytes(r, 256 - hdr - LogFrames.FrameHeaderBytes)
+    val b = bytes(r, 20)
+    log.append(Seq(a)) shouldBe Seq(LogPosition(0, hdr))
+    log.end shouldBe LogPosition(0, 256)
+    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    log.append(Seq(b)) shouldBe Seq(LogPosition(1, hdr1))
+    val decoded = log.decoded()
+    decoded.map(_._1) shouldBe Seq(LogPosition(0, hdr), LogPosition(1, hdr1))
+    decoded.map(_._2.toSeq) shouldBe Seq(a.toSeq, b.toSeq)
+
+  test("a corrupted payload byte fails IOException"):
+    val r = new Random(3)
+    val log = new MemLog(1024)
+    log.append(Seq(bytes(r, 100), bytes(r, 100)))
+    val seg = log.segs(0).clone()
+    seg(seg.length - 5) = (seg(seg.length - 5) ^ 0x01).toByte
+    log.segs(0) = seg
+    an[IOException] should be thrownBy log.decoded()
+
+  test("decode from a record's position returns that record first"):
+    val r = new Random(5)
+    val log = new MemLog(300)
+    val records = Seq.fill(40)(bytes(r, r.nextInt(200)))
+    val positions = log.append(records)
+    for i <- Seq(0, 1, 17, 39) do
+      val decoded = log.decoded(positions(i))
+      decoded.map(_._1) shouldBe positions.drop(i)
+      decoded.map(_._2.toSeq) shouldBe records.drop(i).map(_.toSeq)
+    // a position inside the header means the segment's first frame
+    log.decoded(LogPosition(0, 1)).map(_._1) shouldBe positions
+
+  test("a segment of another history fails IOException"):
+    val r = new Random(9)
+    val a = new MemLog(256)
+    a.append(Seq(bytes(r, 600)))
+    val other = new MemLog(256, "other-history")
+    other.append(Seq(bytes(r, 600)))
+    a.segs.size should be >= 3
+    a.segs(1) = other.segs(1)
+    an[IOException] should be thrownBy a.decoded()
+
+  test("a gap in segment numbers fails IOException"):
+    val r = new Random(11)
+    val log = new MemLog(256)
+    log.append(Seq(bytes(r, 800)))
+    log.segs.remove(1)
+    an[IOException] should be thrownBy log.decoded()
+
+  test("a frame running past the last segment fails IOException"):
+    val r = new Random(13)
+    val log = new MemLog(256)
+    log.append(Seq(bytes(r, 800)))
+    log.segs.remove(log.segs.lastKey)
+    an[IOException] should be thrownBy log.decoded()
+
+  test("an empty payload round-trips"):
+    val log = new MemLog(256)
+    val positions = log.append(Seq(Array.emptyByteArray, Array[Byte](1), Array.emptyByteArray))
+    val decoded = log.decoded()
+    decoded.map(_._1) shouldBe positions
+    decoded.map(_._2.toSeq) shouldBe Seq(Seq(), Seq[Byte](1), Seq())
+
+  test("decoding an empty log yields nothing"):
+    LogFrames.decode(LogPosition.Zero, Seq.empty).toSeq shouldBe empty
