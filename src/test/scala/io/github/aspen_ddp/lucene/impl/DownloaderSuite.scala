@@ -190,14 +190,17 @@ class DownloaderSuite extends LuceneAspenSuite:
       _ <- Future.sequence((1 to 3).map(i => writeFooted(e, s"f$i", 5000)))
       fs <- Future.sequence((1 to 3).map(i => e.entry(s"f$i")))
       gate = scala.concurrent.Promise[Unit]()
+      entered = scala.concurrent.Promise[Unit]()
       active = new java.util.concurrent.atomic.AtomicInteger
       maxActive = new java.util.concurrent.atomic.AtomicInteger
       _ = e.downloader.beforeFile = _ =>
         maxActive.accumulateAndGet(active.incrementAndGet(), math.max(_, _))
+        entered.trySuccess(())
         Await.result(gate.future, 30.seconds)
         active.decrementAndGet()
       first = e.downloader.ensureLocal(fs.take(2))
       second = e.downloader.ensureLocal(fs.drop(2))
+      _ <- entered.future // f1 is in flight, so only files not yet started are cancelled
       _ = e.downloader.cancelPending()
       later = e.downloader.ensureLocal(fs.drop(2)) // made after the cancel: unaffected
       _ = gate.success(())
@@ -210,5 +213,6 @@ class DownloaderSuite extends LuceneAspenSuite:
       r1.isFailure should be (true)
       r1.failed.get.getClass.getSimpleName should be ("Cancelled")
       r2.isFailure should be (true)
+      r2.failed.get.getClass.getSimpleName should be ("Cancelled")
       r3.isSuccess should be (true)
       e.downloader.downloadsStarted should be (2L)
