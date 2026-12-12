@@ -193,6 +193,32 @@ class LeaseManagerSuite extends LuceneAspenSuite:
     yield
       all should be (Map.empty)
 
+  atest("stop wins over a renewal in flight: the lease is not re-inserted after it was deleted"):
+    val gate = scala.concurrent.Promise[Unit]()
+    for
+      index <- newIndex()
+      lm = new LeaseManager(index, opts)
+      _ <- lm.start()
+      _ = lm.pauseRenewal()
+      entered = scala.concurrent.Promise[Unit]()
+      _ = lm.beforeRenewalAttempt = () =>
+        entered.trySuccess(())
+        gate.future
+      renewal = lm.renewNow()
+      _ <- entered.future
+      stopping = lm.stop()
+      // Released once stop has deleted the lease (as it did before it waited for renewals), or after a second
+      _ <- Future.firstCompletedOf(List(stopping, blockingly(Thread.sleep(1000))))
+      _ = gate.success(())
+      _ <- stopping
+      _ <- renewal.transform(_ => scala.util.Success(()))
+      all <- LeaseManager.readAll(index, client)
+    yield all should be (Map.empty)
+
+  atest("a manager never started is not lost"):
+    newIndex().map: index =>
+      new LeaseManager(index, opts).isLost should be (false)
+
   atest("background renewals advance renewedAt"):
     for
       index <- newIndex()

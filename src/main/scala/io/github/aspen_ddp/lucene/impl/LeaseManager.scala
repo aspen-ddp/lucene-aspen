@@ -52,7 +52,8 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   private var generationValue = 0L
   /** Set when a renewal found the lease key gone; the next successful renewal then bumps the generation. Under `lock` */
   private var bumpDue = false
-  @volatile private var lastRenewalStartNanos = 0L
+  /** Starts at construction, so a manager not yet started is not lost (it holds no lease, and nothing depends on it) */
+  @volatile private var lastRenewalStartNanos = monotonicNanos()
   @volatile private var stopped = false
   private val renewing = new AtomicBoolean(false)
   /** Serialises renewals, so a renewal's floor cannot be overtaken by an older one */
@@ -65,24 +66,34 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   /** Registration commits sent so far, retries included: lets tests see that registrations did not collide */
   private[impl] def registrationCommits: Long = registrationCommitsSent.get
 
+  /** Tests: runs at the start of each renewal attempt, after its check that the manager is not stopped */
+  @volatile private[impl] var beforeRenewalAttempt: () => Future[Unit] = () => Future.unit
+
   def generation: Long = lock.synchronized(generationValue)
 
   /** True when no renewal began successfully within `leaseExpiry`: the reclaimer may have removed the lease */
   def isLost: Boolean = monotonicNanos() - lastRenewalStartNanos > options.leaseExpiry.toNanos
 
-  /** Inserts the lease key, then renews it every `leaseRenewInterval` on a daemon thread */
+  /** Inserts the lease key, then renews it every `leaseRenewInterval` on a daemon thread. The insert counts as a
+    * renewal, so `stop` waits for it
+    */
   def start(): Future[Unit] =
     val started = monotonicNanos()
-    insertLease().map: _ =>
+    val inserted = lock.synchronized:
+      val r = renewalTail.transformWith(_ => insertLease())
+      renewalTail = r.transform(_ => Success(()))
+      r
+    inserted.map: _ =>
       lastRenewalStartNanos = started
       lock.synchronized:
-        val s = Executors.newSingleThreadScheduledExecutor: r =>
-          val t = new Thread(r, s"lease-renewal-$instanceId")
-          t.setDaemon(true)
-          t
-        scheduler = Some(s)
-        val ms = options.leaseRenewInterval.toMillis
-        s.scheduleWithFixedDelay(() => scheduledRenewal(), ms, ms, TimeUnit.MILLISECONDS)
+        if !stopped then
+          val s = Executors.newSingleThreadScheduledExecutor: r =>
+            val t = new Thread(r, s"lease-renewal-$instanceId")
+            t.setDaemon(true)
+            t
+          scheduler = Some(s)
+          val ms = options.leaseRenewInterval.toMillis
+          s.scheduleWithFixedDelay(() => scheduledRenewal(), ms, ms, TimeUnit.MILLISECONDS)
 
   private def scheduledRenewal(): Unit =
     // A renewal still in flight (slow cluster) is not queued behind: its successor is the next tick
@@ -96,23 +107,27 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
           renewing.set(false)
           logger.warn(s"Lease renewal of $instanceId failed, retrying next interval: $e")
 
-  /** Stops renewing and deletes the lease key. Best effort: the lease expires on its own if the delete fails */
+  /** Stops renewing and deletes the lease key, once every renewal already begun has finished: a renewal begun after
+    * the stop does nothing, so none can re-insert the key after the delete. Best effort: the lease expires on its own
+    * if the delete fails
+    */
   def stop(): Future[Unit] =
-    stopped = true
-    lock.synchronized:
-      scheduler.foreach(_.shutdownNow())
-      scheduler = None
-    val deleteLease = retrying(): _ =>
-      leases.get(leaseKey).flatMap:
-        case None => Future.unit
-        case Some(vs) =>
-          client.transact: tx =>
-            given Transaction = tx
-            leases.prepareUpdates(Nil, Nil, deletesAtRevision = List(leaseKey -> vs.revision))
+    stopRenewing()
+    val inFlight = lock.synchronized(renewalTail)
+    val deleteLease = inFlight.flatMap: _ =>
+      retrying(): _ =>
+        leases.get(leaseKey).flatMap:
+          case None => Future.unit
+          case Some(vs) =>
+            client.transact: tx =>
+              given Transaction = tx
+              leases.prepareUpdates(Nil, Nil, deletesAtRevision = List(leaseKey -> vs.revision))
     deleteLease.recover:
       case e => logger.warn(s"Lease of $instanceId was not removed on stop, it will expire: $e")
 
-  /** Tests: stops renewing without deleting the lease or any registration, as a crash does, so the lease expires */
+  /** Stops renewing without deleting the lease or any registration, as a crash does, so the lease expires. `stop`
+    * begins with it; tests call it alone
+    */
   private[lucene] def stopRenewing(): Unit =
     stopped = true
     lock.synchronized:
@@ -168,7 +183,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
     val started = monotonicNanos()
     retrying(): _ =>
       if stopped then throw StopRetrying(new IllegalStateException("stopped"))
-      leases.get(leaseKey).flatMap:
+      beforeRenewalAttempt().flatMap(_ => leases.get(leaseKey)).flatMap:
         case Some(vs) =>
           client.transact: tx =>
             given Transaction = tx

@@ -160,11 +160,13 @@ leaseExpiry)`. `start` inserts it and a daemon scheduler (one per manager) renew
 5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision
 (the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as expired) it is
 re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is *lost*
-when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock. `stop` deletes the key, best effort. A
-lease insert (at `start`, or a renewal's re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is
-`Deleting` or freed; otherwise it guards the `state` key at the revision it read (`Transaction.guardKeys`, a shared
-guard that folds into the root update the first insert into the empty `leases` tree makes). So no directory starts on an
-index being deleted (see "Closing and deleting an index").
+when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock (a manager not yet started is not
+lost). `stop` stops the renewals and deletes the key once any renewal already begun has finished, best effort; a renewal
+begun after `stop` does nothing, so none re-inserts the key after the delete. A lease insert (at `start`, or a renewal's
+re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is `Deleting` or freed; otherwise it guards the
+`state` key at the revision it read (`Transaction.guardKeys`, a shared guard that folds into the root update the first
+insert into the empty `leases` tree makes). So no directory starts on an index being deleted (see "Closing and deleting
+an index").
 
 **Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence
 numbers are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local
