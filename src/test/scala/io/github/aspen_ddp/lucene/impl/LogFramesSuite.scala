@@ -143,6 +143,15 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     log.segs.remove(log.segs.lastKey)
     an[IOException] should be thrownBy log.decoded()
 
+  test("a corrupted frame length fails IOException without a huge allocation"):
+    for len <- Seq(0x7FFFFFFF, 0xFFFFFFFF, 5 * 1024 * 1024) do
+      val log = new MemLog(1024)
+      val pos = log.append(Seq(new Array[Byte](50)))
+      val seg = log.segs(0).clone()
+      java.nio.ByteBuffer.wrap(seg, pos.head.offset, 4).putInt(len)
+      log.segs(0) = seg
+      an[IOException] should be thrownBy log.decoded()
+
   test("an empty payload round-trips"):
     val log = new MemLog(256)
     val positions = log.append(Seq(Array.emptyByteArray, Array[Byte](1), Array.emptyByteArray))

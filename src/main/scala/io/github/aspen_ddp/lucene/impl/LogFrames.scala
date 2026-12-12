@@ -139,6 +139,16 @@ object LogFrames:
         throw new IOException(s"log frame at $start has an impossible length $lenL")
       val len = lenL.toInt
       pos += FrameHeaderBytes
+      // a corrupted length must not reach the allocation: the segments must hold that many bytes
+      var available = (segs(idx)._2.length - pos).toLong
+      var j = idx + 1
+      while j < segs.length && available < len do
+        val b = segs(j)._2
+        val hl = if b.length >= 4 then ByteBuffer.wrap(b, 0, 4).getInt else b.length
+        available += math.max(0, b.length - 4 - math.max(0, hl))
+        j += 1
+      if available < len then
+        throw new IOException(s"log frame at $start runs past the last segment")
       val payload = new Array[Byte](len)
       var done = 0
       while done < len do
