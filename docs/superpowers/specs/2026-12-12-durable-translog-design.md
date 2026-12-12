@@ -104,7 +104,6 @@ log.readAt(position: LogPosition): Array[Byte]                 // one record
 log.start: LogPosition   // first live position (after trims)
 log.end: LogPosition     // position after the last durable record
 log.trimBefore(position: LogPosition): Future[Unit]
-log.sizeInBytes / recordCount (live), for stats
 
 // Helper for applications that commit with Lucene directly (OpenSearch does not use it: its commits record a local
 // checkpoint and the manager maps that to a position): records `log.end` (or a given position) in commit user
@@ -129,18 +128,20 @@ AspenLog.commitPoint(...)
   inserted by the first `AspenLog.open` on an index (`requireDoesNotExist`, replay-safe; a racing first open re-reads,
   as a lock's first use does). Existing indexes simply lack it until then; no migration.
 - Per log, in that tree: a **state key** (`log name`) holding a `LogState` record (`format_version`, history id,
-  `start` position, next segment number), and **segment keys** (`log name, segment number` big-endian) holding each
+  `start` position), and **segment keys** (`log name, segment number` big-endian) holding each
   segment's DataObject pointer.
 - **Segments** are DataObjects on the content allocator, grown by appends (as chunks are) up to the index's chunk
   size; the batch that would overflow a segment allocates the next one in the transaction that inserts its segment key
-  and advances the state's next segment number. A batch never exceeds one segment's remaining room plus whole new
-  segments, each allocation in the same transaction (or the builder splits a large batch across transactions, all
-  completing before any of its appends completes).
+  (the next segment number is the last segment key's plus one, so adding a segment does not write the state). A
+  batch is always one transaction: the rest of the current segment plus as many new segments as it needs, all
+  allocated in it, so a log never holds part of a batch. A batch closes at `LogOptions.maxBatchBytes`, except that a
+  single larger record is a batch of its own.
 - **Record frame:** `length (u32) | crc32 of the payload (u32) | payload`. The frame lets a cursor walk a segment
   without an index; the CRC detects a torn or wrong read (Aspen guarantees integrity, so a mismatch is an
   `IOException`, never skipped). **A record may span segments** (my call: OpenSearch documents larger than the 8 MiB
   default chunk size are legitimate, and failing them, or the shard, would be a regression against OpenSearch's own
-  translog): a frame that does not fit is continued at the start of the next segment, so a record has no size limit
+  translog): a frame's payload that does not fit is continued right after the next segment's header. A frame's 8-byte
+  header is never split: a segment with less room than that is left short and the frame starts in the next one, so a record has no size limit
   but memory. A record's position is that of its frame's start. The frame layout has a version: the segment's first bytes are a header with
   `format_version` and the history id, written in the transaction that allocates it, so a cursor never reads a
   segment of another history.
