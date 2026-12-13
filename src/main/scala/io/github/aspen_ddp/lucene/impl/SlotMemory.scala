@@ -26,13 +26,16 @@ private[lucene] final class SlotMemory(
     now: () => Long = () => System.nanoTime()
 ) extends Logging:
   require(slotSize > 0 && (slotSize & (slotSize - 1)) == 0, s"slotSize $slotSize is not a positive power of two")
+  require(maxBytes >= 0, s"maxBytes $maxBytes is negative")
+  require(maxBytes / slotSize <= Int.MaxValue,
+    s"maxBytes $maxBytes is more than ${Int.MaxValue} slots of $slotSize bytes: use a larger slotSize")
 
   private val PauseNanos = TimeUnit.SECONDS.toNanos(60)
   private val SlabBytes = 4L << 20
 
   private val slotShift = Integer.numberOfTrailingZeros(slotSize)
 
-  private val totalSlots: Int = math.toIntExact(maxBytes / slotSize)
+  private val totalSlots: Int = (maxBytes / slotSize).toInt
 
   val capacity: Long = totalSlots.toLong * slotSize
 
@@ -64,7 +67,8 @@ private[lucene] final class SlotMemory(
       val bases = new Array[Long](need)
       val filled = new Array[Int](need)
       val got = synchronized {
-        if freeCount < need then grow(need)
+        if freeCount < need then
+          grow(need)
         if freeCount < need then
           false
         else

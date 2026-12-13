@@ -28,8 +28,15 @@ class BlockCacheDiskSuite extends AnyFunSuite with Matchers with Eventually:
   /** Loads from "Aspen" made so far */
   private val aspen = new AtomicInteger
 
+  /** The block's bytes, copied out, checked still valid */
+  private def bytesOf(b: CachedBlock): Array[Byte] =
+    val a = new Array[Byte](b.length)
+    b.copyTo(0, a, 0, b.length)
+    b.valid(0, b.length) shouldBe true
+    a
+
   private def get(c: BlockCache, k: BlockKey) =
-    Await.result(c.get(k, { aspen.incrementAndGet(); Future.successful(bytes(k)) }), 10.seconds)
+    bytesOf(Await.result(c.get(k, { aspen.incrementAndGet(); Future.successful(bytes(k)) }), 10.seconds))
 
   /** Counts the tier's block writes as they start */
   private def countWrites(c: BlockCache): AtomicInteger =
@@ -86,7 +93,7 @@ class BlockCacheDiskSuite extends AnyFunSuite with Matchers with Eventually:
       an[Exception] should be thrownBy Await.result(c.get(k1, load), 10.seconds)
       c.onDisk(k1) shouldBe false
       c.contains(k1) shouldBe false
-      Await.result(c.get(k1, load), 10.seconds).toSeq shouldBe bytes(k1).toSeq
+      bytesOf(Await.result(c.get(k1, load), 10.seconds)).toSeq shouldBe bytes(k1).toSeq
       loads.get shouldBe 2
       eventually(c.onDisk(k1) shouldBe true)
       writes.get shouldBe 1

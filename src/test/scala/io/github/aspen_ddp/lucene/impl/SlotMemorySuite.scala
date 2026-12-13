@@ -100,3 +100,7 @@ class SlotMemorySuite extends AnyFunSuite with Matchers:
     clock = 61L * 1000000000L
     m.fill(new Array[Byte](10)).isDefined shouldBe true
     calls shouldBe 2
+
+  test("a negative maxBytes, or more slots than an Int counts, is rejected with a clear message"):
+    the[IllegalArgumentException] thrownBy SlotMemory(-1, 64) should have message "requirement failed: maxBytes -1 is negative"
+    (the[IllegalArgumentException] thrownBy SlotMemory(Long.MaxValue, 64)).getMessage should include ("use a larger slotSize")

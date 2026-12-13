@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.InvalidObject
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LeaseLost}
+import io.github.aspen_ddp.lucene.{AspenIndex, CachedBlock, DirectoryOptions, LeaseLost}
 import org.apache.lucene.store.{AlreadyClosedException, DataAccessHint, IOContext, IndexInput, RandomAccessInput}
 import scribe.Logging
 
@@ -43,7 +43,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
   private val chunks = file.chunks
   private var pos = 0L
   /** The block held, starting at file position `blockStart`; null before the first read */
-  private var block: Array[Byte] = null
+  private var block: CachedBlock = null
   private var blockStart = 0L
   private val scratch = new Array[Byte](8)
 
@@ -88,15 +88,14 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
   private def littleEndian(p: Long, n: Int): Long =
     checkRange(p, n)
     val abs = base + p
-    val (arr, at) =
-      if holds(abs) && holds(abs + n - 1) then (block, (abs - blockStart).toInt)
-      else
-        copyAt(abs, scratch, 0, n)
-        (scratch, 0)
+    if holds(abs) && holds(abs + n - 1) then
+      block.copyTo((abs - blockStart).toInt, scratch, 0, n)
+    else
+      copyAt(abs, scratch, 0, n)
     var v = 0L
     var i = n - 1
     while i >= 0 do
-      v = (v << 8) | (arr(at + i) & 0xffL)
+      v = (v << 8) | (scratch(i) & 0xffL)
       i -= 1
     v
 
@@ -109,7 +108,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 
   private def byteAt(abs: Long): Byte =
     if !holds(abs) then load(abs)
-    block((abs - blockStart).toInt)
+    block.byteAt((abs - blockStart).toInt)
 
   /** Makes the block holding file position `abs` the current one, then starts the read-ahead if enabled */
   private def load(abs: Long): Unit =
@@ -129,7 +128,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     while left > 0 do
       if holds(abs) then
         val k = math.min(left.toLong, blockStart + block.length - abs).toInt
-        System.arraycopy(block, (abs - blockStart).toInt, dst, off, k)
+        block.copyTo((abs - blockStart).toInt, dst, off, k)
         abs += k
         off += k
         left -= k

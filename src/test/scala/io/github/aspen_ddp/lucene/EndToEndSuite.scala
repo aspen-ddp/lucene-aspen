@@ -711,11 +711,11 @@ class EndToEndSuite extends LuceneAspenSuite:
               finally r.close()
             finally rd.close()
 
-          val first = BlockCache(memoryBytes, Some(DiskCacheOptions(path, 64L << 20)))
+          val first = BlockCache(memoryBytes, Some(DiskCacheOptions(path, 64L << 20)), slotSize = 512)
           val (before, loadsBefore) =
             try (run(first, settle = true), aspenLoads(first))
             finally first.close()
-          val second = BlockCache(memoryBytes, Some(DiskCacheOptions(path, 64L << 20)))
+          val second = BlockCache(memoryBytes, Some(DiskCacheOptions(path, 64L << 20)), slotSize = 512)
           try
             val after = run(second, settle = false)
             (indexBytes > 4L * memoryBytes, before.exists(_._1 > 0), after == before, second.diskStats.hits > 0,

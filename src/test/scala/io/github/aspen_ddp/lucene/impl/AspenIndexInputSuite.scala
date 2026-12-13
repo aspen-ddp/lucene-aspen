@@ -492,9 +492,9 @@ class AspenIndexInputSuite extends LuceneAspenSuite with Eventually:
       retried <- cache.get(failKey, Future.successful(Array[Byte](9)))
     yield
       loads.get should be (1)
-      all.forall(_.sameElements(Array[Byte](1, 2, 3))) should be (true)
+      all.forall(b => b.length == 3 && (0 until 3).map(b.byteAt) == Seq[Byte](1, 2, 3)) should be (true)
       failed.getMessage should be ("boom")
-      retried.toList should be (List[Byte](9))
+      (0 until retried.length).map(retried.byteAt) should be (Seq[Byte](9))
       cache.stats should be ((hits = 9L, misses = 3L))
 
   atest("a bulk read that fails writes nothing into the caller's buffer afterwards"):

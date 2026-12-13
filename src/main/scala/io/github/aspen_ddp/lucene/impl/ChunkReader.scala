@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.ObjectReader
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectPointer}
-import io.github.aspen_ddp.lucene.{BlockCache, BlockKey}
+import io.github.aspen_ddp.lucene.{BlockCache, BlockKey, CachedBlock}
 
 import java.io.IOException
 import scala.concurrent.{ExecutionContext, Future}
@@ -40,26 +40,26 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
 
   private def key(c: Int, b: Int): BlockKey = BlockKey(entry.fileId, c, b * blockSize, blockLength(c, b))
 
-  def block(chunk: Int, block: Int): Future[Array[Byte]] =
+  def block(chunk: Int, block: Int): Future[CachedBlock] =
     cache.get(key(chunk, block), loadOne(chunk, block))
 
   /** The blocks covering the file's bytes `[pos, pos + len)`, each with the file position it starts at, once every one
     * of them has loaded. Nothing is copied anywhere: the caller copies them (`copy`) after waiting, so a failed or
     * abandoned read never writes into its buffer later
     */
-  def blocks(pos: Long, len: Int): Future[Vector[(Long, Array[Byte])]] =
+  def blocks(pos: Long, len: Int): Future[Vector[(Long, CachedBlock)]] =
     require(pos >= 0 && len >= 0 && pos + len <= length, s"read of [$pos, ${pos + len}) outside [0, $length)")
     Future.sequence(fetch(pos, len, onlyMissing = false).map((c, b, f) => f.map(blockStart(c, b) -> _)))
 
   /** Copies the file's bytes `[pos, pos + len)` from `loaded` (as `blocks(pos, len)` returned them) into `dst` from
     * `off`
     */
-  def copy(loaded: Vector[(Long, Array[Byte])], pos: Long, dst: Array[Byte], off: Int, len: Int): Unit =
+  def copy(loaded: Vector[(Long, CachedBlock)], pos: Long, dst: Array[Byte], off: Int, len: Int): Unit =
     val end = pos + len
     loaded.foreach: (start, data) =>
       val from = math.max(pos, start)
       val to = math.min(end, start + data.length)
-      System.arraycopy(data, (from - start).toInt, dst, off + (from - pos).toInt, (to - from).toInt)
+      data.copyTo((from - start).toInt, dst, off + (from - pos).toInt, (to - from).toInt)
 
   /** Starts loading the blocks covering `[pos, pos + len)`, clipped to the file, that are not cached */
   def prefetch(pos: Long, len: Long): Unit =
@@ -96,7 +96,7 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
     * evicted meanwhile, or whose disk read fails, is loaded on its own. With `onlyMissing` the blocks in memory are
     * left out, so a prefetch does not count as a hit, while the blocks on disk are kept (a prefetch promotes them)
     */
-  private def fetch(pos: Long, len: Long, onlyMissing: Boolean): Vector[(Int, Int, Future[Array[Byte]])] =
+  private def fetch(pos: Long, len: Long, onlyMissing: Boolean): Vector[(Int, Int, Future[CachedBlock])] =
     val (c0, b0) = locate(pos)
     val (c1, b1) = locate(pos + len - 1)
     (c0 to c1).toVector.flatMap: c =>
