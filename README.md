@@ -105,14 +105,15 @@ before committing them.
 | `writeBufferSize` | 1 MiB | bytes an output buffers before appending to Aspen |
 | `blockSize` | 64 KiB | unit of reading and caching |
 | `readAheadBlocks` | 8 | blocks loaded ahead of sequential and merge reads |
-| `blockCache` | `BlockCache.shared` (256 MiB per JVM) | the cache of blocks read |
+| `blockCache` | `BlockCache.shared` (256 MiB per JVM) | the cache of blocks read; `BlockCache(maxBytes, Some(DiskCacheOptions(path, maxBytes)))` adds an on-disk tier |
 | `ioTimeout` | 60 s | the bound on each Aspen step before it fails with an `IOException` (see below) |
 | `holder` | the host name | names the instance in its lease, for operators |
 | `mirror` | `None` (remote mode) | `Some(MirrorOptions(path))` reads a local copy of each commit under `path` |
 
-Remote mode reads from Aspen through the block cache; mirror mode keeps a local copy of the whole index. An on-disk
-tier for remote mode's block cache, bounded by size, is planned for hosts whose disk cannot hold the whole index (see
-`Todo.txt`). It was chosen over a hybrid mode, a size-limited mirror that keeps its highest-priority files local and
+Remote mode reads from Aspen through the block cache; mirror mode keeps a local copy of the whole index. A block cache
+built with `DiskCacheOptions` adds an on-disk tier below its memory tier, bounded by size and kept across restarts, for
+hosts whose disk cannot hold the whole index: build one such cache per JVM and pass it as `blockCache` to every
+directory. It was chosen over a hybrid mode, a size-limited mirror that keeps its highest-priority files local and
 reads the rest remotely, because it is simpler to build and gives most of the benefit. It does not rule that hybrid
 out: it could be added later, on top of the disk tier, should the need arise.
 

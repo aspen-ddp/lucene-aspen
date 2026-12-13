@@ -33,8 +33,8 @@ import scala.jdk.CollectionConverters.*
   * first `write.lock` and never stopped (crash-only), and Lucene's own filter for the idle common-pool workers
   * Caffeine uses.
   *
-  * `TestAspenMirrorDirectory` runs the same tests in mirror mode; JUnit runs this class's `@BeforeClass` and
-  * `@AfterClass` for it too, with a network of its own.
+  * `TestAspenMirrorDirectory` runs the same tests in mirror mode, and `TestAspenDiskCacheDirectory` in remote mode with a
+  * disk tier; JUnit runs this class's `@BeforeClass` and `@AfterClass` for each, with a network of its own.
   *
   * `@RunWith` repeats LuceneTestCase's, as sbt finds JUnit tests by the annotations on the class itself.
   */
@@ -105,6 +105,9 @@ object TestAspenDirectory:
     Thread.getAllStackTraces.keySet.asScala.filter(_.getName == "waitForReadCompleteThread").foreach: t =>
       t.join(math.max(1L, (deadline - System.nanoTime()) / 1000000L))
 
-/** Threads that outlive the suite by design */
+/** Threads that outlive the suite by design: the reclaimer's timer, and a disk tier's pool threads, which its `close`
+  * shuts down without waiting for
+  */
 class AspenThreadsFilter extends ThreadFilter:
-  override def reject(t: Thread): Boolean = t.getName == Reclaimer.ThreadName
+  override def reject(t: Thread): Boolean =
+    t.getName == Reclaimer.ThreadName || t.getName.startsWith("lucene-aspen-disk-cache-")

@@ -1,6 +1,6 @@
 # On-disk block cache tier for remote mode: design
 
-Item 1 of `Todo.txt`. Status: designed, not yet built.
+Item 1 of `Todo.txt`. Status: implemented; docs/Design.md describes what was built.
 
 ## Intent
 

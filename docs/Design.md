@@ -5,9 +5,9 @@ deletions work, the trade-offs behind those choices, the workloads it suits, and
 date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** implemented, both reader modes (remote and local mirror), near-real-time visibility in both, and a durable
-operation log (`AspenLog`). `AspenDirectory` passes Lucene's `BaseDirectoryTestCase` in both modes (Operational
-requirements).
+**Status:** implemented, both reader modes (remote and local mirror), an optional on-disk tier of remote mode's block
+cache, near-real-time visibility in both modes, and a durable operation log (`AspenLog`). `AspenDirectory` passes
+Lucene's `BaseDirectoryTestCase` in both modes and with the disk tier (Operational requirements).
 
 ## What it is
 
@@ -245,7 +245,7 @@ and the position after the last durable record, and `trimBefore(position)` frees
 
 ## Reading
 
-**Remote mode (implemented: `AspenIndexInput`, `ChunkReader`, `BlockCache`).**
+**Remote mode (implemented: `AspenIndexInput`, `ChunkReader`, `BlockCache`, and its optional disk tier).**
 
 - `AspenIndexInput.open` looks up the entry (reads bounded by `ioTimeout`), registers in the file's readers object
   (`LeaseManager.register`), then reads the chunk pointers of chunks `0 until chunkCount` of the entry it looked up.
@@ -280,6 +280,76 @@ and the position after the last durable record, and `trimBefore(position)` frees
 - A read of a chunk that Aspen proves deleted (`InvalidObject`) is `LeaseLost` when the instance's lease may have
   been reclaimed (`LeaseManager.isLost`, or the registration was made under an earlier lease generation), otherwise an
   `IOException` naming the file and chunk. It is never other data.
+- **Disk tier (implemented: `DiskTier`, `DiskBlockFiles`).** A `BlockCache` may have an on-disk tier below its memory
+  tier, so a working set larger than memory but smaller than local disk stays local, and survives restarts. It sits
+  between plain remote mode (nothing on disk) and mirror mode (the whole index on disk).
+  - *Configuration.* Opt-in, and a property of the cache, not of a directory:
+    `BlockCache(maxBytes, Some(DiskCacheOptions(path, maxBytes)))`, the second `maxBytes` bounding the bytes of block
+    files under `path`. The application builds one such cache (normally one per JVM) and passes it in
+    `DirectoryOptions.blockCache` to every directory; `BlockCache.shared` is memory-only. Mirror mode's remote fallback
+    inputs read through `blockCache` too, so the tier serves them as well. Constructing the cache opens the tier, and
+    fails with `DiskCacheInUse` when another cache holds the directory, or with an `IOException`.
+  - *Lookup and fill.* A memory hit is served from memory, and marks the block used on disk (an in-memory index
+    lookup, no disk access), so a block kept hot in memory is not evicted from disk and is there after a restart. A
+    memory miss asks the disk tier; a valid block found there is the block (now in memory too). On a disk miss, or a
+    disk read that fails or fails verification, the block is loaded from Aspen, and once loaded is offered to the disk
+    tier to write in the background; the caller never waits for a disk write. Concurrent misses of a block still share
+    one load, so they share one disk read or one Aspen read. `ChunkReader` batches into one `readRanges` only the blocks
+    of a chunk in neither tier: a block on disk is read from disk, never fetched from Aspen in a batch, and `prefetch`
+    (so read-ahead and warming) of a block on disk but not in memory reads it from disk into memory. (While the restart
+    scan runs, a block not yet indexed may be included in a batch, and is still served from disk.)
+  - *Layout.* Under `path`: `cache.lock`, held with `FileChannel.tryLock` while the tier is open and dropped by the OS
+    when the process dies, behind a JVM-wide registry keyed on the real path that rejects a second tier before it opens
+    the lock file (closing any channel on it would drop the holder's lock), so a second tier on the same path, in this
+    JVM (even through a symlink) or another process, fails `DiskCacheInUse`; `manifest`, a `DiskCacheManifest`
+    (`format_version`) written at first open (temp, fsync, rename, fsync of the directory), whose unknown version fails
+    the open with an `IOException` (the library never deletes a directory it does not recognise); and
+    `blocks/<xx>/<fileId>.<chunk>.<offset>.<length>`, one file per block, `<xx>` the file id's first two hex digits,
+    with temporary files `<block file>.<random>.tmp` beside them. A directory with no manifest may hold only
+    `cache.lock` and leftover `manifest.*.tmp` files (a crash during a first open; deleted); anything else is refused
+    with an `IOException`, so a mistyped path holding other files is never adopted.
+  - *Block files.* A 4-byte big-endian header length, a `DiskBlockHeader` (`format_version`, the key: file id as 16
+    bytes, chunk, offset, length; and the CRC32C of the data), then the block's bytes. A read is valid only if the
+    header parses, its version is known, its key is the key asked for, the data is exactly the key's length with nothing
+    after it, and the CRC32C matches; anything else deletes the file and unindexes it, and the block is loaded from
+    Aspen. So a block read from disk is never wrong bytes, whatever crash or power loss preceded it.
+  - *Writing.* On the write pool, if the key is not indexed: header and data to a fresh temp file, an atomic rename to
+    the block's name, then the key is indexed. No fsync: a cache needs a block never to be wrong, not to survive, and
+    an fsync per block would put disk-flush latency on every fill; a rename that a power loss left as a zero-length or
+    garbage file is caught by verification. A failed write (disk full, I/O error) deletes its temp, caches nothing, and
+    is logged at warn at most once per 60 s, with a count of the failures since the last warning.
+  - *Index and eviction.* An in-memory Scaffeine index maps each block on disk to its file's size (header plus data),
+    bounded by `maxBytes`; filesystem allocation (block rounding, directories) is not counted, so the tier's real use
+    of disk is somewhat larger. A key is indexed only once its file is in place. Eviction by size deletes the file. A
+    valid disk hit and a memory hit both count as uses for eviction. A key's write, eviction delete and discard of a bad
+    file are serialised by a striped lock, and an eviction deletes the file only if the key was not indexed again
+    meanwhile, so it never deletes a newer file; a read that finds the file gone (evicted meanwhile) is a miss. An
+    eviction whose delete fails is logged and leaves the file unindexed (and uncounted) until the next open's scan
+    indexes it again. Blocks of deleted index files are not removed eagerly: they are never asked for again and age
+    out.
+  - *Restart.* Open does not wait: it starts a background scan of `blocks/*/` that indexes every block file with its
+    size (beyond `maxBytes` evicting, as usual) without reading it (verification happens on read). It deletes leftover
+    temps, under their key's stripe lock so never an in-flight write's, and deletes entries not named as block files,
+    block-named entries that are not regular files, and block files in the wrong subdirectory. A file is indexed under
+    its key's stripe and only while it exists. While the scan runs, a lookup of a key not yet indexed checks for its
+    file on the io pool and, if it is valid, serves and indexes it; once the scan is done the index alone decides.
+  - *Threads.* Daemon threads named `lucene-aspen-disk-cache-N`: an io pool of 4 (disk reads, the scan, deletes and the
+    index's maintenance) and a write pool of 2 whose queue holds 1024 writes and drops new ones when full (the tier is
+    best effort). Disk work never runs on the caller's thread or on Aspen's callback threads.
+  - *Close.* `BlockCache.close()` stops the tier's work (pools shut down without waiting) and releases the lock and the
+    registry entry. The cache keeps working memory-only: lookups skip the disk, writes offered later are dropped,
+    `onDisk` is false, and no call fails because of the close, so a shared cache closed early does not break readers.
+    Crash-only: nothing depends on it; a dead process's OS lock is dropped and the next open's scan cleans up.
+    Directories never close the cache they were given.
+  - *Statistics.* `BlockCache.stats` is unchanged: memory-tier `(hits, misses)`, a disk hit counting as a memory miss.
+    `diskStats` is `(hits, misses, bytes)`: disk lookups that found a valid block, those that did not, and the bytes of
+    the indexed block files (zeros without a tier). Aspen loads are `stats.misses - diskStats.hits`.
+  - *Failures.* None fails a read. A disk read that fails, a missing file or a file that fails verification: the file is
+    deleted (if present), unindexed, and the block loaded from Aspen. A failed write: temp deleted, logged
+    (rate-limited), block not on disk. A full write queue: the write is dropped. A failed eviction delete: logged, the
+    file unindexed until the next open. A crash or power loss: at the next open temps are deleted and the other files
+    indexed; a bad one is caught when read. An unknown manifest version, a non-empty directory without a manifest, or a
+    path in use: constructing the `BlockCache` fails (`IOException`, `DiskCacheInUse`).
 
 **Local mirror mode (implemented: `LocalMirror`, `LocalStore`, `Downloader`).** With `DirectoryOptions.mirror =
 Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full local copy of the index under `path` and
@@ -691,7 +761,13 @@ objects those name would not be freed.
   index is bounded by Aspen's read latency. The shared 256 MiB cache, 64 KiB blocks, read-ahead for sequential and
   merge reads, and the NRT reader manager's warming of new segments soften it. Mirror mode removes it, reading local
   copies through `MMapDirectory`, at the price of local disk (about the live index) and of downloading each commit's
-  new files before readers see it, so a mirror reader sees a commit later than a remote one.
+  new files before readers see it, so a mirror reader sees a commit later than a remote one. The block cache's disk
+  tier is the middle option: remote mode, seeing each commit as soon as a remote reader does, with the working set
+  (not the whole index) kept on local disk up to a size bound and kept across restarts. A block not in memory then
+  costs a local file read and a checksum instead of an Aspen read, and only blocks outside the disk tier go to Aspen;
+  reads still go through the block cache rather than `MMapDirectory`, so a disk hit costs more than a mirror read.
+  Mirror mode stays "the whole index or nothing": a size-limited mirror was chosen against, for simplicity and the
+  most benefit for the work, since where local disk cannot hold the index remote mode with a disk tier serves.
 - **Commit-level or near-real-time visibility.** Plain `DirectoryReader`s see changes when the writer commits and they
   reopen. Readers through `AspenNrtReaderManager` also see each point the writer publishes, at the cost of one fenced
   transaction per publish (the application's refresh cadence bounds the rate) and, for every reader, one object read
@@ -735,16 +811,20 @@ objects those name would not be freed.
   Aspen pools it lives in, and the writer can move to any host. With an `AspenLog`, so is every acknowledged
   operation, without a local translog or a replica to replay from.
 - Moderate update rates with periodic commits (seconds to minutes apart), and query loads whose working set fits the
-  block cache (remote mode) or whose index fits the readers' local disks (mirror mode).
+  block cache (remote mode), whose working set fits the readers' local disks but not their memory (remote mode with a
+  disk tier), or whose index fits the readers' local disks (mirror mode).
+- Readers that restart often (deployments, autoscaling) over a large index with a stable working set: with a disk
+  tier a restarted reader finds its blocks on local disk and serves them at once, without downloading the index.
 - Latency-sensitive search over indexes much larger than memory, with mirror readers: they search local files through
   `MMapDirectory`, start from the files already local after a restart, and catch up by downloading only a
   commit's new files, while the index keeps Aspen's durability and its writer can move to any host.
 
 ## Where it is not appropriate
 
-- Latency-critical search over indexes much larger than the block cache in remote mode, where cache misses dominate
-  (use mirror mode), and mirror mode on hosts without local disk for the whole index (it has no size limit or
-  partial cache).
+- Latency-critical search over indexes much larger than the block cache in remote mode without a disk tier, where
+  cache misses dominate (use mirror mode, or a disk tier), and mirror mode on hosts without local disk for the whole
+  index (use remote mode with a disk tier). Working sets larger than the disk tier, or queries that each touch
+  different cold parts of the index, still read from Aspen on most misses.
 - Mirror readers under commits that arrive faster than their new files can be downloaded: such a reader falls behind,
   showing an older commit, for as long as that lasts.
 - Very frequent commits: each commit is several Aspen transactions and creates and later frees files. (For frequent
@@ -775,13 +855,21 @@ objects those name would not be freed.
 - **Local disk (mirror mode).** Each mirror directory needs local disk for about the live index, plus the files of
   older commits and NRT checkpoints that its open readers still hold, plus the next commit's or checkpoint's new files
   while they download. There is no
-  size limit. Linux is the supported OS (a local file is removed only when no input of the directory has it open, so
+  size limit (for a size-bounded local cache, use remote mode with a disk tier). Linux is the supported OS (a local file is removed only when no input of the directory has it open, so
   it stays correct where an mmapped file cannot be unlinked). One directory per (path, index) at a time, even within
   one JVM: a writer and readers opened as separate `AspenDirectory` instances on one host each need their own path
   (the usual setup, readers opened from the writer's directory, shares one). Nothing removes the subdirectories of
   indexes that were deleted or that the host no longer opens: the operator does. A mirror directory's
   `AspenDirectory.open` blocks until the newest commit is local, so it must not run on a thread of a bounded pool
   that the directory's `ExecutionContext` uses.
+- **Local disk (disk tier).** A `BlockCache` with a disk tier needs local disk for its `DiskCacheOptions.maxBytes`,
+  plus filesystem allocation overhead (not counted: a 512-byte block still takes a filesystem block) and the files of
+  writes in progress; one file per block, so a large tier of small blocks is many files (ext4 or XFS handle it; the
+  scan at open lists them all, in the background). One tier per path at a time: a second `BlockCache` on a path in
+  use, in this JVM (even through a symlink) or another process, fails `DiskCacheInUse`. A path holding anything but a
+  tier's files is refused, so a mistyped path never has its files deleted. Linux is the supported OS. Nothing removes
+  a tier directory no longer used: the operator does, while no process has it open. The tier is a cache: its
+  directory may be deleted whenever no process uses it, and is rebuilt from Aspen as blocks are read.
 - **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`); pass another
   `BlockCache` in `DirectoryOptions.blockCache` to change it. Warming fills up to `prewarm.maxBytes` (64 MiB) of the
   block cache per warm (concurrent warms add up), evicting older blocks; lower it, or set it to zero, for a small
@@ -802,7 +890,8 @@ objects those name would not be freed.
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
   refused are emulated). The suite overrides no test; it runs with `reclaimGrace` 0, as the tests check that deleted
   files are freed. `TestAspenMirrorDirectory` runs the same suite in mirror mode (each test's mirror under its temporary
-  path), and passes with the same two tests skipped. The main project's tests also run with assertions enabled (`-ea`),
+  path), and `TestAspenDiskCacheDirectory` in remote mode with a disk tier (one cache for the whole suite, a 16 KiB
+  memory tier so that most reads go through the disk tier); both pass with the same two tests skipped. The main project's tests also run with assertions enabled (`-ea`),
   so Lucene's own assertions check how the library uses it.
 - **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
   `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
@@ -819,16 +908,22 @@ objects those name would not be freed.
   writer that logs 200 operations in an `AspenLog`, applying each once acknowledged, commits after 100 with the log's
   position in its user data and crashes, after which the next writer replays exactly the other 100 and ends on 200
   documents; and four threads indexing under the commit-point recipe (Writing and committing), a commit mid-way and a
-  crash while they index, after which the next writer's replay leaves every acknowledged operation in the index.
+  crash while they index, after which the next writer's replay leaves every acknowledged operation in the index; and a
+  remote reader with a 64 KiB memory tier and a disk tier, searching an index several times that size, restarted on
+  the same disk path, which returns the same results with disk hits and fewer Aspen loads than before the restart.
   `AspenLogSuite` covers the log's rules one by one (group commit, fencing, unknown outcomes, trimming,
   history resets, crashes between steps, the record size limit), and `IndexDeletionSuite` that a delete frees every
   log segment and the `logs` tree, and that a forced delete under a live, appending log fences it and leaves nothing of
   it. `MirrorDirectorySuite` covers the mirror's rules one by one, `NrtPublisherSuite`, `NrtReaderManagerSuite` and
   `NrtMirrorSuite` the NRT publisher and the reader manager in remote and mirror mode, and `impl.NrtChoiceSuite` and
-  `impl.CheckpointsSuite` the choice rules and the stored record. A crash is simulated by stopping the lease's renewal
+  `impl.CheckpointsSuite` the choice rules and the stored record; `impl.DiskBlockFilesSuite`, `impl.DiskTierSuite` and
+  `BlockCacheDiskSuite` cover the disk tier (file format and verification, crashes and bad files, eviction races, the
+  restart scan, failures falling back to Aspen), and `impl.AspenIndexInputSuite` its use by inputs. A crash is simulated by stopping the lease's renewal
   without removing it or its registrations.
 
 ## Open work
 
-- An on-disk cache tier for remote mode, and a size limit or partial local cache for mirror mode.
 - Off-heap block cache.
+- Possible later, not planned: a hybrid mirror mode, a size-limited mirror that keeps its highest-priority files local
+  and reads the rest remotely through the disk tier. The disk tier was chosen over it for simplicity of implementation
+  and the most benefit for the work; it does not preclude it, should the need arise.

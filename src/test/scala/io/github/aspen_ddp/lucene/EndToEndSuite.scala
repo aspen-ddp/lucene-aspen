@@ -3,11 +3,13 @@ package io.github.aspen_ddp.lucene
 import io.github.aspen_ddp.aspen.client.InvalidObject
 import io.github.aspen_ddp.aspen.common.objects.ObjectPointer
 import io.github.aspen_ddp.lucene.impl.{Blocking, FileEntry, FileTable, Keys, PendingEntry}
-import org.apache.lucene.document.{Document, Field, StringField}
+import org.apache.lucene.document.{Document, Field, StringField, TextField}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, LogDocMergePolicy, SerialMergeScheduler, Term,
   TieredMergePolicy}
 import org.apache.lucene.search.{IndexSearcher, MatchAllDocsQuery, TermQuery}
 import org.apache.lucene.store.{AlreadyClosedException, IOContext, LockObtainFailedException}
+import org.scalatest.concurrent.Eventually.*
+import org.scalatest.time.{Millis, Seconds, Span}
 
 import java.io.IOException
 import java.util.UUID
@@ -26,6 +28,7 @@ class EndToEndSuite extends LuceneAspenSuite:
     reclaimInterval = 1.hour, reclaimGrace = Duration.Zero, ioTimeout = 20.seconds, writeBufferSize = 1024, blockSize = 512, holder = "e2e")
   /** Leases that expire soon after renewal stops, for the takeover scenarios */
   private val fast = opts.copy(leaseRenewInterval = 100.millis, leaseExpiry = 1500.millis)
+  private given PatienceConfig = PatienceConfig(timeout = Span(30, Seconds), interval = Span(50, Millis))
 
   private def open(index: AspenIndex, o: DirectoryOptions): AspenDirectory =
     AspenDirectory.open(index, o)(using executionContext)
@@ -661,3 +664,62 @@ class EndToEndSuite extends LuceneAspenSuite:
           finally b.close()
         finally pool.shutdownNow()
     yield res should be ((true, true, true, true))
+
+  atest("a remote reader restarted on its disk cache path reads its working set from disk"):
+    val memoryBytes = 64 * 1024
+    val vocabulary = (0 until 500).map(i => s"w$i")
+    val queries = vocabulary.take(40).map(word => new TermQuery(new Term("body", word)))
+    def search(r: DirectoryReader): Vector[(Int, Vector[String])] =
+      val s = new IndexSearcher(r)
+      val stored = s.storedFields()
+      queries.toVector.map: q =>
+        (s.count(q), s.search(q, 10).scoreDocs.toVector.map(sd => stored.document(sd.doc).get("id")))
+    /** Blocks loaded from Aspen: memory misses not served by the disk tier */
+    def aspenLoads(c: BlockCache): Long = c.stats.misses - c.diskStats.hits
+    val path = os.temp.dir()
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val w = open(index, opts)
+        try
+          val writer = new IndexWriter(w, config())
+          try
+            val rnd = new scala.util.Random(42)
+            for i <- 0 until 3000 do
+              val d = doc(s"doc-$i", "doc")
+              d.add(new TextField("body", Seq.fill(20)(vocabulary(rnd.nextInt(vocabulary.size))).mkString(" "),
+                Field.Store.YES))
+              writer.addDocument(d)
+            writer.commit()
+          finally writer.close()
+          val indexBytes = w.listAll().map(w.fileLength).sum
+
+          def run(cache: BlockCache, settle: Boolean): Vector[(Int, Vector[String])] =
+            val rd = open(index, opts.copy(blockCache = cache))
+            try
+              val r = DirectoryReader.open(rd)
+              try
+                val found = search(r)
+                if settle then
+                  // Disk writes are in the background: wait until they stop
+                  eventually:
+                    val before = cache.diskStats.bytes
+                    Thread.sleep(200)
+                    before should be > 0L
+                    cache.diskStats.bytes should be (before)
+                found
+              finally r.close()
+            finally rd.close()
+
+          val first = BlockCache(memoryBytes, Some(DiskCacheOptions(path, 64L << 20)))
+          val (before, loadsBefore) =
+            try (run(first, settle = true), aspenLoads(first))
+            finally first.close()
+          val second = BlockCache(memoryBytes, Some(DiskCacheOptions(path, 64L << 20)))
+          try
+            val after = run(second, settle = false)
+            (indexBytes > 4L * memoryBytes, before.exists(_._1 > 0), after == before, second.diskStats.hits > 0,
+              aspenLoads(second) < loadsBefore)
+          finally second.close()
+        finally w.close()
+    yield res should be ((true, true, true, true, true))
