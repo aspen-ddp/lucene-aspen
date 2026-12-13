@@ -89,7 +89,9 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     checkRange(p, n)
     val abs = base + p
     if holds(abs) && holds(abs + n - 1) then
-      block.copyTo((abs - blockStart).toInt, scratch, 0, n)
+      val i = (abs - blockStart).toInt
+      block.copyTo(i, scratch, 0, n)
+      if !block.valid(i, n) then copyAt(abs, scratch, 0, n)
     else
       copyAt(abs, scratch, 0, n)
     var v = 0L
@@ -106,40 +108,79 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 
   private def holds(abs: Long): Boolean = block != null && abs >= blockStart && abs < blockStart + block.length
 
+  /** The byte read from the held block, then checked; reloaded when not held or stale */
   private def byteAt(abs: Long): Byte =
-    if !holds(abs) then load(abs)
-    block.byteAt((abs - blockStart).toInt)
+    if holds(abs) then
+      val i = (abs - blockStart).toInt
+      val b = block.byteAt(i)
+      if block.valid(i, 1) then b else byteAtLoading(abs)
+    else
+      byteAtLoading(abs)
 
-  /** Makes the block holding file position `abs` the current one, then starts the read-ahead if enabled */
-  private def load(abs: Long): Unit =
+  private def byteAtLoading(abs: Long): Byte =
+    var b: Byte = 0
+    loadUntil(abs): i =>
+      b = block.byteAt(i)
+      block.valid(i, 1)
+    b
+
+  /** Runs `read` (given the offset of `abs` in the block) on the held block if it holds `abs`, then on the block
+    * loaded again, until `read` reports that what it read was valid: the block's slots were not reused meanwhile.
+    * Attempts 1-3 load through the cache; after that the load bypasses it (a `HeapBlock`, never stale), so a read
+    * completes however busy the cache
+    */
+  private inline def loadUntil(abs: Long)(inline read: Int => Boolean): Unit =
+    var done = holds(abs) && read((abs - blockStart).toInt)
+    var attempt = 0
+    while !done do
+      attempt += 1
+      load(abs, attempt)
+      done = read((abs - blockStart).toInt)
+
+  /** Makes the block holding file position `abs` the current one, through the cache for the first
+    * `AspenIndexInput.CachedAttempts` attempts and uncached after, then starts the read-ahead if enabled
+    */
+  private def load(abs: Long, attempt: Int): Unit =
     ensureOpen()
     val (c, b) = chunks.locate(abs)
-    block = file.await(chunks.block(c, b))
+    block = file.await(
+      if attempt <= AspenIndexInput.CachedAttempts then chunks.block(c, b) else chunks.blockUncached(c, b))
     blockStart = chunks.blockStart(c, b)
     if readAhead then chunks.prefetchAfter(abs, file.options.readAheadBlocks)
 
+  /** Copies the bytes from `abs` to the end of its block, at most `max`, into `dst` at `off`; returns how many */
+  private def copyFromBlock(abs: Long, dst: Array[Byte], off: Int, max: Int): Int =
+    var k = 0
+    loadUntil(abs): i =>
+      k = math.min(max, block.length - i)
+      block.copyTo(i, dst, off, k)
+      block.valid(i, k)
+    k
+
   /** Copies the file's bytes `[abs, abs + n)`: from the current block, then a block at a time, or in one read of the
-    * rest when that is more than a block
+    * rest when that is more than a block. A block found stale after its bytes were copied is copied again from a
+    * fresh one, so `dst` may be written twice; a read that fails or times out leaves `dst` alone
     */
   private def copyAt(abs0: Long, dst: Array[Byte], off0: Int, n: Int): Unit =
     var abs = abs0
     var off = off0
     var left = n
     while left > 0 do
-      if holds(abs) then
-        val k = math.min(left.toLong, blockStart + block.length - abs).toInt
-        block.copyTo((abs - blockStart).toInt, dst, off, k)
+      if !holds(abs) && left > file.options.blockSize then
+        ensureOpen()
+        val end = abs + left
+        // Copied here, after the wait: a read that failed or timed out leaves `dst` alone
+        val stale = chunks.copy(file.await(chunks.blocks(abs, left)), abs, dst, off, left)
+        if readAhead then chunks.prefetchAfter(end - 1, file.options.readAheadBlocks)
+        stale.foreach: start =>
+          val from = math.max(abs, start)
+          copyFromBlock(from, dst, off + (from - abs).toInt, (end - from).toInt)
+        left = 0
+      else
+        val k = copyFromBlock(abs, dst, off, left)
         abs += k
         off += k
         left -= k
-      else if left > file.options.blockSize then
-        ensureOpen()
-        // Copied here, after the wait: a read that failed or timed out leaves `dst` alone
-        chunks.copy(file.await(chunks.blocks(abs, left)), abs, dst, off, left)
-        if readAhead then chunks.prefetchAfter(abs + left - 1, file.options.readAheadBlocks)
-        left = 0
-      else
-        load(abs)
 
   private def ensureOpen(): Unit =
     if file.closed then throw new AlreadyClosedException(s"Input is closed: $this")
@@ -185,6 +226,9 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
       catch case NonFatal(e) => logger.warn(s"Unregistration of ${file.name} on close failed: $e")
 
 object AspenIndexInput extends Logging:
+  /** Loads of a block through the cache one read makes, each found stale, before it loads the block uncached */
+  private val CachedAttempts = 3
+
   /** Sequential reads (merges, checksums) read ahead; random ones do not */
   private def readsAhead(context: IOContext): Boolean =
     context.context() == IOContext.Context.MERGE || context.hints().contains(DataAccessHint.SEQUENTIAL)

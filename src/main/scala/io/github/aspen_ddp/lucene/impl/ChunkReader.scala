@@ -43,6 +43,10 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
   def block(chunk: Int, block: Int): Future[CachedBlock] =
     cache.get(key(chunk, block), loadOne(chunk, block))
 
+  /** As `block`, never kept in the cache's memory: a `HeapBlock`, which is never stale */
+  def blockUncached(chunk: Int, block: Int): Future[CachedBlock] =
+    cache.getUncached(key(chunk, block), loadOne(chunk, block))
+
   /** The blocks covering the file's bytes `[pos, pos + len)`, each with the file position it starts at, once every one
     * of them has loaded. Nothing is copied anywhere: the caller copies them (`copy`) after waiting, so a failed or
     * abandoned read never writes into its buffer later
@@ -52,14 +56,18 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
     Future.sequence(fetch(pos, len, onlyMissing = false).map((c, b, f) => f.map(blockStart(c, b) -> _)))
 
   /** Copies the file's bytes `[pos, pos + len)` from `loaded` (as `blocks(pos, len)` returned them) into `dst` from
-    * `off`
+    * `off`. Returns the start positions of the blocks whose slots were reused meanwhile (failed `valid`): the bytes
+    * copied from them into `dst` are wrong, and the caller copies them again from a fresh block
     */
-  def copy(loaded: Vector[(Long, CachedBlock)], pos: Long, dst: Array[Byte], off: Int, len: Int): Unit =
+  def copy(loaded: Vector[(Long, CachedBlock)], pos: Long, dst: Array[Byte], off: Int, len: Int): Vector[Long] =
     val end = pos + len
-    loaded.foreach: (start, data) =>
+    loaded.flatMap: (start, data) =>
       val from = math.max(pos, start)
       val to = math.min(end, start + data.length)
-      data.copyTo((from - start).toInt, dst, off + (from - pos).toInt, (to - from).toInt)
+      val i = (from - start).toInt
+      val n = (to - from).toInt
+      data.copyTo(i, dst, off + (from - pos).toInt, n)
+      if data.valid(i, n) then None else Some(start)
 
   /** Starts loading the blocks covering `[pos, pos + len)`, clipped to the file, that are not cached */
   def prefetch(pos: Long, len: Long): Unit =

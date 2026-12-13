@@ -125,15 +125,19 @@ final class BlockCache(maxBytes: Long, disk: Option[DiskCacheOptions] = None,
     misses.incrementAndGet()
     fetch(key, load).map(HeapBlock(_))
 
+  /** Tests: every block filled into slots has them freed at once, so every block served from slots is stale */
+  @volatile private[lucene] var freeAfterFill = false
+
   /** The bytes in slots; else, outside `get`'s mapping function, in slots freed by `takeRoom`; else on the heap */
   private def fill(data: Array[Byte]): CachedBlock =
-    memory.fill(data)
+    val filled = memory.fill(data)
       .orElse:
         if BlockCache.inMapping.get || memory.slotsFor(data.length).toLong * slotSize > memory.capacity then
           None
         else
           takeRoom(data)
-      .getOrElse(HeapBlock(data))
+    if freeAfterFill then filled.foreach(memory.free)
+    filled.getOrElse(HeapBlock(data))
 
   /** Normally the reserve leaves free slots; when concurrent fills, or blocks filled but not yet weighed, have taken
     * them, the coldest blocks are removed, and their slots freed, one at a time until `data` fits or no block is left

@@ -658,3 +658,95 @@ class AspenIndexInputSuite extends LuceneAspenSuite with Eventually:
         (0 until 4).forall(b => cache2.contains(BlockKey(entry.fileId, 0, b * 512, 512))) shouldBe true
         cache2.diskStats.hits shouldBe 4L
         counting.rangesRead.get shouldBe 0
+
+  // ---- Stale slots: blocks whose off-heap slots were freed and reused ----
+
+  /** Files `f` (20000 bytes) and `g` (20000 other bytes), and an input of `f` over `cache` */
+  private def withTwoFiles[T](cache: BlockCache)(body: (AspenIndex, FileTable, LeaseManager, AspenIndexInput,
+                                                       Array[Byte], Array[Byte]) => Future[T]): Future[T] =
+    val bytes = randomBytes(20000)
+    val other = randomBytes(20000, seed = 2)
+    for
+      (index, t, lm) <- setup(bytes)
+      _ <- write(index, t, "g", other)
+      in <- open(index, t, lm, "f", cache)
+      r <- body(index, t, lm, in, bytes, other)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield r
+
+  /** Reads all of `g` through its own input, so slots freed are refilled with its bytes */
+  private def readAllOf(index: AspenIndex, t: FileTable, lm: LeaseManager, cache: BlockCache): Future[Unit] =
+    for
+      g <- open(index, t, lm, "g", cache)
+      _ <- blockingly:
+        val buf = new Array[Byte](g.length.toInt)
+        g.readBytes(buf, 0, buf.length)
+        g.close()
+    yield ()
+
+  /** After the held block of `in` was evicted and its slots refilled: reads at 1, 130, 508 and 600 */
+  private def readsAfterReuse(in: AspenIndexInput, bytes: Array[Byte]) =
+    val one = in.readByte()
+    val int = in.readInt(130)
+    val long = in.readLong(508)
+    in.seek(600)
+    val buf = new Array[Byte](400)
+    in.readBytes(buf, 0, 400)
+    val le = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+    (one, int, long, buf.toSeq) shouldBe ((bytes(1), le.getInt(130), le.getLong(508), bytes.slice(600, 1000).toSeq))
+
+  atest("an input holding a block whose slots were evicted and reused reads the file's bytes"):
+    val cache = new BlockCache(1L << 20, slotSize = 128)
+    withTwoFiles(cache): (index, t, lm, in, bytes, _) =>
+      for
+        first <- blockingly(in.readByte())
+        _ = cache.evictAll()
+        _ <- readAllOf(index, t, lm, cache)
+        _ <- blockingly(readsAfterReuse(in, bytes))
+      yield first shouldBe bytes(0)
+
+  atest("a clone holding a block across eviction reads the right bytes"):
+    val cache = new BlockCache(1L << 20, slotSize = 128)
+    withTwoFiles(cache): (index, t, lm, in, bytes, _) =>
+      for
+        c <- blockingly:
+          in.readByte()
+          in.clone()
+        _ = cache.evictAll()
+        _ <- readAllOf(index, t, lm, cache)
+        _ <- blockingly(readsAfterReuse(c, bytes))
+      yield succeed
+
+  atest("a multi-block read whose blocks were evicted before the copy is redone"):
+    val cache = new BlockCache(512, slotSize = 128) // 4 slots: one block
+    withTwoFiles(cache): (_, _, _, in, bytes, _) =>
+      blockingly:
+        val buf = new Array[Byte](5000)
+        in.readBytes(buf, 0, 5000)
+        buf.toSeq shouldBe bytes.slice(0, 5000).toSeq
+
+  atest("a read larger than the whole cache completes"):
+    // 256 bytes: smaller than a block, so every block is a HeapBlock; 512: one block
+    val caches = List(new BlockCache(256, slotSize = 128), new BlockCache(512, slotSize = 128))
+    withTwoFiles(caches.head): (index, t, lm, first, bytes, _) =>
+      for
+        second <- open(index, t, lm, "f", caches(1))
+        read <- blockingly:
+          List(first, second).map: in =>
+            val buf = new Array[Byte](20000)
+            in.readBytes(buf, 0, 20000)
+            buf.toSeq
+        _ <- blockingly(second.close())
+      yield read shouldBe List(bytes.toSeq, bytes.toSeq)
+
+  atest("after 3 stale attempts a read uses an uncached load"):
+    val cache = new BlockCache(1L << 20, slotSize = 128)
+    // Every block filled has its slots freed at once, so every cached load is stale
+    cache.freeAfterFill = true
+    withTwoFiles(cache): (_, _, _, in, bytes, _) =>
+      blockingly:
+        in.seek(700)
+        in.readByte() shouldBe bytes(700)
+        // A miss that fills, two hits of the stale entry, then the uncached load, a miss
+        cache.stats shouldBe ((hits = 2L, misses = 2L))
