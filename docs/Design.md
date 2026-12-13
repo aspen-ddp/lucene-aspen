@@ -332,8 +332,9 @@ mode per directory.
   through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
   `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
   downloads in the background; once done it is shown, from the next `listAll` on. There is one target at a time: a newer
-  commit cancels the files of the running target that have not begun (files in flight finish) and becomes the target
-  once that one ends; files already local are kept. A failed target is logged and dropped, and a later `listAll` takes
+  commit cancels the files that have not begun of the running target's own download calls only (files in flight
+  finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and becomes the target once that one
+  ends; files already local are kept. A failed target is logged and dropped, and a later `listAll` takes
   the newest commit again: a commit whose target failed is not tried again for 1 s, doubling with each failure in a row
   up to 60 s, so one that keeps failing (a full disk, say) is not retried and logged at every `listAll`, while a newer
   commit is tried at once. The shown commit is served throughout. Downloads are started only by `open` and `listAll`,
@@ -466,8 +467,8 @@ small fenced transaction.
   (`listAll`) and the current reader stays until a later refresh finds it shown; the constructor, with no reader to
   keep, opens it at once through the directory, reading the files not yet local remotely. For a checkpoint the manager
   holds its files' local copies (`LocalMirror.hold`) before downloading them with the mirror's `Downloader`
-  (`ensureLocal`, which registers each file while it downloads, as a commit's download does), and keeps the hold while
-  a reader on that checkpoint is open, releasing it when that reader closes, at once if no reader opens, and all of
+  (`ensureLocal`, which registers each file while it downloads, as a commit's download does; only the directory's
+  close cancels it), and keeps the hold while a reader on that checkpoint is open, releasing it when that reader closes, at once if no reader opens, and all of
   them when the manager closes. A download that fails for a gone file skips the checkpoint; any other failure
   (`Cancelled`, say) keeps the current reader and the next refresh tries again; the constructor then starts on the
   newest commit, failing only if there is none. A newer checkpoint arriving mid-download does not cancel it.

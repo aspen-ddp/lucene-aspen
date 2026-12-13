@@ -216,3 +216,52 @@ class DownloaderSuite extends LuceneAspenSuite:
       r2.failed.get.getClass.getSimpleName should be ("Cancelled")
       r3.isSuccess should be (true)
       e.downloader.downloadsStarted should be (2L)
+
+  atest("cancelling one call stops only its files not yet started"):
+    for
+      e <- env(parallelism = 1)
+      _ <- Future.sequence((1 to 3).map(i => writeFooted(e, s"f$i", 5000)))
+      fs <- Future.sequence((1 to 3).map(i => e.entry(s"f$i")))
+      gate = scala.concurrent.Promise[Unit]()
+      entered = scala.concurrent.Promise[Unit]()
+      _ = e.downloader.beforeFile = _ =>
+        entered.trySuccess(())
+        Await.result(gate.future, 30.seconds)
+      a = e.downloader.newCall()
+      first = e.downloader.ensureLocal(fs.take(2), a)
+      second = e.downloader.ensureLocal(fs.drop(2))
+      _ <- entered.future // f1 is in flight
+      _ = a.cancel()
+      _ = gate.success(())
+      r1 <- first.transform(scala.util.Success(_))
+      r2 <- second.transform(scala.util.Success(_))
+      _ <- e.stop()
+    yield
+      r1.isFailure should be (true)
+      r1.failed.get.getClass.getSimpleName should be ("Cancelled")
+      r2.isSuccess should be (true)
+      e.downloader.downloadsStarted should be (2L) // f1 and f3; f2 never began
+
+  atest("a file a cancelled call queued is started by another call waiting on it"):
+    for
+      e <- env(parallelism = 1)
+      _ <- Future.sequence((1 to 2).map(i => writeFooted(e, s"f$i", 5000)))
+      fs <- Future.sequence((1 to 2).map(i => e.entry(s"f$i")))
+      gate = scala.concurrent.Promise[Unit]()
+      entered = scala.concurrent.Promise[Unit]()
+      _ = e.downloader.beforeFile = _ =>
+        entered.trySuccess(())
+        Await.result(gate.future, 30.seconds)
+      a = e.downloader.newCall()
+      first = e.downloader.ensureLocal(fs, a)
+      second = e.downloader.ensureLocal(Seq(fs(1)))
+      _ <- entered.future
+      _ = a.cancel()
+      _ = gate.success(())
+      r1 <- first.transform(scala.util.Success(_))
+      r2 <- second.transform(scala.util.Success(_))
+      _ <- e.stop()
+    yield
+      r1.failed.get.getClass.getSimpleName should be ("Cancelled")
+      r2.isSuccess should be (true)
+      e.store.isLocal(fs(1)._2.fileId) should be (true)

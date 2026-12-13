@@ -21,6 +21,12 @@ import scala.util.{Failure, Success, Try}
 /** A download that `cancelPending` stopped before it began */
 private[impl] final class Cancelled extends IOException("the download was cancelled before it began")
 
+/** One download call's cancellation: cancelling it stops the files of that call not yet begun */
+final class DownloadCall private[impl] (private[impl] val number: Long):
+  @volatile private var cancelledFlag = false
+  def cancel(): Unit = cancelledFlag = true
+  def isCancelled: Boolean = cancelledFlag
+
 /** Makes Aspen-stored files local. A file is registered in its readers object while it downloads, so the reclaimer
   * cannot free it mid-download; the registration is released once the bytes are read, verified and committed to the
   * `LocalStore`, or the download failed. Chunks are read whole and not through the block cache, written in order to a
@@ -52,8 +58,13 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     * freed readers object), `IOException` for an entry not Complete, a bad checksum or any other failure. Every file
     * is settled before it completes or fails
     */
-  def ensureLocal(files: Seq[(String, FileEntry)]): Future[Unit] =
-    val call = calls.incrementAndGet()
+  def ensureLocal(files: Seq[(String, FileEntry)]): Future[Unit] = ensureLocal(files, newCall())
+
+  /** A new call, to cancel on its own with `DownloadCall.cancel` */
+  def newCall(): DownloadCall = new DownloadCall(calls.incrementAndGet())
+
+  /** As `ensureLocal(files)`, under `call`, which may be shared by several `ensureLocal`s */
+  def ensureLocal(files: Seq[(String, FileEntry)], call: DownloadCall): Future[Unit] =
     Future.traverse(files)((name, entry) => Try(ensureOne(name, entry, call)).fold(Future.failed, identity).transform(Success(_)))
       .flatMap: results =>
         results.collectFirst { case Failure(e) => e } match
@@ -67,9 +78,9 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     val upTo = calls.get
     cancelledUpTo.updateAndGet(c => math.max(c, upTo))
 
-  private def cancelled(call: Long): Boolean = call <= cancelledUpTo.get
+  private def cancelled(call: DownloadCall): Boolean = call.isCancelled || call.number <= cancelledUpTo.get
 
-  private def ensureOne(name: String, entry: FileEntry, call: Long): Future[Unit] =
+  private def ensureOne(name: String, entry: FileEntry, call: DownloadCall): Future[Unit] =
     if store.isLocal(entry.fileId) then Future.unit
     else
       val p = Promise[Unit]()
@@ -105,7 +116,7 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     if now then start()
     p.future
 
-  private def download(name: String, entry: FileEntry, call: Long): Future[Unit] =
+  private def download(name: String, entry: FileEntry, call: DownloadCall): Future[Unit] =
     if cancelled(call) then Future.failed(new Cancelled)
     else if store.isLocal(entry.fileId) then Future.unit
     else if entry.state != FileState.Complete then

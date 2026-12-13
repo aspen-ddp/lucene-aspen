@@ -317,17 +317,18 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     cancel.foreach(_.cancel())
     start.foreach(runTarget(name, _, listing))
 
-  /** A target download. Cancelling it stops the files not yet begun of every download call made so far, its own
-    * included, and fails a call it makes afterwards
+  /** A target download. Cancelling it stops the files not yet begun of its own download calls only, and fails a call
+    * it makes afterwards; other downloads are unaffected
     */
   private final class Target(val generation: Long):
     @volatile private var cancelled = false
+    private val downloadCall = downloader.newCall()
     /** Every file id this target has asked for, during its parse and after: the sweep keeps them */
     private val files = ConcurrentHashMap.newKeySet[UUID]()
     def uses(id: UUID): Boolean = files.contains(id)
     def cancel(): Unit =
       cancelled = true
-      downloader.cancelPending()
+      downloadCall.cancel()
     /** Makes a download call; if the target was cancelled or the mirror closed meanwhile, that call is cancelled too.
       * The files are protected from the sweep before the downloader checks which are local, so none is removed after
       * that check
@@ -335,8 +336,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     def call(requested: Seq[(String, FileEntry)]): Future[Unit] =
       removal.synchronized:
         requested.foreach((_, e) => files.add(e.fileId))
-      val f = downloader.ensureLocal(requested)
-      if cancelled || closed.get() then downloader.cancelPending()
+      val f = downloader.ensureLocal(requested, downloadCall)
+      if cancelled || closed.get() then downloadCall.cancel()
       f
 
   /** Downloads target commit `name`; `running` is set to it already */
