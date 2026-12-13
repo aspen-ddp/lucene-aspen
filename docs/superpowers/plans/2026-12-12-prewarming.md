@@ -19,7 +19,7 @@
 - Budget counts file bytes asked for, cached or not.
 - Mirror mode: an input that would be read remotely (`AspenIndexInput`) is closed unwarmed.
 - Crash-only: a warm that outlives its time limit starts nothing new, waits for loads already started, then closes every input it opened. Nothing needs close.
-- **Deviation from the spec, decided while planning:** warming runs on a JVM-wide daemon cached thread pool owned by `Prewarm` (threads named `lucene-aspen-prewarm`), not the directory's `ExecutionContext`: the task blocks on Aspen reads whose callbacks may need the directory's context, which could deadlock a bounded one.
+- **Deviation from the spec, decided while planning:** warming runs on a JVM-wide daemon cached thread pool owned by `Prewarm` (threads named `lucene-aspen-prewarm-N`), not the directory's `ExecutionContext`: the task blocks on Aspen reads whose callbacks may need the directory's context, which could deadlock a bounded one.
 - No stored-format change. No code under `io.github.aspen_ddp.aspen`. Scala 3 quiet syntax; indented if/then/else.
 - `docs/Design.md` is updated in the same task as the behaviour it describes.
 

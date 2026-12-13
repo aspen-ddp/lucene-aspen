@@ -327,7 +327,9 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
               manager.maybeRefreshBlocking()
               val elapsed = (System.nanoTime() - start).nanos
               (elapsed, numDocs(manager), manager.lastWarm.get.timedOut)
-            finally latch.countDown()
+            finally
+              latch.countDown()
+              manager.lastWarm.foreach(w => scala.concurrent.Await.ready(w.finished, 30.seconds))
     yield
       val (elapsed, docs, timedOut) = res
       elapsed should be < 3.seconds

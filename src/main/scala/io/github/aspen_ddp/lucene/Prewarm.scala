@@ -7,6 +7,7 @@ import org.apache.lucene.util.StringHelper
 import scribe.Logging
 
 import java.io.Closeable
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.{ConcurrentLinkedDeque, Executors, TimeoutException}
 import scala.concurrent.{Await, ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
@@ -34,15 +35,18 @@ private[lucene] object WarmReport:
   * started, then closes what it opened
   */
 object Prewarm extends Logging:
+  private val threadNumber = new AtomicInteger(0)
+
   private given pool: ExecutionContext = ExecutionContext.fromExecutor(
     Executors.newCachedThreadPool: r =>
-      val t = new Thread(r, "lucene-aspen-prewarm")
+      val t = new Thread(r, s"lucene-aspen-prewarm-${threadNumber.incrementAndGet()}")
       t.setDaemon(true)
       t,
-    e => logger.warn(s"A prewarm task failed: $e"))
+    e => logger.warn("A prewarm task failed", e))
 
   /** Warms the files of `reader`'s segments that `previous` did not use, as `options` bound it. Call it after opening
-    * a reader and before showing it; it returns within about `options.timeout`
+    * a reader and before showing it; it returns within about `options.timeout`. Do not call it from a thread of the
+    * directory's bounded `ExecutionContext`: the loads it waits for complete there
     */
   def warm(reader: DirectoryReader, previous: Option[DirectoryReader], options: PrewarmOptions): Unit =
     run(reader, previous, options)
@@ -60,9 +64,14 @@ object Prewarm extends Logging:
         work.value match
           case Some(Failure(e: AlreadyClosedException)) => throw e
           case _ => warm.report(timedOut = false, finished)
-      catch case _: TimeoutException =>
-        warm.stop()
-        warm.report(timedOut = true, finished)
+      catch
+        case _: TimeoutException =>
+          warm.stop()
+          warm.report(timedOut = true, finished)
+        case e: Throwable =>
+          if !work.isCompleted then warm.stop()
+          if e.isInstanceOf[InterruptedException] then Thread.currentThread().interrupt()
+          throw e
 
   /** A file to warm: `name` in `source` (the segment's directory, or its compound reader) */
   private final case class Candidate(name: String, source: Directory, segment: String, maxDoc: Int, mirrored: Boolean)
@@ -88,7 +97,7 @@ object Prewarm extends Logging:
 
   private def closeQuietly(c: Closeable): Unit =
     try c.close()
-    catch case NonFatal(e) => logger.warn(s"Closing $c after prewarming failed: $e")
+    catch case NonFatal(e) => logger.warn(s"Closing $c after prewarming failed", e)
 
   private final class Warm(reader: DirectoryReader, previous: Option[DirectoryReader], options: PrewarmOptions,
                            beforeOpen: String => Unit):
@@ -115,13 +124,13 @@ object Prewarm extends Logging:
           remaining -= prefetch(it.next(), remaining)
       catch
         case e: AlreadyClosedException => throw e
-        case NonFatal(e) => logger.warn(s"Prewarming $reader failed: $e")
+        case NonFatal(e) => logger.warn(s"Prewarming $reader failed", e)
 
     /** Completes once every load started has, whether or not it failed */
     def loaded(): Future[Unit] =
       Future.traverse(loads.asScala.toVector): f =>
         f.recover:
-          case NonFatal(e) => logger.warn(s"A prewarm load of $reader failed: $e")
+          case NonFatal(e) => logger.warn(s"A prewarm load of $reader failed", e)
       .map(_ => ())
 
     /** Closes what was opened, the last first (inputs of a compound reader before it) */
@@ -159,7 +168,7 @@ object Prewarm extends Logging:
         catch
           case e: AlreadyClosedException => throw e
           case NonFatal(e) =>
-            logger.warn(s"Opening the compound file of segment ${sci.info.name} to prewarm failed: $e")
+            logger.warn(s"Opening the compound file of segment ${sci.info.name} to prewarm failed", e)
             None
 
     /** Opens and prefetches `c`, at most `remaining` bytes of it; the bytes asked for */
@@ -185,5 +194,5 @@ object Prewarm extends Logging:
       catch
         case e: AlreadyClosedException => throw e
         case NonFatal(e) =>
-          logger.warn(s"Prewarming ${c.name} of segment ${c.segment} failed: $e")
+          logger.warn(s"Prewarming ${c.name} of segment ${c.segment} failed", e)
           0L

@@ -18,7 +18,7 @@ import scala.concurrent.{ExecutionContext, Future, Promise, blocking}
 import scala.util.control.NonFatal
 import scala.util.{Failure, Success, Try}
 
-/** A download that `cancelPending` stopped before it began */
+/** A download that `DownloadCall.cancel` or `cancelPending` stopped before it began */
 private[impl] final class Cancelled extends IOException("the download was cancelled before it began")
 
 /** One download call's cancellation: cancelling it stops the files of that call not yet begun */

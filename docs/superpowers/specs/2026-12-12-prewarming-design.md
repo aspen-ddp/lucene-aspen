@@ -93,11 +93,13 @@ For what to warm:
   applications between opening a reader and publishing it, the same place Lucene's `SearcherFactory.newSearcher` runs.
 - **What.** For each leaf that is a `SegmentReader`, the files it uses that the previous reader's leaves did not use,
   compared by file name together with the segment's id (names are write-once within one writer; the id guards against a
-  name reused after a takeover). So a segment that only gained deletes is not warmed again except its new `.liv`, and
+  name reused after a takeover). So a segment that only gained deletes is not warmed again, and
   the budget goes to new files. Of those files, the ones whose
   extension is in the priority list, in list order across all new segments (all `.tip` first, then all `.kdi`, ...),
   smallest segment first within one type is acceptable. Default list: `tip` (terms index), `kdi` (points index), `nvd`
-  (norms), `liv` (live docs), `tim` (terms dictionary). A file is warmed whole (`IndexInput.prefetch(0, length)`), or
+  (norms), `tim` (terms dictionary). (`liv` was in this list and was dropped after review: Lucene reads live docs
+  onto the heap when a `SegmentReader` opens, so warming them afterwards gains nothing and costs a lookup, a
+  registration and an unregistration per file in remote mode.) A file is warmed whole (`IndexInput.prefetch(0, length)`), or
   the part of it that fits in the remaining budget.
 - **Compound segments.** A segment stored in a `.cfs` has its sub-files warmed through the codec's compound reader
   (`codec.compoundFormat().getCompoundReader(dir, si)`), whose inputs are slices of the `.cfs` input, so a prefetch on
@@ -133,7 +135,7 @@ For what to warm:
 ### Configuration and API
 
 - `DirectoryOptions` gains, as its last parameter (source-compatible with positional callers), `prewarm: PrewarmOptions` with `maxBytes: Long = 64 MiB`, `timeout: FiniteDuration = 5.seconds`,
-  `extensions: Vector[String] = Vector("tip", "kdi", "nvd", "liv", "tim")`, validated (non-negative). The manager uses
+  `extensions: Vector[String] = Vector("tip", "kdi", "nvd", "tim")`, validated (non-negative). The manager uses
   its directory's options.
 - A public helper (name and shape the builder's call, e.g. `object Prewarm { def warm(reader: DirectoryReader,
   previous: Option[DirectoryReader], options: PrewarmOptions): Unit }`) that the manager also uses. It warms the

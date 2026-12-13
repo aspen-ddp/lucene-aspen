@@ -13,7 +13,7 @@ final case class MirrorOptions(path: os.Path, downloadParallelism: Int = 4):
   */
 final case class PrewarmOptions(maxBytes: Long = 64L * 1024 * 1024,
                                 timeout: FiniteDuration = 5.seconds,
-                                extensions: Vector[String] = Vector("tip", "kdi", "nvd", "liv", "tim")):
+                                extensions: Vector[String] = Vector("tip", "kdi", "nvd", "tim")):
   require(maxBytes >= 0, s"maxBytes ($maxBytes) must not be negative")
   require(timeout >= Duration.Zero, s"timeout ($timeout) must not be negative")
   extensions.foreach: e =>

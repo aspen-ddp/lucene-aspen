@@ -332,7 +332,7 @@ mode per directory.
   through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
   `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
   downloads in the background; once done it is shown, from the next `listAll` on. There is one target at a time: a newer
-  commit cancels the files that have not begun of the running target's own download calls only (files in flight
+  commit cancels the running target's own download calls (their files not yet begun; files in flight
   finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and becomes the target once that one
   ends; files already local are kept. A failed target is logged and dropped, and a later `listAll` takes
   the newest commit again: a commit whose target failed is not tried again for 1 s, doubling with each failure in a row
@@ -488,11 +488,12 @@ Warming loads the parts of each new segment that searches touch first before the
   between opening a reader and publishing it. It works on any `DirectoryReader`.
 - **What.** The files the reader's segments use that the previous reader's segments did not, compared by (segment id,
   file name): names are write-once within one writer, and the id tells a name reused after a takeover. Segment readers
-  reused from the previous reader are not warmed, and a segment that only gained deletes warms only its new `.liv`. Of
-  those files, the ones whose extension is in `PrewarmOptions.extensions`, in list order across all new segments (every
+  reused from the previous reader are not warmed, and a segment that only gained deletes warms nothing. Of those
+  files, the ones whose extension is in `PrewarmOptions.extensions`, in list order across all new segments (every
   `.tip` first, then every `.kdi`, ...), smaller segments first within one extension. The default list is `tip` (terms
-  index), `kdi` (points index), `nvd` (norms), `liv` (live docs), `tim` (terms dictionary); it is data, so a codec
-  change is an edit to a default. A compound segment's sub-files are warmed through the codec's compound reader, whose
+  index), `kdi` (points index), `nvd` (norms), `tim` (terms dictionary); it is data, so a codec change is an edit to a
+  default. Live docs (`liv`) are not in it: Lucene reads them onto the heap when a segment reader opens, so warming
+  them afterwards gains nothing. A compound segment's sub-files are warmed through the codec's compound reader, whose
   inputs are slices of the `.cfs`, so the right ranges of the `.cfs` are loaded. Each file is warmed whole, or the
   part of it that fits in the remaining budget.
 - **Bounds and defaults.** `DirectoryOptions.prewarm`: at most `maxBytes` (64 MiB, a quarter of the default block
@@ -501,19 +502,26 @@ Warming loads the parts of each new segment that searches touch first before the
   read each), opening compound readers, and waiting for loads. Either limit at zero disables warming. When the time
   limit passes the reader is shown and the warm carries on in the background: it starts no new opens or loads, waits
   for those already started (each bounded by `ioTimeout`, as every block load is), then closes every input it opened.
+  The byte budget is per warm: warms running at once (directories sharing `BlockCache.shared`, or a timed-out warm
+  still finishing as the next begins) add up in the block cache, so scale `maxBytes` down for many indexes per JVM.
 - **Remote and mirror inputs.** A remote input's prefetch completes once its blocks are in the block cache, and the
   warm waits for all of them together up to the time limit. A local (mirror) input is prefetched with `madvise`
   (`IndexInput.prefetch`), with nothing to wait for; so is an input of another `Directory`. In mirror mode a file that
   is not local is skipped: the mirror is downloading it whole, and warming it remotely would double the transfer and
   fill the block cache, which mirror mode avoids. So a mirror-mode constructor that opens a commit still downloading
-  warms only what is already local.
-- **Failures.** Any failure while warming is logged (warn, with the segment) and the reader is shown anyway; a gone
+  warms only what is already local. Known costs: a file that is not local is opened remotely (a registration) only
+  to be skipped; a non-local `.cfs` has its header and footer read before its sub-files are skipped; and the compound
+  readers of all new segments are opened before warming starts, so a first open of an index with many compound
+  segments can spend much of the time limit on opens.
+- **Failures.** Any failure while warming is logged (warn, with the stack trace; a per-file failure names the file and
+  its segment, others the reader) and the reader is shown anyway; a gone
   file included, which never makes the manager skip a checkpoint: the reader is already open and holds its files.
-  `AlreadyClosedException` from the directory's close within the time limit propagates, as a refresh's would; the
-  manager then closes the reader it opened, releasing a checkpoint's holds.
-- **Its own threads.** Warms run on a JVM-wide pool of daemon threads, `lucene-aspen-prewarm`, not the directory's
-  `ExecutionContext`, as they block on Aspen reads whose callbacks may need that context. Nothing needs cleanup on
-  close: a warm left running finishes on its own.
+  `AlreadyClosedException` from the directory's close propagates, as a refresh's would, when it is hit opening a file
+  within the time limit (not when a load fails); the manager then closes the reader it opened, releasing a
+  checkpoint's holds.
+- **Its own threads.** Warms run on a JVM-wide pool of daemon threads, named `lucene-aspen-prewarm-N`, not the
+  directory's `ExecutionContext`, as they block on Aspen reads whose callbacks may need that context. Nothing needs
+  cleanup on close: a warm left running finishes on its own.
 - **Cost.** In remote mode each warmed file is opened by the warmer as well as by the segment reader (Lucene's API
   gives no way to reuse the segment reader's inputs), so a refresh registers one more read per warmed file: one Aspen
   transaction, and one more for its unregistration on close. With five extensions that is a handful of transactions
@@ -687,10 +695,11 @@ objects those name would not be freed.
 - **Commit-level or near-real-time visibility.** Plain `DirectoryReader`s see changes when the writer commits and they
   reopen. Readers through `AspenNrtReaderManager` also see each point the writer publishes, at the cost of one fenced
   transaction per publish (the application's refresh cadence bounds the rate) and, for every reader, one object read
-  per refresh plus opening and warming the new segments (a refresh may wait up to the warm's time limit, 5 s, for
-  its loads). Documents a reader saw only in a checkpoint are not durable: if the writer crashes they disappear from
-  readers once its successor publishes or commits, or once a skipped checkpoint sends them back to the last commit. Checkpoint retention is a time (`reclaimGrace`) rather than a count of readers, so a reader
-  paused past it can find a checkpoint's files gone and moves on to a newer point; it never reads wrong bytes.
+  per refresh plus opening and warming the new segments (a refresh may wait up to the warm's time limit, 5 s, for its
+  loads). Documents a reader saw only in a checkpoint are not durable: if the writer crashes they disappear from
+  readers once its successor publishes or commits, or once a skipped checkpoint sends them back to the last commit.
+  Checkpoint retention is a time (`reclaimGrace`) rather than a count of readers, so a reader paused past it can find
+  a checkpoint's files gone and moves on to a newer point; it never reads wrong bytes.
 - **One writer per index.** `write.lock` is a fence: a writer that lost it can change nothing, but a crashed writer's
   lock can only be taken once its lease expires (`leaseExpiry`, 30 s), so writer failover takes up to that long. A
   closed writer releases the lock at once. With an `AspenLog`, failover loses nothing that was acknowledged.
@@ -775,8 +784,8 @@ objects those name would not be freed.
   that the directory's `ExecutionContext` uses.
 - **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`); pass another
   `BlockCache` in `DirectoryOptions.blockCache` to change it. Warming fills up to `prewarm.maxBytes` (64 MiB) of the
-  block cache per refresh, evicting older blocks; lower it, or set it to zero, for a small cache. Each output buffers
-  `writeBufferSize` (1 MiB).
+  block cache per warm (concurrent warms add up), evicting older blocks; lower it, or set it to zero, for a small
+  cache. Each output buffers `writeBufferSize` (1 MiB).
 - **Crash-only.** Nothing depends on `close`: leases and locks of crashed instances expire, half-written files are
   deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, an interrupted `AspenIndex.delete`
   resumes when called again, a mirror's half-written local files are deleted at its next `open`, and segments a crash

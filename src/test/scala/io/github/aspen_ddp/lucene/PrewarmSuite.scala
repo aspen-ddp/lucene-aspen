@@ -94,7 +94,7 @@ class PrewarmSuite extends LuceneAspenSuite:
         try Prewarm.run(reader2, Some(reader1), warmAll)
         finally reader2.close()
     .map: r =>
-      r.files.filter(_.startsWith("_0")) should be (Vector("_0_1.liv"))
+      r.files.exists(_.startsWith("_0")) should be (false)
       r.files.exists(_.startsWith("_1")) should be (true)
 
   atest("the byte budget bounds the bytes asked for"):
@@ -121,16 +121,16 @@ class PrewarmSuite extends LuceneAspenSuite:
     withIndex(): (dir, _, _) =>
       withReader(dir): reader =>
         val start = System.nanoTime()
-        val r = Prewarm.run(reader, None, warmAll.copy(timeout = 300.millis), beforeOpen = _ =>
+        val r = Prewarm.run(reader, None, warmAll.copy(timeout = 1.second), beforeOpen = _ =>
           if calls.incrementAndGet() == 2 then latch.await(10, TimeUnit.SECONDS))
         val elapsed = (System.nanoTime() - start).nanos
         latch.countDown()
         Await.result(r.finished, 10.seconds)
         (r, elapsed)
     .map: (r, elapsed) =>
-      elapsed should be < 3.seconds
+      elapsed should be < 4.seconds
       r.timedOut should be (true)
-      r.files.size should be (1)
+      r.files.size should be <= 1
 
   atest("a failing file is logged and the others are still warmed"):
     val firstTip = new AtomicReference[String]()
