@@ -29,7 +29,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
       l.positions
 
     def decoded(from: LogPosition = LogPosition.Zero): Seq[(LogPosition, Array[Byte])] =
-      LogFrames.decode(from, segs.iterator).toSeq
+      LogFrames.decode(from, historyId, segs.iterator).toSeq
 
   private def bytes(r: Random, n: Int): Array[Byte] =
     val a = new Array[Byte](n)
@@ -129,6 +129,14 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     a.segs(1) = other.segs(1)
     an[IOException] should be thrownBy a.decoded()
 
+  test("segments all of another history than the one expected fail IOException, the first included"):
+    val r = new Random(10)
+    val other = new MemLog(256, "other-history")
+    other.append(Seq(bytes(r, 600)))
+    an[IOException] should be thrownBy LogFrames.decode(LogPosition.Zero, history, other.segs.iterator).toSeq
+    // Even a read starting past the first segment checks each header it enters
+    an[IOException] should be thrownBy LogFrames.decode(LogPosition(2, 0), history, other.segs.iterator).toSeq
+
   test("a gap in segment numbers fails IOException"):
     val r = new Random(11)
     val log = new MemLog(256)
@@ -168,7 +176,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     val counted = log.segs.iterator.map: s =>
       pulled += 1
       s
-    val it = LogFrames.decode(LogPosition.Zero, counted)
+    val it = LogFrames.decode(LogPosition.Zero, history, counted)
     it.next()._1 shouldBe positions.head
     pulled should be <= 2
     it.drop(99).next()._1 shouldBe positions(100)
@@ -177,4 +185,4 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     pulled shouldBe log.segs.size
 
   test("decoding an empty log yields nothing"):
-    LogFrames.decode(LogPosition.Zero, Iterator.empty).toSeq shouldBe empty
+    LogFrames.decode(LogPosition.Zero, history, Iterator.empty).toSeq shouldBe empty

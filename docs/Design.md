@@ -35,7 +35,8 @@ name and for an index whose state is `Deleting` (or whose root a delete has free
 Aspen step is bounded by its `ioTimeout`, a create that collides is retried with the client's backoff until `ioTimeout`
 has passed, and a create of unknown outcome is not repeated but recognised by the registry holding its own id. Every
 other failure is an `IOException`.
- The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored record:
+
+The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored record:
 `Active`, or `Deleting` while the index is being deleted) and one empty tiered key-value list (ordered by unsigned
 bytes, nodes on the metadata allocator) under each of the keys `files`, `chunks`, `pending`, `leases` and `locks`. The
 first bind of an `AspenLog` on the index adds a sixth, `logs` (below); an index whose logs were never used lacks it, so
@@ -90,18 +91,20 @@ with a warning logged: readers then show the newest commit.
 
 ### Logs
 
-Each `AspenLog` (Writing and committing) has, in the `logs` tree, a *state key* and one *segment key* per segment. A
-log name is a key prefix, so it must be non-empty and hold no control character; the state key sorts before the
-log's segment keys, and those sort by segment number. The state is a `LogStateRecord` (`format_version`, history id,
-`start`, the first live position). A *segment* is a DataObject on the content allocator, grown by appends as a chunk is,
-up to the index's chunk size. Its first bytes, written in the transaction that allocates it, are a header: a `u32`
-length, then a `LogSegmentHeaderRecord` (`format_version`, history id, the segment's own number). Records follow as
-frames, `length (u32) | CRC32 of the payload (u32) | payload`, big-endian, so a cursor walks a segment without an index.
-A record may span segments: a payload that does not fit continues right after the next segment's header, so a record's
-size is bounded only by memory. A frame's 8-byte header is never split: a segment with less room than that is left
-short and the frame starts in the next one. A position, `LogPosition(segment, offset)`, ordered, is that of a frame's
-start, its offset counted from the segment object's first byte, header included. The next segment number is the last
-segment key's plus one; segment numbers, and so positions, are never reused, even across histories.
+Each `AspenLog` (Writing and committing) has, in the `logs` tree, a *state key* and one *segment key* per segment. A log
+name is a key prefix, so it must be non-empty and hold no control character; the state key sorts before the log's
+segment keys, and those sort by segment number. The state is a `LogStateRecord` (`format_version`, history id, `start`,
+the first live position). A *segment* is a DataObject on the content allocator, grown by appends as a chunk is, up to
+the index's chunk size. Its first bytes, written in the transaction that allocates it, are a header: a `u32` length,
+then a `LogSegmentHeaderRecord` (`format_version`, history id, the segment's own number). Records follow as frames,
+`length (u32) | CRC32 of the payload (u32) | payload`, big-endian, so a cursor walks a segment without an index. A
+record may span segments: a payload that does not fit continues right after the next segment's header, up to
+`LogOptions.maxRecordBytes` (Writing and committing). A frame's 8-byte header is never split: a segment with less room
+than that is left short and the frame starts in the next one. A position, `LogPosition(segment, offset)`, ordered, is
+that of a frame's start, its offset counted from the segment object's first byte, header included. The next segment
+number is the last segment key's plus one; segment numbers, and the positions of durable records, are never reused, even
+across histories. Positions handed out for a batch that failed were never durable, and a log opened anew may give them
+again.
 
 ## Writing and committing
 
@@ -167,21 +170,30 @@ and the position after the last durable record, and `trimBefore(position)` frees
   re-read), inserts the state `LogState(historyId, Zero)` if absent (`requireDoesNotExist`), starts a new history if the
   stored one differs (below), frees the segments numbered below `start` (left by a crash between a trim's two steps, or
   the old history's), and only then reads the last segment from `start` on and its append position, which give `end`.
-  Each step that writes is one transaction guarded by the fence. Appends made before the bind completes join batches
-  in call order once it has. A failed bind appended nothing and is started again by the next call; blocking calls wait
-  for the bind up to `ioTimeout` × 4.
+  Every write is guarded by the fence; each step is one transaction, except the freeing, which takes one per
+  `reclaimBatch` segments (as a trim). Appends made before the bind completes join batches in call order once it has.
+  A failed bind appended nothing and is started again by the next call; blocking calls wait for the bind up to
+  `ioTimeout` × 4.
+- **One instance per name.** A writer opens one `AspenLog` per name: a second instance of the name under the same
+  fence lays its batches out over the first's. It opens the name again only once the old instance is broken (below)
+  or dropped.
 - **Batches.** One batch is in flight per log; appends arriving meanwhile join the open batch in call order, and one
   call's records always go into one batch. A batch closes once its frames reach `LogOptions.maxBatchBytes` (4 MiB); a
-  call larger than that is a batch of its own. With `linger` 0 (the default) the open batch is sent as soon as the one
-  before it is done; with a positive `linger` it stays open that long for more appends. Positions are given when an
-  append joins and increase in the order batches commit. A batch is exactly one Aspen transaction guarded by the fence
-  (`FenceHolder.guard`): a `tx.append` of what fits to the last segment at the `AppendPosition` held (its pin), plus,
-  for the rest, the allocation of each new segment with its bytes and the insert of its segment key
+  call larger than that is a batch of its own. A record, and the records of one call together, are at most
+  `LogOptions.maxRecordBytes` (16 MiB by default, at most 24 MiB); a call above it fails `IllegalArgumentException`
+  before joining a batch, and the log stays usable. A batch is one Aspen transaction, and an Aspen store drops, without
+  a reply, a prepare whose crash-recovery-log bytes exceed what one CRL stream admits per transaction (about 32 MiB at
+  the smallest stream): an oversized batch would stay unknown until `ioTimeout` and break the log, so the limit refuses
+  it up front (`maxBatchBytes` has the same 24 MiB bound). With `linger` 0 (the default) the open batch is sent as soon
+  as the one before it is done; with a positive `linger` it stays open that long for more appends. Positions are given
+  when an append joins and increase in the order batches commit. A batch is exactly one Aspen transaction guarded by the
+  fence (`FenceHolder.guard`): a `tx.append` of what fits to the last segment at the `AppendPosition` held (its pin),
+  plus, for the rest, the allocation of each new segment with its bytes and the insert of its segment key
   (`requireDoesNotExist`). So a log never holds part of a batch, and an append by a writer that was taken over fails
-  `WriterFenced` and is never seen by its successor. A batch that only starts new segments (the last segment is full,
-  or the log has none) has no append to pin on, so it rewrites the log's state key, unchanged, at the revision held;
-  other batches do not write the state, and adding a segment needs no state change, since the next number follows the
-  last segment key.
+  `WriterFenced` and is never seen by its successor. A batch that only starts new segments (the last segment is full, or
+  the log has none) has no append to pin on, so it rewrites the log's state key, unchanged, at the revision held; other
+  batches do not write the state, and adding a segment needs no state change, since the next number follows the last
+  segment key.
 - **Unknown outcomes and failures.** Aborted attempts are retried within `ioTimeout`. Before each retry an earlier
   attempt that committed is recognised by the revision its transaction left: the tail segment's (`readAppendPosition`)
   for a batch with an append, the first new segment key's for one without; the batch is one transaction, so either
@@ -197,7 +209,7 @@ and the position after the last durable record, and `trimBefore(position)` frees
   which follows its takeover of the fence, excludes any later append by the old writer. A cursor lists the segment keys
   from its start on, then reads each segment whole with `readRange`, not through the block cache, only when decoding
   reaches it, so at most the segments one record spans are in memory. Decoding checks each segment's header (its own
-  number, one history across the read) and each frame's CRC; a gap, a frame running past the last segment or a
+  number, and the log's own history id) and each frame's CRC; a gap, a frame running past the last segment or a
   mismatch is an `IOException`, never skipped. The log's writer is its only reader, so there are no reader
   registrations: a cursor that reaches a segment trimmed meanwhile fails `IOException`, and the owner does not trim
   what it is still reading.
@@ -209,17 +221,25 @@ and the position after the last durable record, and `trimBefore(position)` frees
   behind `start`. A crash between the two steps leaves segments below `start`, which the next bind or `trimBefore`
   frees (even one that moves nothing). A failed trim does not break the log.
 - **History.** A log carries a history id (opaque: an adapter passes the id of its translog's history, an application
-  any id it keeps in its commits). A bind with another id than stored starts a new, empty history in one fenced
-  transaction: the state becomes `LogState(historyId, LogPosition(n, 0))` with `n = max(last segment + 1,
-  start.segment)` (`Zero` if the log never had a segment), so segment numbers are never reused, even across histories,
-  and a log trimmed to its end with every segment freed still moves forward. The old history's segments, now below
-  `start`, are freed as a trim frees.
+  any id it keeps in its commits). Every segment header holds it, so an id too long to leave room for a frame in a
+  segment of the index's chunk size fails `IllegalArgumentException` at construction. A bind with another id than stored
+  starts a new, empty history in one fenced transaction: the state becomes `LogState(historyId, LogPosition(n, 0))` with
+  `n = max(last segment + 1, start.segment)` (`Zero` if the log never had a segment), so segment numbers are never
+  reused, even across histories, and a log trimmed to its end with every segment freed still moves forward. The old
+  history's segments, now below `start`, are freed as a trim frees.
 - **Commit points.** For an application that commits with Lucene directly, `AspenLog.commitData(name, position)` gives
-  the commit user-data entry `aspen.log.<name>` = `<segment>:<offset>`, to pass with `log.end` to
-  `setLiveCommitData` before a commit, and `AspenLog.committedPosition(userData, name)` reads it back (`None` if
-  absent, `IOException` if malformed). The next writer replays `read(committedPosition)`. An operation logged after the
-  position was read may still reach that commit, so replay must tolerate operations already in the index (the
-  end-to-end scenario skips ids already present). The log's trim is a separate transaction from the commit.
+  the commit user-data entry `aspen.log.<name>` = `<segment>:<offset>`, to pass to `setLiveCommitData` before a
+  commit, and `AspenLog.committedPosition(userData, name)` reads it back (`None` if absent, `IOException` if
+  malformed). The next writer replays `read(committedPosition)`, so the recorded position must be one before which
+  every operation the log holds has been applied to the `IndexWriter`. `log.end` read at any moment is not, once
+  several threads index: an append can complete before its operation is applied, and a commit recording `end` then
+  makes replay skip that acknowledged operation. Safe positions are `end` read while holding a lock that each indexing
+  thread holds across its append and its apply (a `ReentrantReadWriteLock`: indexers take the read side, the
+  committer takes the write side only to read `end`, then releases it and commits), or the lowest position whose
+  operation is not yet applied, which the application tracks. A single-threaded writer that applies each operation
+  once acknowledged may record `end` directly. Operations applied after the position was read may still reach that
+  commit, so replay must tolerate operations already in the index (`updateDocument` by id, or skipping ids present).
+  The log's trim is a separate transaction from the commit.
 
 ## Reading
 
@@ -677,8 +697,8 @@ objects those name would not be freed.
 - NRT refresh intervals far below the time a publish takes (flushing, writing the files, looking up every entry and one
   fenced transaction), NRT on indexes with tens of thousands of files (the record must fit one object), and
   applications that need documents readers have seen to survive a writer crash without logging them (only commits,
-  and the operations an `AspenLog` holds, do). Mirror NRT readers
-  under publishes whose new files arrive faster than they download fall behind, as for commits.
+  and the operations an `AspenLog` holds, do). Mirror NRT readers under publishes whose new files arrive faster than
+  they download fall behind, as for commits.
 - Several concurrent writers to one index (Lucene does not allow it; shard instead), or writers that must fail over in
   well under `leaseExpiry`.
 - Per-operation durability at the latency of a local disk: each acknowledged `AspenLog` batch is an Aspen transaction.
@@ -741,9 +761,12 @@ objects those name would not be freed.
   keeps returning the old documents and then shows the successor's, never reading the other writer's file; and a
   writer that logs 200 operations in an `AspenLog`, applying each once acknowledged, commits after 100 with the log's
   position in its user data and crashes, after which the next writer replays exactly the other 100 and ends on 200
-  documents. `AspenLogSuite` covers the log's rules one by one (group commit, fencing, unknown outcomes, trimming,
-  history resets, crashes between steps), and `IndexDeletionSuite` that a delete frees every log segment and the `logs`
-  tree. `MirrorDirectorySuite` covers the mirror's rules one by one, `NrtPublisherSuite`, `NrtReaderManagerSuite` and
+  documents; and four threads indexing under the commit-point recipe (Writing and committing), a commit mid-way and a
+  crash while they index, after which the next writer's replay leaves every acknowledged operation in the index.
+  `AspenLogSuite` covers the log's rules one by one (group commit, fencing, unknown outcomes, trimming,
+  history resets, crashes between steps, the record size limit), and `IndexDeletionSuite` that a delete frees every
+  log segment and the `logs` tree, and that a forced delete under a live, appending log fences it and leaves nothing of
+  it. `MirrorDirectorySuite` covers the mirror's rules one by one, `NrtPublisherSuite`, `NrtReaderManagerSuite` and
   `NrtMirrorSuite` the NRT publisher and the reader manager in remote and mirror mode, and `impl.NrtChoiceSuite` and
   `impl.CheckpointsSuite` the choice rules and the stored record. A crash is simulated by stopping the lease's renewal
   without removing it or its registrations.

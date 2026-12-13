@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, ObjectReader, StopRetrying, Transaction}
-import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{KeyNotAtRevision, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Insert, Key, KeyAlreadyExists, ObjectRevision, Value}
 import io.github.aspen_ddp.aspen.common.transaction.KeyValueUpdate
@@ -66,7 +66,7 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
     * insert, or one of unknown outcome, is found by the retry's read
     */
   def ensureState(fence: FenceHolder, historyId: String): Future[(LogState, ObjectRevision)] =
-    retrying(e => e == LookAgain || e.isInstanceOf[InitialNodeAlreadyExists]): _ =>
+    retrying(_ == LookAgain): _ =>
       logs(settled()).get(stateKey).flatMap:
         case Some(vs) => Future.successful((LogState.fromArray(vs.value.bytes), vs.revision))
         case None =>
@@ -128,7 +128,7 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
     val sent = new ConcurrentHashMap[ObjectRevision, BatchCommitted]()
     val firstKey = Keys.logSegmentKey(name, layout.newSegments.headOption.map(_._1).getOrElse(0L))
     index.contentAllocator.flatMap: content =>
-      retrying(e => e == LookAgain || e.isInstanceOf[InitialNodeAlreadyExists]): n =>
+      retrying(_ == LookAgain): n =>
         val earlier = if n == 1 then Future.successful(None) else committedEarlier(fence, tail, firstKey, sent)
         earlier.flatMap:
           case Some(committed) => Future.successful(committed)
@@ -148,7 +148,8 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
                   created <- allocateAll(content, layout.newSegments)
                   inserts = created.map(s => TKVLInsert(Keys.logSegmentKey(name, s.number), Value(s.pointer.toArray),
                     requireDoesNotExist = true)).toList ++ pin
-                  _ <- logs(timed).prepareUpdates(inserts, Nil)
+                  // A batch only appending to the tail changes no key: no need to read the tree's root
+                  _ <- if inserts.isEmpty then Future.unit else logs(timed).prepareUpdates(inserts, Nil)
                 yield
                   val committed = BatchCommitted(appended, created, held.map((bytes, _) => (bytes, tx.revision)))
                   sent.put(tx.revision, committed)
@@ -211,8 +212,8 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
       Future.successful(Option.when(Ordering[LogPosition].lt(state.start, position))(state.copy(start = position)))
 
   /** Starts the history `historyId` if the log holds another: the state becomes `LogState(historyId, LogPosition(n,
-    * 0))`, where `n` is after every segment the log holds and not before its start, so positions are never reused
-    * across histories (zero for a log that never had a segment). Returns the state as left and its revision. The old
+    * 0))`, where `n` is after every segment the log holds and not before its start, so segment numbers, and the
+    * positions of durable records, are never reused across histories (zero for a log that never had a segment). Returns the state as left and its revision. The old
     * history's segments, now below `start`, are freed by `freeBelow`
     */
   def resetHistory(fence: FenceHolder, historyId: String): Future[(LogState, ObjectRevision)] =

@@ -11,16 +11,33 @@ import scala.concurrent.duration.{Duration, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.util.{Failure, Success}
 
-/** Batching of a log's appends.
+/** Batching and limits of a log's appends.
   *
-  * @param maxBatchBytes a batch closes once its frames reach this many bytes; a single append larger than that is a
-  *                      batch of its own
-  * @param linger        how long a batch stays open for more appends once the batch before it is done (default: none,
-  *                      it is sent at once)
+  * @param maxBatchBytes  a batch closes once its frames reach this many bytes; a single call larger than that is a
+  *                       batch of its own. At most `LogOptions.MaxBytesLimit`
+  * @param linger         how long a batch stays open for more appends once the batch before it is done (default: none,
+  *                       it is sent at once)
+  * @param maxRecordBytes the largest record, and the largest total of the records of one call (which always go into
+  *                       one batch, so one Aspen transaction), in payload bytes; a call above it fails
+  *                       `IllegalArgumentException` and leaves the log usable. At most `LogOptions.MaxBytesLimit`
   */
-final case class LogOptions(maxBatchBytes: Int = 4 * 1024 * 1024, linger: FiniteDuration = Duration.Zero):
+final case class LogOptions(maxBatchBytes: Int = 4 * 1024 * 1024, linger: FiniteDuration = Duration.Zero,
+                            maxRecordBytes: Int = 16 * 1024 * 1024):
   require(maxBatchBytes > 0, s"maxBatchBytes ($maxBatchBytes) must be positive")
+  require(maxBatchBytes <= LogOptions.MaxBytesLimit,
+    s"maxBatchBytes ($maxBatchBytes) must be at most ${LogOptions.MaxBytesLimit}")
   require(linger >= Duration.Zero, s"linger ($linger) must not be negative")
+  require(maxRecordBytes > 0, s"maxRecordBytes ($maxRecordBytes) must be positive")
+  require(maxRecordBytes <= LogOptions.MaxBytesLimit,
+    s"maxRecordBytes ($maxRecordBytes) must be at most ${LogOptions.MaxBytesLimit}")
+
+object LogOptions:
+  /** The bound on `maxBatchBytes` and `maxRecordBytes`. A batch is one Aspen transaction, and an Aspen store silently
+    * drops a prepare whose crash-recovery-log bytes exceed what one CRL stream admits per transaction (about 32 MiB at
+    * the smallest stream), leaving the batch unknown until `ioTimeout`; this leaves room under that for segment headers
+    * and the transaction's own overhead
+    */
+  val MaxBytesLimit: Int = 24 * 1024 * 1024
 
 /** Records of a log in order, each with its position. Reading may block, and fails `IOException` */
 trait LogCursor extends Iterator[(LogPosition, Array[Byte])] with java.io.Closeable
@@ -37,8 +54,14 @@ trait LogCursor extends Iterator[(LogPosition, Array[Byte])] with java.io.Closea
   * An attempt of unknown outcome is recognised by the state it leaves before it is retried. A batch that fails, or whose
   * outcome stays unknown past `ioTimeout`, fails every append in it and every queued one, and breaks the log: every
   * later call fails with the same cause, and the owner opens the log anew. Reads are settled, so a successor writer
-  * sees every batch an earlier one committed. Blocking calls wait for the bind for up to `ioTimeout` × 4. See "Design:
-  * the core log" in docs/superpowers/specs/2026-12-12-durable-translog-design.md
+  * sees every batch an earlier one committed. Blocking calls wait for the bind for up to `ioTimeout` × 4.
+  *
+  * One `AspenLog` per name per writer: a second instance of the same name under the same fence would lay batches out
+  * over the first's. Open the name again only once the old instance is broken or dropped. The positions of durable
+  * records, and segment numbers, are never reused; positions handed out for a batch that failed may be given again by
+  * the log opened anew. A record, and the records of one call together, are at most `LogOptions.maxRecordBytes`. See
+  * "Design: the core log" in docs/superpowers/specs/2026-12-12-durable-translog-design.md and "Durable operation log"
+  * in docs/Design.md
   */
 final class AspenLog(directory: AspenDirectory, val name: String, val historyId: String,
                      options: LogOptions = LogOptions()) extends Logging:
@@ -49,6 +72,8 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   private val ioTimeout = directory.options.ioTimeout
   private val store = new LogStore(index, name, directory.options)
   private val segmentSize = index.config.chunkSize
+  require(LogFrames.fitsSegment(historyId, segmentSize), s"History id of ${historyId.length} characters leaves no " +
+    s"room for a record frame in a segment of the index's chunk size ($segmentSize bytes)")
 
   /** The records of one batch, the positions they were given and the promises of the appends that joined it */
   private final class Batch:
@@ -169,11 +194,20 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
 
   // --- appending
 
-  /** Appends `record`; completes with its position once it is durable */
+  /** Appends `record`; completes with its position once it is durable. Fails `IllegalArgumentException`, without
+    * joining a batch, if `record` exceeds `maxRecordBytes`
+    */
   def append(record: Array[Byte]): Future[LogPosition] = append(Seq(record)).map(_.head)
 
-  /** Appends `records`, contiguous and in order, in one batch; completes with their positions once they are durable */
+  /** Appends `records`, contiguous and in order, in one batch; completes with their positions once they are durable.
+    * Fails `IllegalArgumentException`, without joining a batch, if they exceed `maxRecordBytes`
+    */
   def append(records: Seq[Array[Byte]]): Future[Seq[LogPosition]] =
+    tooLarge(records) match
+      case Some(e) => Future.failed(e)
+      case None => appendChecked(records)
+
+  private def appendChecked(records: Seq[Array[Byte]]): Future[Seq[LogPosition]] =
     lock.synchronized:
       broken match
         case Some(e) => Future.failed(e)
@@ -191,13 +225,29 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
               promise.future
 
   /** Joins `records` to the open batch and returns their positions at once, with a future that completes once they are
-    * durable. Blocks for the bind on first use
+    * durable. Blocks for the bind on first use. Throws `IllegalArgumentException`, without joining a batch, if they
+    * exceed `maxRecordBytes`
     */
   def enqueue(records: Seq[Array[Byte]]): (Seq[LogPosition], Future[Unit]) =
+    tooLarge(records).foreach(e => throw e)
     ensureBound()
     lock.synchronized(joinLocked(records)) match
       case Right(joined) => joined
       case Left(e) => throw e
+
+  /** `IllegalArgumentException` if a record of `records`, or all of them together, exceed `maxRecordBytes`: one call's
+    * records are one batch, so one Aspen transaction, which Aspen refuses past a bound (`LogOptions.MaxBytesLimit`)
+    */
+  private def tooLarge(records: Seq[Array[Byte]]): Option[IllegalArgumentException] =
+    val total = records.iterator.map(_.length.toLong).sum
+    Option.when(total > options.maxRecordBytes):
+      val largest = records.iterator.map(_.length).max
+      if largest > options.maxRecordBytes then
+        new IllegalArgumentException(s"A record of $largest bytes exceeds log $name's maxRecordBytes " +
+          s"(${options.maxRecordBytes})")
+      else
+        new IllegalArgumentException(s"${records.size} records of $total bytes in one call exceed log $name's " +
+          s"maxRecordBytes (${options.maxRecordBytes})")
 
   /** Under `lock`, once bound: `records` join the open batch, or start one if they do not fit it */
   private def joinLocked(records: Seq[Array[Byte]]): Either[Throwable, (Seq[LogPosition], Future[Unit])] =
@@ -333,7 +383,7 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
     else
       val listed = Blocking.await(store.segments(from.segment, upTo.segment, store.settled()), ioTimeout * 2,
         s"listing segments of log $name")
-      LogFrames.decode(from, listed.iterator.map(s => load(s, upTo)))
+      LogFrames.decode(from, historyId, listed.iterator.map(s => load(s, upTo)))
 
   /** A segment's bytes, cut at `upTo` if it is the end's segment */
   private def load(segment: LogSegment, upTo: LogPosition): (Long, Array[Byte]) =
@@ -402,7 +452,16 @@ object AspenLog:
   private val CommitKeyPrefix = "aspen.log."
 
   /** The commit user data entry recording `position` of the log `name`, for an application that commits with Lucene
-    * directly: key `aspen.log.<name>`, value `<segment>:<offset>`
+    * directly: key `aspen.log.<name>`, value `<segment>:<offset>`.
+    *
+    * The next writer replays the records from the recorded position on, so it must be one before which every operation
+    * the log holds has been applied to the `IndexWriter`; `log.end` alone is not, when several threads index: an append
+    * can complete before its operation is applied, and a commit recording `end` then would make replay skip it. Record
+    * either `end` read while holding a lock that indexing threads hold across each append and its apply (a
+    * `ReentrantReadWriteLock`: indexing threads take the read side, the committer the write side to read `end`, then
+    * releases it and commits), or the lowest position whose operation is not yet applied, which the application tracks.
+    * Operations applied after the position was read may reach the commit too, so replay must tolerate operations
+    * already in the index (`updateDocument` by id, say)
     */
   def commitData(name: String, position: LogPosition): (String, String) =
     (CommitKeyPrefix + name, s"${position.segment}:${position.offset}")

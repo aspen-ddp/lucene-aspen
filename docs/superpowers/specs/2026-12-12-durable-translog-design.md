@@ -137,14 +137,18 @@ AspenLog.commitPoint(...)
   allocated in it, so a log never holds part of a batch. A batch closes at `LogOptions.maxBatchBytes`, except that a
   single larger record is a batch of its own.
 - **Record frame:** `length (u32) | crc32 of the payload (u32) | payload`. The frame lets a cursor walk a segment
-  without an index; the CRC detects a torn or wrong read (Aspen guarantees integrity, so a mismatch is an
-  `IOException`, never skipped). **A record may span segments** (my call: OpenSearch documents larger than the 8 MiB
-  default chunk size are legitimate, and failing them, or the shard, would be a regression against OpenSearch's own
-  translog): a frame's payload that does not fit is continued right after the next segment's header. A frame's 8-byte
-  header is never split: a segment with less room than that is left short and the frame starts in the next one, so a record has no size limit
-  but memory. A record's position is that of its frame's start. The frame layout has a version: the segment's first bytes are a header with
-  `format_version` and the history id, written in the transaction that allocates it, so a cursor never reads a
-  segment of another history.
+  without an index; the CRC detects a torn or wrong read (Aspen guarantees integrity, so a mismatch is an `IOException`,
+  never skipped). **A record may span segments** (my call: OpenSearch documents larger than the 8 MiB default chunk size
+  are legitimate, and failing them, or the shard, would be a regression against OpenSearch's own translog): a frame's
+  payload that does not fit is continued right after the next segment's header. A frame's 8-byte header is never split:
+  a segment with less room than that is left short and the frame starts in the next one. A record (and the records of
+  one call together, which are one batch) is at most `LogOptions.maxRecordBytes` (default 16 MiB, at most 24 MiB;
+  amended in the final review): a batch is one Aspen transaction, and an Aspen store silently drops a prepare whose
+  crash-recovery-log bytes exceed one CRL stream's per-transaction bound (about 32 MiB at the smallest stream), which
+  would leave the batch unknown and break the log, so a larger call fails `IllegalArgumentException` before joining a
+  batch. A record's position is that of its frame's start. The frame layout has a version: the segment's first bytes are
+  a header with `format_version` and the history id, written in the transaction that allocates it, so a cursor never
+  reads a segment of another history.
 - Formats (`LogState`, the segment header) go in `lucene_aspen.proto`, versioned like every record.
 
 ### Appending
@@ -213,11 +217,12 @@ Implements `TranslogManager` over one `AspenLog` named `translog`, history id = 
 `createTranslogManager`. Its semantics follow `InternalTranslogManager` and `Translog` (read them as the reference)
 method by method:
 
-- **add(op) / add(ops):** serializes each op (`Translog.writeOperationNoSize` into a buffer) and joins the log's
-  next batch, returning its `Location` at once without waiting for durability. The core log therefore needs a
-  non-waiting form of append that returns the position immediately and a future for durability (positions are
-  assigned in memory at join time; a batch that fails breaks the log, so assigned positions are never reused). It records the op's sequence number and primary term with its position, for
-  persisted-checkpoint reporting and for in-memory reads.
+- **add(op) / add(ops):** serializes each op (`Translog.writeOperationNoSize` into a buffer) and joins the log's next
+  batch, returning its `Location` at once without waiting for durability. The core log therefore needs a non-waiting
+  form of append that returns the position immediately and a future for durability (positions are assigned in memory at
+  join time; a batch that fails breaks the log; positions of durable records are never reused, but those assigned to a
+  failed batch may be given again by the log opened anew). It records the op's sequence number and primary term with its
+  position, for persisted-checkpoint reporting and for in-memory reads.
 - **ensureTranslogSynced(locations) / syncTranslog:** wait until the batches holding those locations (all pending, for
   `syncTranslog`) are durable, bounded by `ioTimeout`; a broken log throws (OpenSearch fails the shard).
 - **Persisted checkpoint:** when a batch becomes durable, each of its ops' sequence numbers is marked persisted on the

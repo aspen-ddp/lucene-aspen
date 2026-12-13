@@ -421,3 +421,40 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       segmentsGone should be (true)
       nodesGone should be (true)
       gone should be (true)
+
+  atest("a forced delete under a live, appending log fences it, and nothing of the log remains"):
+    for
+      index <- newIndex()
+      dir <- blockingly(AspenDirectory.open(index, opts)(using executionContext))
+      lock <- blockingly(dir.obtainLock(AspenDirectory.WriteLock))
+      log = new AspenLog(dir, "ops", "h1")
+      // Appends one 1000-byte record after another, each awaited, until one fails: several segments by then
+      acked = new java.util.concurrent.atomic.AtomicInteger(0)
+      appending = blockingly:
+        var failure: Option[Throwable] = None
+        while failure.isEmpty do
+          try
+            impl.Blocking.await(log.append(Array.fill[Byte](1000)(acked.get.toByte)), 60.seconds, "append")
+            acked.incrementAndGet()
+          catch case e: Throwable => failure = Some(e)
+        failure.get
+      _ <- blockingly:
+        while acked.get < 10 do Thread.sleep(10)
+      // The fences go first, so the log can commit nothing more; the rest of the delete runs after it failed
+      _ <- IndexDeletion.run(client, testName, force = true, opts, until = IndexDeletion.Phase.Fences)
+      failure <- appending
+      next <- log.append(Array[Byte](1)).failed
+      segments <- new impl.LogStore(index, "ops", opts)(using executionContext).segments(0, Long.MaxValue, client)
+      logNodes <- nodes(index.tree(Keys.RootLogs))
+      _ <- AspenIndex.delete(client, testName, force = true)
+      segmentsGone <- allGone(segments.map(_.pointer))
+      nodesGone <- allGone(logNodes)
+      // Its lease and lock are gone with the index: closing is best effort and does not throw
+      _ <- blockingly(dir.close())
+      _ <- nameIsFree(testName)
+    yield
+      failure shouldBe an [java.io.IOException]
+      next shouldBe an [java.io.IOException]
+      segments.size should be >= 3
+      segmentsGone should be (true)
+      nodesGone should be (true)

@@ -179,6 +179,60 @@ class AspenLogSuite extends LuceneAspenSuite:
         finally dir.close()
     yield res
 
+  atest("a call over maxRecordBytes fails IllegalArgumentException alone; a record within it spans segments"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            val limit = 10000
+            val log = new AspenLog(dir, "tlog", "h1", LogOptions(maxRecordBytes = limit))
+            val first = record(1, 100)
+            val p1 = await(log.append(first))
+            val before = log.batchesCommitted
+            failureOf(log.append(record(2, limit + 1))) shouldBe an [IllegalArgumentException]
+            // Records each within the limit, but not together: one call's records are one batch
+            failureOf(log.append(Seq(record(3, limit / 2), record(4, limit / 2 + 1)))) shouldBe an [IllegalArgumentException]
+            an [IllegalArgumentException] should be thrownBy log.enqueue(Seq(record(5, limit + 1)))
+            log.batchesCommitted should be (before)
+            // The log stays usable: a record of the limit, larger than a 4,096-byte segment, round-trips
+            val big = record(6, limit)
+            val p2 = await(log.append(big))
+            val after = record(7, 50)
+            val p3 = await(log.append(after))
+            log.end.segment should be >= 2L
+            readAll(log, LogPosition.Zero).map(r => (r._1, r._2.toVector)) should be (
+              Vector(p1 -> first.toVector, p2 -> big.toVector, p3 -> after.toVector))
+          finally lock.close()
+        finally dir.close()
+    yield res
+
+  test("LogOptions bounds maxRecordBytes and maxBatchBytes"):
+    an [IllegalArgumentException] should be thrownBy LogOptions(maxRecordBytes = 0)
+    an [IllegalArgumentException] should be thrownBy LogOptions(maxRecordBytes = LogOptions.MaxBytesLimit + 1)
+    an [IllegalArgumentException] should be thrownBy LogOptions(maxBatchBytes = LogOptions.MaxBytesLimit + 1)
+    LogOptions(maxRecordBytes = LogOptions.MaxBytesLimit).maxRecordBytes should be (LogOptions.MaxBytesLimit)
+
+  atest("a history id whose segment header leaves no room for a frame fails IllegalArgumentException at construction"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          // No write.lock: construction fails before anything would bind
+          an [IllegalArgumentException] should be thrownBy new AspenLog(dir, "tlog", "h" * 4096)
+          val lock = dir.obtainLock(AspenDirectory.WriteLock)
+          try
+            // A long id that still fits works
+            val log = new AspenLog(dir, "tlog", "h" * 2000)
+            val p = await(log.append(record(1, 3000)))
+            log.readAt(p).toVector should be (record(1, 3000).toVector)
+          finally lock.close()
+        finally dir.close()
+    yield res
+
   atest("an operation without write.lock held fails IllegalStateException"):
     for
       index <- newIndex()

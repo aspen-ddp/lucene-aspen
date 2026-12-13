@@ -561,3 +561,103 @@ class EndToEndSuite extends LuceneAspenSuite:
           finally wb.close()
         finally b.close()
     yield res should be ((true, 100, (100 until 200).toVector, 200, true))
+
+  atest("concurrent indexing threads lose no acknowledged operation across a mid-way commit and a writer crash"):
+    val utf8 = java.nio.charset.StandardCharsets.UTF_8
+    val threads = 4
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, fast)
+        val wa = new IndexWriter(a, config())
+        val logA = new AspenLog(a, "ops", "h1")
+        // The documented recipe: each indexing thread holds the read side across its append and its apply, the
+        // committer takes the write side to read the log's end, so every record before that end has been applied
+        val applying = new java.util.concurrent.locks.ReentrantReadWriteLock()
+        val acked = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+        val attempted = java.util.concurrent.ConcurrentHashMap.newKeySet[String]()
+        val ackCount = new java.util.concurrent.atomic.AtomicInteger(0)
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(threads)
+        // Set once B was opened: a thread's append may fail only after that
+        @volatile var crashed = false
+        val failures = new java.util.concurrent.ConcurrentLinkedQueue[(String, Boolean, Throwable)]()
+        val indexers = (0 until threads).map: t =>
+          pool.submit((() =>
+            var i = 0
+            var stopped = false
+            try
+              while !stopped && i < 2000 do
+                val id = s"$t-$i"
+                applying.readLock().lock()
+                try
+                  attempted.add(id)
+                  val appended = Try(Blocking.await(logA.append(s"add $id".getBytes(utf8)), 30.seconds, "append"))
+                  appended match
+                    case scala.util.Success(_) =>
+                      wa.updateDocument(new Term("id", id), doc(id, "doc"))
+                      acked.add(id)
+                      ackCount.incrementAndGet()
+                    case scala.util.Failure(e) =>
+                      failures.add((id, crashed, e))
+                      stopped = true // fenced once B took over
+                finally applying.readLock().unlock()
+                i += 1
+                Thread.sleep(2)
+            catch case e: Throwable => failures.add((s"$t-$i", crashed, e))
+          ): java.util.concurrent.Callable[Unit])
+        /** Waits until `count` operations were acknowledged; fails at once, with the first failure, if the threads stop
+          * before (or any thread failed before the crash), and after a deadline
+          */
+        def awaitAcks(count: Int): Unit =
+          val deadline = 60.seconds.fromNow
+          while ackCount.get < count && !indexers.forall(_.isDone) && failures.isEmpty && deadline.hasTimeLeft() do
+            Thread.sleep(5)
+          Option(failures.peek()).foreach: (id, _, e) =>
+            throw new AssertionError(s"Operation $id failed before the crash: $e", e)
+          if ackCount.get < count then
+            throw new AssertionError(s"Only ${ackCount.get} of $count operations acknowledged " +
+              s"(threads done: ${indexers.count(_.isDone)})")
+        try
+          awaitAcks(100)
+          // A commit mid-way, while the threads keep indexing
+          applying.writeLock().lock()
+          val position =
+            try logA.end
+            finally applying.writeLock().unlock()
+          wa.setLiveCommitData(Map(AspenLog.commitData("ops", position)).asJava.entrySet())
+          wa.commit()
+          awaitAcks(250)
+          val b = open(index, fast)
+          crashed = true
+          a.stopLeaseRenewal() // A crashes while its threads index: nothing closed, its appends fail once B takes over
+          try
+            val (wb, _) = takeOver(b, 20.seconds)
+            try
+              indexers.foreach(_.get(60, java.util.concurrent.TimeUnit.SECONDS))
+              failures.asScala.find(!_._2).foreach: (id, _, e) =>
+                throw new AssertionError(s"Operation $id failed before the crash: $e", e)
+              val from = AspenLog.committedPosition(wb.getLiveCommitData.asScala.map(e => e.getKey -> e.getValue).toMap
+                .asJava, "ops").get
+              val logB = new AspenLog(b, "ops", "h1")
+              val cursor = logB.read(from)
+              // Replay tolerates operations already in the index: updateDocument by id
+              try
+                cursor.foreach: (_, record) =>
+                  val id = new String(record, utf8).stripPrefix("add ")
+                  wb.updateDocument(new Term("id", id), doc(id, "doc"))
+              finally cursor.close()
+              wb.commit()
+              val r = DirectoryReader.open(b)
+              try
+                val s = new IndexSearcher(r)
+                val stored = s.storedFields()
+                val ids = s.search(MatchAllDocsQuery.INSTANCE, r.maxDoc() max 1).scoreDocs
+                  .map(sd => stored.document(sd.doc).get("id")).toVector
+                val ackedNow = acked.asScala.toSet
+                (ackedNow.size >= 250, ackedNow.subsetOf(ids.toSet), ids.toSet.subsetOf(attempted.asScala.toSet),
+                  ids.size == ids.toSet.size)
+              finally r.close()
+            finally wb.close()
+          finally b.close()
+        finally pool.shutdownNow()
+    yield res should be ((true, true, true, true))

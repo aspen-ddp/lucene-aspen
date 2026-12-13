@@ -32,10 +32,13 @@ object LogFrames:
     c.update(payload, off, len)
     c.getValue.toInt
 
+  /** Whether a segment of `segmentSize` bytes has room, after a header of `historyId`, for a frame header and a byte */
+  def fitsSegment(historyId: String, segmentSize: Int): Boolean =
+    segmentSize > segmentHeader(LogSegmentHeader(historyId, Long.MaxValue)).length + FrameHeaderBytes
+
   def layout(records: Seq[Array[Byte]], end: LogPosition, endIsInSegment: Boolean, segmentSize: Int,
              historyId: String): Layout =
-    val maxHeader = segmentHeader(LogSegmentHeader(historyId, Long.MaxValue)).length
-    require(segmentSize > maxHeader + FrameHeaderBytes, s"segmentSize $segmentSize is too small")
+    require(fitsSegment(historyId, segmentSize), s"segmentSize $segmentSize is too small")
     require(!endIsInSegment || (end.offset >= 0 && end.offset <= segmentSize), s"end $end is outside its segment")
 
     val tail = new ByteArrayOutputStream()
@@ -79,17 +82,17 @@ object LogFrames:
   /** The records at or after `from`, decoding `segments` (ascending, contiguous, from `from.segment` or before) as it
     * goes: a segment is pulled from `segments` only when the walk reaches it, or when the frame being read continues
     * into it, so at most the segments one record spans are held at once. Fails `IOException` on consumption for a gap,
-    * a segment of another history, a frame running past the last segment or a checksum mismatch. Yields nothing if
-    * `segments` ends before `from.segment`
+    * a segment whose header is not of `historyId`, a frame running past the last segment or a checksum mismatch.
+    * Yields nothing if `segments` ends before `from.segment`
     */
-  def decode(from: LogPosition, segments: Iterator[(Long, Array[Byte])]): Iterator[(LogPosition, Array[Byte])] =
+  def decode(from: LogPosition, historyId: String,
+             segments: Iterator[(Long, Array[Byte])]): Iterator[(LogPosition, Array[Byte])] =
     // Segments pulled to check that a frame's bytes are there, not entered yet
     val ahead = scala.collection.mutable.Queue.empty[(Long, Array[Byte])]
     var curNo = -1L
     var cur: Array[Byte] = null // the current segment, null before the first is entered
     var pos = 0 // offset in the current segment
     var started = false
-    var historyId: String = null
 
     def pull(): Option[(Long, Array[Byte])] =
       if ahead.nonEmpty then Some(ahead.dequeue())
@@ -118,8 +121,7 @@ object LogFrames:
           case e: Exception => throw new IOException(s"log segment $n has an unreadable header", e)
       if h.segment != n then
         throw new IOException(s"log segment $n holds the header of segment ${h.segment}")
-      if historyId == null then historyId = h.historyId
-      else if h.historyId != historyId then
+      if h.historyId != historyId then
         throw new IOException(s"log segment $n is of history ${h.historyId}, not $historyId")
       curNo = n
       cur = bytes
