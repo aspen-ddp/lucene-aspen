@@ -35,12 +35,13 @@ name and for an index whose state is `Deleting` (or whose root a delete has free
 Aspen step is bounded by its `ioTimeout`, a create that collides is retried with the client's backoff until `ioTimeout`
 has passed, and a create of unknown outcome is not repeated but recognised by the registry holding its own id. Every
 other failure is an `IOException`.
-
-The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored record:
+ The root holds `config` (the configuration below), `state` (an `IndexStateRecord`, versioned like every stored record:
 `Active`, or `Deleting` while the index is being deleted) and one empty tiered key-value list (ordered by unsigned
 bytes, nodes on the metadata allocator) under each of the keys `files`, `chunks`, `pending`, `leases` and `locks`. The
 first bind of an `AspenLog` on the index adds a sixth, `logs` (below); an index whose logs were never used lacks it, so
-older indexes need no migration.
+older indexes need no migration. An empty tree has no node: the first insert creates it, and of racing first inserts
+(concurrent `createOutput`s on a fresh index, say) the losers fail `InitialNodeAlreadyExists`, staging nothing. Every
+retried step treats that as a collision and retries, inserting into the winner's node.
 
 The configuration, fixed at creation, names a metadata allocator and a content allocator and a chunk size. The default
 chunk size is 8 MiB; the stored chunk size is the requested one capped at the content allocator's `maxObjectSize` (about

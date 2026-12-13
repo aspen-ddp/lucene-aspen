@@ -41,6 +41,20 @@ class LeaseManagerSuite extends LuceneAspenSuite:
         Future.unit
     yield ()
 
+  atest("retrying treats InitialNodeAlreadyExists as a collision and retries past it"):
+    // Of two racing first inserts into an empty tree, the loser fails InitialNodeAlreadyExists; a retry inserts
+    // into the winner's node (a createOutput racing another on a fresh index failed with it before)
+    val attempts = new java.util.concurrent.atomic.AtomicInteger(0)
+    for
+      result <- LeaseManager.retrying(client, 10.seconds): _ =>
+        if attempts.incrementAndGet() < 3 then Future.failed(new io.github.aspen_ddp.aspen.client.tkvl.InitialNodeAlreadyExists)
+        else Future.successful("inserted")
+      other <- LeaseManager.retrying(client, 10.seconds)(_ => Future.failed[String](new IllegalStateException("x"))).failed
+    yield
+      result should be ("inserted")
+      attempts.get should be (3)
+      other shouldBe an [IllegalStateException]
+
   atest("start inserts a lease visible to readAll"):
     for
       index <- newIndex()

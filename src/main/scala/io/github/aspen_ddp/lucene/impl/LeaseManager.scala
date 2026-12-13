@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene.impl
 
-import io.github.aspen_ddp.aspen.client.tkvl.{TKVLInsert, TieredKeyValueList}
+import io.github.aspen_ddp.aspen.client.tkvl.{InitialNodeAlreadyExists, TKVLInsert, TieredKeyValueList}
 import io.github.aspen_ddp.aspen.client.{AspenClient, InvalidObject, ObjectReader, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.HLCTimestamp
 import io.github.aspen_ddp.aspen.common.objects.{Delete, Insert, KeyValueObjectPointer, Value}
@@ -319,14 +319,17 @@ object LeaseManager:
     retryingUntil(client, ioTimeout.fromNow, s"after $ioTimeout")(attempt)
 
   /** `retrying` until `deadline` rather than for `ioTimeout`, so that several retried steps share one bound. A failure
-    * for which `alsoRetry` holds is retried as a collision is. `bound` describes the deadline in the timeout's message
+    * for which `alsoRetry` holds is retried as a collision is, and so is `InitialNodeAlreadyExists`: the first insert
+    * into an empty tree creates its initial node, and a racing creator whose fresh read of the root finds another's
+    * node aborts with it, staging nothing, a collision that a retry in a new transaction inserts past (Aspen's tkvl
+    * CLAUDE.md). `bound` describes the deadline in the timeout's message
     */
   private[impl] def retryingUntil[T](client: AspenClient, deadline: Deadline, bound: String,
                                      alsoRetry: Throwable => Boolean = _ => false)
                                     (attempt: Int => Future[T])(using ExecutionContext): Future[T] =
     var n = 0
     client.retryStrategy.retryUntilSuccessful((e: Throwable) =>
-      if alsoRetry(e) then Future.unit else StopRetrying.unlessCollision(e)
+      if alsoRetry(e) || e.isInstanceOf[InitialNodeAlreadyExists] then Future.unit else StopRetrying.unlessCollision(e)
     ):
       n += 1
       if n > 1 && deadline.isOverdue() then
