@@ -36,6 +36,9 @@ object DiskBlockFiles:
           case _: IllegalArgumentException => None
       case _ => None
 
+  /** The largest file a valid block file for `key` can be: a larger one is invalid without being read */
+  def maxEncodedLength(key: BlockKey): Long = 4L + MaxHeaderLength + key.length
+
   def encode(key: BlockKey, data: Array[Byte]): Array[Byte] =
     val crc = new CRC32C
     crc.update(data)

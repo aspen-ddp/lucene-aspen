@@ -65,6 +65,7 @@ class DiskTierSuite extends AnyFunSuite with Matchers with Eventually:
     try
       os.exists(root / "manifest") shouldBe true
       os.exists(root / "cache.lock") shouldBe true
+      os.isDir(root / "blocks") shouldBe true
       codec.DiskCacheManifest.parseFrom(os.read.bytes(root / "manifest")).formatVersion shouldBe 1
       a[DiskCacheInUse] should be thrownBy DiskTier.open(DiskCacheOptions(root, 1L << 20))
       a[DiskCacheInUse] should be thrownBy DiskTier.open(DiskCacheOptions(alias, 1L << 20))
@@ -247,3 +248,49 @@ class DiskTierSuite extends AnyFunSuite with Matchers with Eventually:
       t.read(key(2001)).value shouldBe Some(Success(None))
     finally t.close()
 
+  test("a block file larger than any valid one is removed by the scan, not indexed"):
+    val root = os.temp.dir()
+    DiskTier.open(DiskCacheOptions(root, 1L << 20)).close()
+    place(root, 1)
+    val big = file(root, key(2))
+    os.write(big, DiskBlockFiles.encode(key(2), bytes(2)) ++ new Array[Byte](2048), createFolders = true)
+    os.size(big) should be > DiskBlockFiles.maxEncodedLength(key(2))
+    val t = DiskTier.open(DiskCacheOptions(root, 1L << 20))
+    try
+      Await.result(t.scanned, 10.seconds)
+      os.exists(big) shouldBe false
+      t.contains(key(2)) shouldBe false
+      t.contains(key(1)) shouldBe true
+      t.cleanUp()
+      t.stats.bytes shouldBe size(1)
+    finally t.close()
+
+  test("a block file grown larger than any valid one reads as None without being read, and is deleted"):
+    val root = os.temp.dir()
+    val t = DiskTier.open(DiskCacheOptions(root, 1L << 20))
+    try
+      Await.result(t.scanned, 10.seconds)
+      t.offer(key(1), bytes(1))
+      eventually(t.contains(key(1)) shouldBe true)
+      val f = file(root, key(1))
+      os.write.over(f, DiskBlockFiles.encode(key(1), bytes(1)) ++ new Array[Byte](2048))
+      read(t, key(1)) shouldBe None
+      t.contains(key(1)) shouldBe false
+      os.exists(f) shouldBe false
+      t.readFailuresLogged shouldBe 0L
+    finally t.close()
+
+  test("failing reads fall back to None and log at most once per interval"):
+    val root = os.temp.dir()
+    val t = DiskTier.open(DiskCacheOptions(root, 1L << 20))
+    try
+      Await.result(t.scanned, 10.seconds)
+      val keys = (0 until 20).map(key)
+      keys.foreach(k => t.offer(k, bytes(k.offset / 100)))
+      eventually(keys.forall(t.contains) shouldBe true)
+      keys.foreach(k => os.perms.set(file(root, k), "---------"))
+      assume(!java.nio.file.Files.isReadable(file(root, key(0)).toNIO), "files stay readable (running as root?)")
+      keys.foreach(k => read(t, k) shouldBe None)
+      keys.foreach(k => t.contains(k) shouldBe false)
+      t.readFailuresLogged shouldBe 1L
+    finally t.close()

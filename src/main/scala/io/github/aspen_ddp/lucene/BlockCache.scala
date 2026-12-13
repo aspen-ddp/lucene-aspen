@@ -46,7 +46,8 @@ final class BlockCache(maxBytes: Long, disk: Option[DiskCacheOptions] = None):
     diskTier match
       case None => loadNow
       case Some(tier) =>
-        tier.read(key).flatMap:
+        // The tier never fails a read; should it, the block is loaded
+        tier.read(key).recover { case NonFatal(_) => None }.flatMap:
           case Some(data) => Future.successful(data)
           case None =>
             val f = loadNow

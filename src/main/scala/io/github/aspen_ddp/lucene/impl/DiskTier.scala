@@ -42,6 +42,9 @@ final class DiskTier private (
   /** Tests inject local failures here; called before each temp write */
   @volatile private[lucene] var beforeWrite: () => Unit = () => ()
 
+  /** Tests inject failures here; called on the io pool before each disk read, outside its guarded body */
+  @volatile private[lucene] var beforeRead: () => Unit = () => ()
+
   private val blocksDir = path / BlocksName
   private val closed = new AtomicBoolean(false)
   private val hits = new AtomicLong
@@ -100,9 +103,10 @@ final class DiskTier private (
     try io.execute(() => runScan())
     catch case _: RejectedExecutionException => scan.trySuccess(()): Unit
 
-  /** Indexes the block files on disk, deleting temps and anything else not named as a block file. A file is indexed
-    * under its key's stripe and only while it exists, so the scan never resurrects a file deleted meanwhile; a key
-    * already indexed is replaced with the same weight, so nothing is counted twice
+  /** Indexes the block files on disk, deleting temps, block files too large to be valid, and anything else not named as
+    * a block file. A file is indexed under its key's stripe and only while it exists, so the scan never resurrects a
+    * file deleted meanwhile; a key already indexed is replaced with the same weight, so nothing is counted twice. A
+    * subdirectory that fails is logged and skipped, so it does not end the scan
     */
   private def runScan(): Unit =
     try
@@ -110,12 +114,16 @@ final class DiskTier private (
         val dirs = os.list(blocksDir).iterator
         while !closed.get && dirs.hasNext do
           val entry = dirs.next()
-          if os.isDir(entry, followLinks = false) then
-            val files = os.list(entry).iterator
-            while !closed.get && files.hasNext do
-              scanFile(entry.last, files.next())
-          else
-            removeForeign(entry)
+          try
+            if os.isDir(entry, followLinks = false) then
+              val files = os.list(entry).iterator
+              while !closed.get && files.hasNext do
+                scanFile(entry.last, files.next())
+            else
+              removeForeign(entry)
+          catch
+            case NonFatal(e) =>
+              logger.warn(s"Disk cache $path: scanning $entry failed: $e; its blocks may be unindexed")
     catch
       case NonFatal(e) => logger.warn(s"Disk cache $path: scanning $blocksDir failed: $e; its index may be incomplete")
     finally scan.trySuccess(()): Unit
@@ -135,7 +143,11 @@ final class DiskTier private (
           // Decided under the stripe: a write may have put a newer file here since the listing
           withStripe(k):
             if os.isFile(file, followLinks = false) then
-              if !closed.get then index.put(k, os.size(file).toInt)
+              val size = os.size(file)
+              if size > DiskBlockFiles.maxEncodedLength(k) || size > Int.MaxValue then
+                removeForeign(file)
+              else if !closed.get then
+                index.put(k, size.toInt)
             else if os.exists(file, followLinks = false) then
               removeForeign(file)
         case None => removeForeign(file)
@@ -144,7 +156,9 @@ final class DiskTier private (
     try os.remove.all(p)
     catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting $p failed: $e")
 
-  /** The block's bytes; `None` on a miss, an unreadable or invalid file (deleted and unindexed), or once closed */
+  /** The block's bytes; `None` on a miss, an unreadable, invalid or oversized file (deleted and unindexed), or once
+    * closed. Never fails
+    */
   def read(k: BlockKey): Future[Option[Array[Byte]]] =
     if closed.get then
       Future.successful(None)
@@ -154,18 +168,31 @@ final class DiskTier private (
     else
       // An unindexed key during the scan: its file may be there, not yet reached
       val p = Promise[Option[Array[Byte]]]()
-      try io.execute(() => p.success(readNow(k)))
-      catch case _: RejectedExecutionException => p.success(None)
+      // Always completes the promise: a read that throws is a miss, and a fatal error is rethrown only after
+      def task(): Unit =
+        try p.success(readNow(k))
+        catch
+          case e: Throwable =>
+            p.trySuccess(None)
+            if !NonFatal(e) then throw e
+      try io.execute(() => task())
+      catch case _: RejectedExecutionException => p.trySuccess(None)
       p.future
 
   private def readNow(k: BlockKey): Option[Array[Byte]] =
     if closed.get then
       None
     else
+      beforeRead()
       val file = fileOf(k)
       val found =
         try
-          val encoded = os.read.bytes(file)
+          // A file larger than any valid one for the key (a stray, say) is never read into memory: it is invalid
+          val encoded =
+            if os.size(file) > DiskBlockFiles.maxEncodedLength(k) then
+              Array.emptyByteArray
+            else
+              os.read.bytes(file)
           val data = DiskBlockFiles.decode(k, encoded)
           if data.isEmpty then
             logger.debug(s"Disk cache $path: block file $file is invalid; deleting it")
@@ -183,7 +210,7 @@ final class DiskTier private (
               if !os.exists(file) then index.invalidate(k)
             None
           case NonFatal(e) =>
-            logger.warn(s"Disk cache $path: reading block file $file failed: $e; deleting it")
+            readWarnings.warn(s"Disk cache $path: reading block file $file failed: $e; deleting it")
             discard(k, file)
             None
       if found.isDefined then hits.incrementAndGet() else misses.incrementAndGet()
@@ -215,25 +242,32 @@ final class DiskTier private (
           case NonFatal(e) =>
             try os.remove(tmp, checkExists = false)
             catch case NonFatal(_) => ()
-            writeFailed(target, e)
-
-  private val lastWarn = new AtomicLong(NoWarn)
-  private val suppressed = new AtomicLong
-  private val warnings = new AtomicLong
+            writeWarnings.warn(s"Disk cache $path: writing block file $target failed: $e")
 
   /** Warns at most once per `WarnInterval`, with the number of failures not warned of since the last warn */
-  private def writeFailed(target: os.Path, e: Throwable): Unit =
-    val now = System.nanoTime()
-    val last = lastWarn.get
-    if (last == NoWarn || now - last >= WarnInterval) && lastWarn.compareAndSet(last, now) then
-      val more = suppressed.getAndSet(0)
-      warnings.incrementAndGet()
-      val since = if more > 0 then s" ($more more since the last warning)" else ""
-      logger.warn(s"Disk cache $path: writing block file $target failed: $e$since")
-    else
-      suppressed.incrementAndGet()
+  private final class RateLimitedWarn:
+    private val lastWarn = new AtomicLong(NoWarn)
+    private val suppressed = new AtomicLong
+    private val warnings = new AtomicLong
 
-  private[lucene] def writeFailuresLogged: Long = warnings.get
+    def warn(message: => String): Unit =
+      val now = System.nanoTime()
+      val last = lastWarn.get
+      if (last == NoWarn || now - last >= WarnInterval) && lastWarn.compareAndSet(last, now) then
+        val more = suppressed.getAndSet(0)
+        warnings.incrementAndGet()
+        val since = if more > 0 then s" ($more more since the last warning)" else ""
+        logger.warn(s"$message$since")
+      else
+        suppressed.incrementAndGet()
+
+    def logged: Long = warnings.get
+
+  private val writeWarnings = new RateLimitedWarn
+  private val readWarnings = new RateLimitedWarn
+
+  private[lucene] def writeFailuresLogged: Long = writeWarnings.logged
+  private[lucene] def readFailuresLogged: Long = readWarnings.logged
 
   private[lucene] def cleanUp(): Unit = index.cleanUp()
 
@@ -344,6 +378,7 @@ object DiskTier:
           s"Disk cache directory $dir has manifest format version ${found.formatVersion}; this library knows only " +
             s"version $FormatVersion")
 
+      wrap("create blocks") { os.makeDir.all(dir / BlocksName) }
       val tier = new DiskTier(dir, maxBytes, key, channel, lock)
       tier.startScan()
       tier

@@ -129,3 +129,53 @@ class BlockCacheDiskSuite extends AnyFunSuite with Matchers with Eventually:
     c.close()
     get(c, k7).toSeq shouldBe bytes(k7).toSeq
     c.stats.shouldBe((hits = 1L, misses = 1L))
+
+  /** A cache on `root` whose disk tier has finished its scan */
+  private def reopen(root: os.Path): BlockCache =
+    val c = BlockCache(1L << 20, Some(DiskCacheOptions(root, 1L << 20)))
+    Await.result(c.diskTier.get.scanned, 10.seconds)
+    c
+
+  /** Leaves the blocks on disk under `root`, loaded once each */
+  private def fill(root: os.Path, keys: BlockKey*): Unit =
+    val c = reopen(root)
+    keys.foreach(get(c, _))
+    eventually(keys.forall(c.onDisk) shouldBe true)
+    c.close()
+
+  test("a disk read that throws, even fatally, still completes the get through load, and leaves no hung entry"):
+    val root = os.temp.dir()
+    fill(root, k1, k2)
+    val c = reopen(root)
+    try
+      // The first read escapes readNow's guarded body with a NonFatal error, the second with a fatal one
+      // (`InterruptedException` is fatal to `NonFatal`), rethrown on the io thread after the get is completed
+      val reads = new AtomicInteger
+      c.diskTier.get.beforeRead = () =>
+        if reads.incrementAndGet() == 1 then throw new RuntimeException("read seam")
+        else throw new InterruptedException("read seam")
+      aspen.set(0)
+      for k <- Seq(k1, k2) do
+        get(c, k).toSeq shouldBe bytes(k).toSeq
+        get(c, k).toSeq shouldBe bytes(k).toSeq
+      aspen.get shouldBe 2
+      c.stats.shouldBe((hits = 2L, misses = 2L))
+    finally c.close()
+
+  test("a corrupted block file on disk falls back to load, with the right bytes"):
+    val root = os.temp.dir()
+    fill(root, k3)
+    val f = root / "blocks" / DiskBlockFiles.relativePath(k3)
+    os.write.over(f, new Array[Byte](os.size(f).toInt))
+    val c = reopen(root)
+    try
+      c.onDisk(k3) shouldBe true
+      aspen.set(0)
+      get(c, k3).toSeq shouldBe bytes(k3).toSeq
+      aspen.get shouldBe 1
+      c.diskStats.hits shouldBe 0L
+      c.diskStats.misses shouldBe 1L
+      // The bad file was deleted, and the loaded block written in its place
+      eventually(c.onDisk(k3) shouldBe true)
+      DiskBlockFiles.decode(k3, os.read.bytes(f)).map(_.toSeq) shouldBe Some(bytes(k3).toSeq)
+    finally c.close()

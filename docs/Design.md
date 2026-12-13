@@ -303,16 +303,18 @@ and the position after the last durable record, and `trimBefore(position)` frees
     the lock file (closing any channel on it would drop the holder's lock), so a second tier on the same path, in this
     JVM (even through a symlink) or another process, fails `DiskCacheInUse`; `manifest`, a `DiskCacheManifest`
     (`format_version`) written at first open (temp, fsync, rename, fsync of the directory), whose unknown version fails
-    the open with an `IOException` (the library never deletes a directory it does not recognise); and
-    `blocks/<xx>/<fileId>.<chunk>.<offset>.<length>`, one file per block, `<xx>` the file id's first two hex digits,
-    with temporary files `<block file>.<random>.tmp` beside them. A directory with no manifest may hold only
-    `cache.lock` and leftover `manifest.*.tmp` files (a crash during a first open; deleted); anything else is refused
-    with an `IOException`, so a mistyped path holding other files is never adopted.
+    the open with an `IOException` (the library never deletes a directory it does not recognise); and `blocks/`, created
+    at open, holding `blocks/<xx>/<fileId>.<chunk>.<offset>.<length>`, one file per block, `<xx>` the file id's first
+    two hex digits, with temporary files `<block file>.<random>.tmp` beside them. A directory with no manifest may hold
+    only `cache.lock` and leftover `manifest.*.tmp` files (a crash during a first open; deleted); anything else is
+    refused with an `IOException`, so a mistyped path holding other files is never adopted.
   - *Block files.* A 4-byte big-endian header length, a `DiskBlockHeader` (`format_version`, the key: file id as 16
     bytes, chunk, offset, length; and the CRC32C of the data), then the block's bytes. A read is valid only if the
     header parses, its version is known, its key is the key asked for, the data is exactly the key's length with nothing
     after it, and the CRC32C matches; anything else deletes the file and unindexes it, and the block is loaded from
-    Aspen. So a block read from disk is never wrong bytes, whatever crash or power loss preceded it.
+    Aspen. So a block read from disk is never wrong bytes, whatever crash or power loss preceded it. A file larger
+    than any valid one for its key (4 bytes, the 1024-byte header-length cap, and the key's length) is invalid
+    without being read, so a stray large file never costs a large allocation.
   - *Writing.* On the write pool, if the key is not indexed: header and data to a fresh temp file, an atomic rename to
     the block's name, then the key is indexed. No fsync: a cache needs a block never to be wrong, not to survive, and
     an fsync per block would put disk-flush latency on every fill; a rename that a power loss left as a zero-length or
@@ -330,12 +332,18 @@ and the position after the last durable record, and `trimBefore(position)` frees
   - *Restart.* Open does not wait: it starts a background scan of `blocks/*/` that indexes every block file with its
     size (beyond `maxBytes` evicting, as usual) without reading it (verification happens on read). It deletes leftover
     temps, under their key's stripe lock so never an in-flight write's, and deletes entries not named as block files,
-    block-named entries that are not regular files, and block files in the wrong subdirectory. A file is indexed under
-    its key's stripe and only while it exists. While the scan runs, a lookup of a key not yet indexed checks for its
-    file on the io pool and, if it is valid, serves and indexes it; once the scan is done the index alone decides.
+    block-named entries that are not regular files, block files larger than any valid one for their key, and block files
+    in the wrong subdirectory. A file is indexed under its key's stripe and only while it exists. A subdirectory of
+    `blocks/` that fails to scan is logged and skipped; the scan goes on with the next. While the scan runs, a lookup of
+    a key not yet indexed checks for its file on the io pool and, if it is valid, serves and indexes it; once the scan
+    is done the index alone decides.
   - *Threads.* Daemon threads named `lucene-aspen-disk-cache-N`: an io pool of 4 (disk reads, the scan, deletes and the
     index's maintenance) and a write pool of 2 whose queue holds 1024 writes and drops new ones when full (the tier is
-    best effort). Disk work never runs on the caller's thread or on Aspen's callback threads.
+    best effort). Each queued write holds its block's array, so the queue may keep up to 1024 blocks on the heap
+    beyond the memory tier's bound (64 MiB at 64 KiB blocks). After open, disk work never runs on the caller's thread
+    or on Aspen's callback threads; open itself (creating the directory, taking the lock, the manifest, creating
+    `blocks/`) runs on the thread constructing the `BlockCache`. A disk read always completes: one that throws, even
+    fatally, is a disk miss (a fatal error is rethrown on the io thread afterwards), so a lookup never hangs on it.
   - *Close.* `BlockCache.close()` stops the tier's work (pools shut down without waiting) and releases the lock and the
     registry entry. The cache keeps working memory-only: lookups skip the disk, writes offered later are dropped,
     `onDisk` is false, and no call fails because of the close, so a shared cache closed early does not break readers.
@@ -344,12 +352,14 @@ and the position after the last durable record, and `trimBefore(position)` frees
   - *Statistics.* `BlockCache.stats` is unchanged: memory-tier `(hits, misses)`, a disk hit counting as a memory miss.
     `diskStats` is `(hits, misses, bytes)`: disk lookups that found a valid block, those that did not, and the bytes of
     the indexed block files (zeros without a tier). Aspen loads are `stats.misses - diskStats.hits`.
-  - *Failures.* None fails a read. A disk read that fails, a missing file or a file that fails verification: the file is
-    deleted (if present), unindexed, and the block loaded from Aspen. A failed write: temp deleted, logged
-    (rate-limited), block not on disk. A full write queue: the write is dropped. A failed eviction delete: logged, the
-    file unindexed until the next open. A crash or power loss: at the next open temps are deleted and the other files
-    indexed; a bad one is caught when read. An unknown manifest version, a non-empty directory without a manifest, or a
-    path in use: constructing the `BlockCache` fails (`IOException`, `DiskCacheInUse`).
+  - *Failures.* None fails a read. A disk read that fails, a missing file, an oversized file or a file that fails
+    verification: the file is deleted (if present), unindexed, and the block loaded from Aspen; a failed read is logged
+    at warn at most once per 60 s, with a count of those since the last warning (apart from write failures). A failed
+    write: temp deleted, logged (rate-limited the same way), block not on disk. A full write queue: the write is
+    dropped. A failed eviction delete: logged, the file unindexed until the next open. A crash or power loss: at the
+    next open temps are deleted and the other files indexed; a bad one is caught when read. An unknown manifest version,
+    a non-empty directory without a manifest, or a path in use: constructing the `BlockCache` fails (`IOException`,
+    `DiskCacheInUse`).
 
 **Local mirror mode (implemented: `LocalMirror`, `LocalStore`, `Downloader`).** With `DirectoryOptions.mirror =
 Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full local copy of the index under `path` and
@@ -854,9 +864,9 @@ objects those name would not be freed.
   commits until a writer opens again (or the index is deleted).
 - **Local disk (mirror mode).** Each mirror directory needs local disk for about the live index, plus the files of
   older commits and NRT checkpoints that its open readers still hold, plus the next commit's or checkpoint's new files
-  while they download. There is no
-  size limit (for a size-bounded local cache, use remote mode with a disk tier). Linux is the supported OS (a local file is removed only when no input of the directory has it open, so
-  it stays correct where an mmapped file cannot be unlinked). One directory per (path, index) at a time, even within
+  while they download. There is no size limit (for a size-bounded local cache, use remote mode with a disk tier).
+  Linux is the supported OS (a local file is removed only when no input of the directory has it open, so it stays
+  correct where an mmapped file cannot be unlinked). One directory per (path, index) at a time, even within
   one JVM: a writer and readers opened as separate `AspenDirectory` instances on one host each need their own path
   (the usual setup, readers opened from the writer's directory, shares one). Nothing removes the subdirectories of
   indexes that were deleted or that the host no longer opens: the operator does. A mirror directory's
@@ -891,8 +901,9 @@ objects those name would not be freed.
   refused are emulated). The suite overrides no test; it runs with `reclaimGrace` 0, as the tests check that deleted
   files are freed. `TestAspenMirrorDirectory` runs the same suite in mirror mode (each test's mirror under its temporary
   path), and `TestAspenDiskCacheDirectory` in remote mode with a disk tier (one cache for the whole suite, a 16 KiB
-  memory tier so that most reads go through the disk tier); both pass with the same two tests skipped. The main project's tests also run with assertions enabled (`-ea`),
-  so Lucene's own assertions check how the library uses it.
+  memory tier so that most reads go through the disk tier, and which fails unless the tier served blocks); both pass
+  with the same two tests skipped. The main project's tests also run with assertions enabled (`-ea`), so Lucene's own
+  assertions check how the library uses it.
 - **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
   `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
   writer commits; a reader open on an old commit that keeps searching correctly while merges delete its files, which
@@ -918,8 +929,9 @@ objects those name would not be freed.
   `NrtMirrorSuite` the NRT publisher and the reader manager in remote and mirror mode, and `impl.NrtChoiceSuite` and
   `impl.CheckpointsSuite` the choice rules and the stored record; `impl.DiskBlockFilesSuite`, `impl.DiskTierSuite` and
   `BlockCacheDiskSuite` cover the disk tier (file format and verification, crashes and bad files, eviction races, the
-  restart scan, failures falling back to Aspen), and `impl.AspenIndexInputSuite` its use by inputs. A crash is simulated by stopping the lease's renewal
-  without removing it or its registrations.
+  restart scan, oversized files, failures falling back to Aspen, a disk read that throws), and
+  `impl.AspenIndexInputSuite` its use by inputs. A crash is simulated by stopping the lease's renewal without removing
+  it or its registrations.
 
 ## Open work
 

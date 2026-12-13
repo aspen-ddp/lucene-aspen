@@ -29,5 +29,8 @@ object TestAspenDiskCacheDirectory:
 
   @AfterClass def closeCache(): Unit =
     if cache != null then
+      // The suite proves nothing of the tier unless reads went through it
+      val hits = cache.diskStats.hits
       cache.close()
       cache = null
+      assert(hits > 0, "the disk tier served no block")
