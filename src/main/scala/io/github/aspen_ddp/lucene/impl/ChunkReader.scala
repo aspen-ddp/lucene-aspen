@@ -73,8 +73,9 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
   def prefetch(pos: Long, len: Long): Unit =
     prefetchLoaded(pos, len)
 
-  /** As `prefetch`, completing once the loads it started (and those already under way for those blocks) complete;
-    * fails if one of them fails
+  /** As `prefetch`, completing once the loads it started (and those already under way for those blocks) complete:
+    * the blocks are then loaded, and kept in the cache unless one was served as a `HeapBlock`; fails if one of them
+    * fails
     */
   def prefetchLoaded(pos: Long, len: Long): Future[Unit] =
     val from = math.max(0L, pos)

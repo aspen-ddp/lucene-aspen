@@ -6,8 +6,9 @@ import org.apache.lucene.store.{AlreadyClosedException, DataAccessHint, IOContex
 import scribe.Logging
 
 import java.io.{EOFException, IOException}
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.file.NoSuchFileException
-import java.util.Optional
+import java.util.{Objects, Optional}
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
@@ -42,10 +43,13 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 
   private val chunks = file.chunks
   private var pos = 0L
-  /** The block held, starting at file position `blockStart`; null before the first read */
+  /** The block held, at file positions `[blockStart, blockEnd)`; null (and the range empty) before the first read */
   private var block: CachedBlock = null
   private var blockStart = 0L
+  private var blockEnd = 0L
   private val scratch = new Array[Byte](8)
+  /** For bulk decodes (`readLongs`, `readInts`, `readFloats`): allocated on the first, little-endian */
+  private var bulk: ByteBuffer = null
 
   private[impl] def registration: Registration = file.registration
 
@@ -69,6 +73,92 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     copyAt(base + pos, dst, off, n)
     pos += n
 
+  // ---- Decoding at the file pointer: one check of the held block per value, or per block for bulk reads ----
+
+  override def readShort(): Short =
+    val v = littleEndian(pos, 2).toShort
+    pos += 2
+    v
+
+  override def readInt(): Int =
+    val v = littleEndian(pos, 4).toInt
+    pos += 4
+    v
+
+  override def readLong(): Long =
+    val v = littleEndian(pos, 8)
+    pos += 8
+    v
+
+  /** Decoded from 8 bytes read at once from the held block when it and this input hold them (a VInt is at most 5),
+    * checking only the bytes used; else, or when malformed or stale, a byte at a time as `DataInput` does
+    */
+  override def readVInt(): Int =
+    val abs = base + pos
+    if len - pos >= 8 && holds(abs) && abs + 8 <= blockEnd then
+      val i = (abs - blockStart).toInt
+      val w = block.longAt(i)
+      var b = w.toByte
+      var v = b & 0x7f
+      var k = 1
+      while b < 0 && k < 5 do
+        b = (w >>> (8 * k)).toByte
+        v |= (b & 0x7f) << (7 * k)
+        k += 1
+      if b >= 0 && block.valid(i, k) then
+        pos += k
+        v
+      else super.readVInt()
+    else super.readVInt()
+
+  /** As `readVInt`, for the longest VLong (9 bytes): its first 8 bytes at once, then the 9th */
+  override def readVLong(): Long =
+    val abs = base + pos
+    if len - pos >= 9 && holds(abs) && abs + 9 <= blockEnd then
+      val i = (abs - blockStart).toInt
+      val w = block.longAt(i)
+      var b = w.toByte
+      var v = b & 0x7fL
+      var k = 1
+      while b < 0 && k < 9 do
+        b = if k < 8 then (w >>> (8 * k)).toByte else block.byteAt(i + 8)
+        v |= (b & 0x7fL) << (7 * k)
+        k += 1
+      if b >= 0 && block.valid(i, k) then
+        pos += k
+        v
+      else super.readVLong()
+    else super.readVLong()
+
+  override def readLongs(dst: Array[Long], off: Int, n: Int): Unit =
+    Objects.checkFromIndexSize(off, n, dst.length)
+    decodeBulk(n, 3)((b, at, k) => b.asLongBuffer().get(dst, off + at, k))
+
+  override def readInts(dst: Array[Int], off: Int, n: Int): Unit =
+    Objects.checkFromIndexSize(off, n, dst.length)
+    decodeBulk(n, 2)((b, at, k) => b.asIntBuffer().get(dst, off + at, k))
+
+  override def readFloats(dst: Array[Float], off: Int, n: Int): Unit =
+    Objects.checkFromIndexSize(off, n, dst.length)
+    decodeBulk(n, 2)((b, at, k) => b.asFloatBuffer().get(dst, off + at, k))
+
+  /** Reads `n` values of `1 << shift` bytes at the file pointer: copies up to `BulkBytes` at a time (`copyAt`, one
+    * check per block) into `bulk`, then `decode(bulk, valuesBefore, values)` decodes them
+    */
+  private inline def decodeBulk(n: Int, inline shift: Int)(inline decode: (ByteBuffer, Int, Int) => Unit): Unit =
+    if (n.toLong << shift) > len - pos then
+      throw new EOFException(s"Read of ${n.toLong << shift} bytes at $pos past the end ($len): $this")
+    if bulk == null then bulk = ByteBuffer.allocate(AspenIndexInput.BulkBytes).order(ByteOrder.LITTLE_ENDIAN)
+    var done = 0
+    while done < n do
+      val k = math.min(n - done, AspenIndexInput.BulkBytes >> shift)
+      val bytes = k << shift
+      copyAt(base + pos, bulk.array, 0, bytes)
+      pos += bytes
+      bulk.clear().limit(bytes)
+      decode(bulk, done, k)
+      done += k
+
   // ---- RandomAccessInput: positions relative to this input, the file pointer unchanged ----
 
   override def readByte(p: Long): Byte =
@@ -85,15 +175,23 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 
   override def readLong(p: Long): Long = littleEndian(p, 8)
 
-  private def littleEndian(p: Long, n: Int): Long =
+  /** The little-endian value of the `n` (2, 4 or 8) bytes at `p`: read from the held block and checked once when it
+    * holds them all, else copied
+    */
+  private inline def littleEndian(p: Long, inline n: Int): Long =
     checkRange(p, n)
     val abs = base + p
-    if holds(abs) && holds(abs + n - 1) then
+    if holds(abs) && abs + n <= blockEnd then
       val i = (abs - blockStart).toInt
-      block.copyTo(i, scratch, 0, n)
-      if !block.valid(i, n) then copyAt(abs, scratch, 0, n)
-    else
-      copyAt(abs, scratch, 0, n)
+      val v = inline n match
+        case 2 => block.shortAt(i).toLong
+        case 4 => block.intAt(i).toLong
+        case 8 => block.longAt(i)
+      if block.valid(i, n) then v else littleEndianCopied(abs, n)
+    else littleEndianCopied(abs, n)
+
+  private def littleEndianCopied(abs: Long, n: Int): Long =
+    copyAt(abs, scratch, 0, n)
     var v = 0L
     var i = n - 1
     while i >= 0 do
@@ -106,7 +204,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 
   // ---- Blocks ----
 
-  private def holds(abs: Long): Boolean = block != null && abs >= blockStart && abs < blockStart + block.length
+  private def holds(abs: Long): Boolean = abs >= blockStart && abs < blockEnd
 
   /** The byte read from the held block, then checked; reloaded when not held or stale */
   private def byteAt(abs: Long): Byte =
@@ -147,6 +245,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     block = file.await(
       if attempt <= AspenIndexInput.CachedAttempts then chunks.block(c, b) else chunks.blockUncached(c, b))
     blockStart = chunks.blockStart(c, b)
+    blockEnd = blockStart + block.length
     if readAhead && attempt == 1 then chunks.prefetchAfter(abs, file.options.readAheadBlocks)
 
   /** Copies the bytes from `abs` to the end of its block, at most `max`, into `dst` at `off`; returns how many */
@@ -160,7 +259,8 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 
   /** Copies the file's bytes `[abs, abs + n)`: from the current block, then a block at a time, or in one read of the
     * rest when that is more than a block. A block found stale after its bytes were copied is copied again from a
-    * fresh one, so `dst` may be written twice; a read that fails or times out leaves `dst` alone
+    * fresh one, so `dst` may be written twice. A read that fails or times out never writes `dst` after it fails, but
+    * what was copied before is left there: a redo of a stale block that fails may leave that block's stale bytes
     */
   private def copyAt(abs0: Long, dst: Array[Byte], off0: Int, n: Int): Unit =
     var abs = abs0
@@ -194,6 +294,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     c.pos = pos
     c.block = block
     c.blockStart = blockStart
+    c.blockEnd = blockEnd
     c
 
   override def slice(sliceDescription: String, offset: Long, length: Long): IndexInput =
@@ -208,7 +309,9 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     if offset >= 0 && length > 0 && offset < len then
       chunks.prefetch(base + offset, math.min(length, len - offset))
 
-  /** As `prefetch`, completing once the blocks of the range are cached; fails if a load fails */
+  /** As `prefetch`, completing once the blocks of the range are loaded (kept in the cache unless served as a
+    * `HeapBlock`); fails if a load fails
+    */
   private[lucene] def prefetchLoaded(offset: Long, length: Long): Future[Unit] =
     ensureOpen()
     if offset >= 0 && length > 0 && offset < len then
@@ -229,6 +332,9 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
 object AspenIndexInput extends Logging:
   /** Loads of a block through the cache one read makes, each found stale, before it loads the block uncached */
   private val CachedAttempts = 3
+
+  /** The most bytes a bulk decode copies at once */
+  private val BulkBytes = 4096
 
   /** Sequential reads (merges, checksums) read ahead; random ones do not */
   private def readsAhead(context: IOContext): Boolean =

@@ -48,6 +48,24 @@ class SlotMemorySuite extends AnyFunSuite with Matchers:
         part.toSeq shouldBe data.slice(60, 70).toSeq
       m.free(b)
 
+  test("shortAt, intAt and longAt read little-endian at every offset, within and across slots, on and off the heap"):
+    val m = SlotMemory(64 * 16, 16)
+    val data = new Array[Byte](200)
+    new scala.util.Random(5).nextBytes(data)
+    val le = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+    for b <- Seq(m.fill(data).get, new io.github.aspen_ddp.lucene.HeapBlock(data)) do
+      for i <- 0 to 200 - 8 do
+        (b.shortAt(i), b.intAt(i), b.longAt(i)) shouldBe ((le.getShort(i), le.getInt(i), le.getLong(i)))
+      for i <- 192 to 198 do
+        b.shortAt(i) shouldBe le.getShort(i)
+
+  test("valid is false for any range touching a freed slot, within one slot or across several"):
+    val m = SlotMemory(64 * 16, 16)
+    val a = m.fill(new Array[Byte](64)).get
+    m.free(a)
+    Seq((0, 1), (5, 8), (15, 1), (14, 4), (0, 64), (40, 20)).foreach((i, n) => a.valid(i, n) shouldBe false)
+    a.valid(3, 0) shouldBe true
+
   test("free advances the generation: a held block becomes invalid once its slots are reused"):
     val m = SlotMemory(64, 64)
     val a = m.fill(Array.fill[Byte](64)(1)).get

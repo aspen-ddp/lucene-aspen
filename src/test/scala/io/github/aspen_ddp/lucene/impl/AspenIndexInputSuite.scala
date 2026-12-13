@@ -160,6 +160,134 @@ class AspenIndexInputSuite extends LuceneAspenSuite with Eventually:
       _ <- lm.stop()
     yield ok should be (true)
 
+  // ---- Sequential decoding: readShort/Int/Long, readVInt/VLong, readLongs/Ints/Floats ----
+
+  /** A decode at the file pointer: its name, the bytes it reads at most, and the read, returning a value to compare */
+  private val decodes: List[(String, Int, org.apache.lucene.store.DataInput => Any)] = List(
+    ("readShort", 2, _.readShort()),
+    ("readInt", 4, _.readInt()),
+    ("readLong", 8, _.readLong()),
+    ("readVInt", 40, _.readVInt()),
+    ("readVLong", 80, _.readVLong()),
+    ("readLongs", 8 * 200, { in =>
+      val a = new Array[Long](205)
+      in.readLongs(a, 3, 200)
+      a.toSeq
+    }),
+    ("readInts", 4 * 300, { in =>
+      val a = new Array[Int](301)
+      in.readInts(a, 1, 300)
+      a.toSeq
+    }),
+    ("readFloats", 4 * 150, { in =>
+      val a = new Array[Float](150)
+      in.readFloats(a, 0, 150)
+      a.toSeq.map(java.lang.Float.floatToRawIntBits)
+    }),
+    ("readLongs short", 8 * 3, { in =>
+      val a = new Array[Long](3)
+      in.readLongs(a, 0, 3)
+      a.toSeq
+    })
+  )
+
+  /** Runs `count` decodes from random positions (half of them just before a 512-byte block boundary) through `in` and
+    * through a `ByteArrayDataInput` of `bytes`, several in a row from each position; the mismatches, with the file
+    * pointer after each decode compared too
+    */
+  private def decodeMismatches(in: AspenIndexInput, bytes: Array[Byte], seed: Int, count: Int): List[String] =
+    val rnd = new Random(seed)
+    val ref = new org.apache.lucene.store.ByteArrayDataInput(bytes)
+    val bad = List.newBuilder[String]
+    var done = 0
+    while done < count do
+      val p =
+        if rnd.nextBoolean() then math.max(0, (1 + rnd.nextInt(bytes.length / 512)) * 512 - 1 - rnd.nextInt(9))
+        else rnd.nextInt(bytes.length)
+      in.seek(p)
+      ref.setPosition(p)
+      var run = 1 + rnd.nextInt(6)
+      while run > 0 && done < count do
+        val (name, most, decode) = decodes(rnd.nextInt(decodes.length))
+        if bytes.length - in.getFilePointer > most then
+          val at = in.getFilePointer
+          val got = decode(in)
+          val want = decode(ref)
+          if got != want || in.getFilePointer != ref.getPosition then
+            bad += s"$name at $at: $got (fp ${in.getFilePointer}) != $want (fp ${ref.getPosition})"
+        run -= 1
+        done += 1
+    bad.result()
+
+  atest("sequential fixed-width, variable-length and bulk reads match the written bytes, within and across blocks"):
+    val bytes = randomBytes(20000)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      bad <- blockingly:
+        val slice = in.slice("s", 777, 15000).asInstanceOf[AspenIndexInput]
+        decodeMismatches(in, bytes, 11, 3000) ++ decodeMismatches(slice, bytes.slice(777, 15777), 12, 3000)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield bad shouldBe empty
+
+  atest("variable-length ints of every length and the malformed ones decode as DataInput does"):
+    // Every length of VInt and VLong, the largest values, then 12 continuation bytes in a row (malformed), at each
+    // offset around a block boundary
+    val out = new org.apache.lucene.store.ByteBuffersDataOutput()
+    for k <- 0 until 600 do
+      out.writeVInt(if k % 7 == 6 then -1 else (1 << (k % 32)) - 1 + (k % 3))
+      out.writeVLong(if k % 11 == 10 then Long.MaxValue else (1L << (k % 63)) + k)
+      if k % 50 == 0 then
+        (0 until 12).foreach(_ => out.writeByte(0x80.toByte))
+        out.writeByte(1)
+    val bytes = out.toArrayCopy
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      r <- blockingly:
+        val ref = new org.apache.lucene.store.ByteArrayDataInput(bytes)
+        val mismatches = (0 until bytes.length - 100).filter: p =>
+          in.seek(p)
+          ref.setPosition(p)
+          val v = in.readVInt()
+          val fp = in.getFilePointer
+          in.seek(p)
+          val l = in.readVLong()
+          v != ref.readVInt() || fp != ref.getPosition || { ref.setPosition(p); l != ref.readVLong() } ||
+            in.getFilePointer != ref.getPosition
+        mismatches.take(5)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield r shouldBe empty
+
+  atest("sequential decodes past the end of the input throw EOFException"):
+    val bytes = randomBytes(5000)
+    bytes(4996) = 0x80.toByte // a VInt at 4996 whose continuation runs past the end of a slice [0, 4998)
+    bytes(4997) = 0x80.toByte
+    bytes(4998) = 0x80.toByte
+    bytes(4999) = 1
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f")
+      r <- blockingly:
+        def eof(at: Long, i: org.apache.lucene.store.IndexInput = in)(f: org.apache.lucene.store.IndexInput => Unit) =
+          i.seek(at)
+          try { f(i); false } catch case _: EOFException => true
+        val slice = in.slice("s", 0, 4998)
+        List(
+          eof(4999)(_.readShort()), eof(4997)(_.readInt()), eof(4993)(_.readLong()),
+          eof(4985)(_.readLongs(new Array[Long](2), 0, 2)), eof(4993)(_.readInts(new Array[Int](2), 0, 2)),
+          eof(4993)(_.readFloats(new Array[Float](2), 0, 2)), eof(4996, slice)(_.readVInt()),
+          eof(4996, slice)(_.readVLong()), eof(4993, slice)(_.readLong()), eof(5000)(_.readVInt()),
+          { in.seek(4996); in.readVInt() == 1 << 21 },
+          { in.seek(0)
+            try { in.readLongs(new Array[Long](4), 2, 3); false } catch case _: IndexOutOfBoundsException => true }
+        )
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield r shouldBe List.fill(12)(true)
+
   atest("prefetch loads blocks so later reads hit the cache"):
     val bytes = randomBytes(6000)
     val cache = new BlockCache(1L << 24)
@@ -722,6 +850,33 @@ class AspenIndexInputSuite extends LuceneAspenSuite with Eventually:
         _ <- readAllOf(index, t, lm, cache)
         _ <- blockingly(readsAfterReuse(c, bytes))
       yield succeed
+
+  atest("each sequential decode of a held block whose slots were evicted and reused reads the file's bytes"):
+    val cache = new BlockCache(1L << 20, slotSize = 128)
+    withTwoFiles(cache): (index, t, lm, in, bytes, _) =>
+      val ref = new org.apache.lucene.store.ByteArrayDataInput(bytes)
+      // At 1, and straddling the slots of block 0 at 126 and 250; the bulk reads cross into block 1
+      val cases = for
+        at <- List(1, 126, 250, 380)
+        (name, _, decode) <- decodes
+      yield (at, name, decode)
+      cases.foldLeft(Future.successful(List.empty[String])): (acc, c) =>
+        val (at, name, decode) = c
+        for
+          bad <- acc
+          _ <- blockingly:
+            in.seek(0)
+            in.readByte() // holds block 0
+          _ = cache.evictAll()
+          _ <- readAllOf(index, t, lm, cache)
+          r <- blockingly:
+            in.seek(at)
+            ref.setPosition(at)
+            val got = decode(in)
+            val want = decode(ref)
+            if got != want || in.getFilePointer != ref.getPosition then s"$name at $at: $got != $want" :: bad else bad
+        yield r
+      .map(_ shouldBe empty)
 
   atest("a multi-block read whose blocks were evicted before the copy is redone"):
     val cache = new BlockCache(512, slotSize = 128) // 4 slots: one block

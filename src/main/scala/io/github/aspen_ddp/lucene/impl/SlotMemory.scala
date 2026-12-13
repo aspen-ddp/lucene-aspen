@@ -89,7 +89,8 @@ private[lucene] final class SlotMemory(
         while k < need do
           filled(k) = generations.get(taken(k))
           val from = k << slotShift
-          MemorySegment.copy(data, from, segments(k), ValueLayout.JAVA_BYTE, bases(k), math.min(slotSize, data.length - from))
+          val n = math.min(slotSize, data.length - from)
+          MemorySegment.copy(data, from, segments(k), ValueLayout.JAVA_BYTE, bases(k), n)
           k += 1
         Some(new OffHeapBlock(data.length, slotShift, taken, segments, bases, filled, generations))
 
@@ -135,6 +136,6 @@ private[lucene] final class SlotMemory(
             warned = true
             lastWarn = t
             logger.warn(
-              s"Off-heap block cache: allocating a ${n.toLong * slotSize} byte slab failed with ${allocatedSlots.toLong * slotSize} " +
-                s"of $capacity bytes allocated: $e; not growing for 60 s"
+              s"Off-heap block cache: allocating a ${n.toLong * slotSize} byte slab failed with " +
+                s"${allocatedSlots.toLong * slotSize} of $capacity bytes allocated: $e; not growing for 60 s"
             )
