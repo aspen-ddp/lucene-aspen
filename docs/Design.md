@@ -284,7 +284,7 @@ and the position after the last durable record, and `trimBefore(position)` frees
 **Local mirror mode (implemented: `LocalMirror`, `LocalStore`, `Downloader`).** With `DirectoryOptions.mirror =
 Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full local copy of the index under `path` and
 serves reads from it through Lucene's `MMapDirectory`; `None`, the default, is remote mode. The application picks the
-mode per directory. Remote mode is the counterpart of OpenSearch's warm tier, mirror mode of its hot tier.
+mode per directory.
 
 - **Local layout.** Each index has its own subdirectory, `<path>/<index registry UUID>/` (the id `AspenIndex.create`
   registers), so one path serves several indexes and a deleted and re-created name gets a fresh one. It holds
@@ -677,7 +677,7 @@ objects those name would not be freed.
 
 - Search services that run many reader processes, on any hosts, over one shared index, with no index copies to ship or
   keep in sync: readers start by opening the index and refresh at each commit, or, through the NRT reader manager, at
-  each refresh of the writer (about a second, as OpenSearch's segment replication), without committing that often.
+  each refresh of the writer (about a second), without committing that often.
 - Indexes that must survive the loss of hosts without a replication layer of their own: the index is as durable as the
   Aspen pools it lives in, and the writer can move to any host. With an `AspenLog`, so is every acknowledged
   operation, without a local translog or a replica to replay from.
@@ -737,7 +737,7 @@ objects those name would not be freed.
   left below a log's start are freed at its next bind or trim. An `AspenLog` has no `close`.
 - **Logs.** An `AspenLog`'s writer is its only reader: a log has no reader registrations, so no other instance may
   read a log its writer may trim. The owner trims what its commits cover (`trimBefore`), else the log and the replay
-  after a takeover grow without bound, and reopens a broken log (an adapter may fail the shard instead).
+  after a takeover grow without bound, and reopens a broken log (or discards the writer and lets the next one replay).
 - **Bounded calls.** Each Aspen step of a blocking call is bounded by `ioTimeout` (60 s), and calls of several steps
   wait a small multiple of it; they fail with an `IOException` rather than hang when Aspen is unavailable.
 - **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
@@ -775,14 +775,9 @@ objects those name would not be freed.
 
 ## Open work
 
-- **Next: an OpenSearch `TranslogManager` over `AspenLog`** (spec `2026-12-12-durable-translog-design.md`), in the
-  separate project `lucene-aspen-opensearch`, keeping no local translog files. The core log it builds on is
-  implemented (Writing and committing). Recording a log position and trimming in the transaction that renames
-  `segments_N` is not done: today the commit and the trim are separate transactions.
-- Cancelling a mirror NRT reader's checkpoint download once a newer checkpoint supersedes it, and prewarming a newly
-  visible commit's or checkpoint's segments before readers switch to it. Today a mirror NRT download shares the mirror
+- Prewarming a newly visible commit's or checkpoint's segments before readers switch to it, and cancelling a mirror
+  NRT reader's checkpoint download once a newer checkpoint supersedes it. Today a mirror NRT download shares the mirror
   target's cancellation: a newer commit cancels its files not yet begun, so under frequent commits a refresh can see
   `Cancelled` and keep its reader (files already local are kept, so progress accumulates across refreshes).
-- A size limit or partial local cache for mirror mode, and an on-disk tier for remote mode.
-- Solr `DirectoryFactory` / OpenSearch store plugin adapters.
+- An on-disk cache tier for remote mode, and a size limit or partial local cache for mirror mode.
 - Off-heap block cache.

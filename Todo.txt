@@ -1,54 +1,27 @@
 lucene-aspen: planned work, in priority order
 
-Items 1 to 3 close the gap with OpenSearch's remote-backed storage and segment replication, which has
-acknowledged writes that survive node loss (remote translog) and failover in seconds. lucene-aspen already
-does better on commit atomicity, deletion safety and copy-free readers (OpenSearch 3.10 now fences its remote
-translog too, with conditional writes), its mirror reader mode
-matches OpenSearch's local-disk search, and its NRT readers match OpenSearch's refresh-level visibility on
-replicas; these items are what it lacks.
+lucene-aspen is a library and stays agnostic of the projects that use it. Work a user project needs from it is
+tracked in that project and done here when it is needed, as a general library feature, then published locally
+(sbt publishLocal). This file lists the library's own planned work.
 
-1. Durable translog in Aspen
-   OpenSearch acknowledges a write only once its operation is in the remote translog, so acknowledged
-   writes survive the loss of every node and a promoted primary replays them.
-   Done in this project: the core log, AspenLog (docs/Design.md, "Durable operation log"): an append-only
-   operation log per index in Aspen, appended in fenced batches under write.lock (group commit), read and
-   replayed by the next writer from the position its last commit recorded (AspenLog.commitData), trimmed
-   and reset to a new history by the owner.
-   Next: the OpenSearch TranslogManager over it, in ../lucene-aspen-opensearch (spec
-   docs/superpowers/specs/2026-12-12-durable-translog-design.md), keeping no local translog files.
-   Later: record the log position and trim the log in the transaction that renames segments_N, which
-   OpenSearch cannot do atomically; today the commit and the trim are separate transactions.
+1. Prewarming and superseded mirror downloads
+   Gap: when a reader switches to a newly visible commit or NRT checkpoint, its first searches miss the block cache
+   on every new segment. And a mirror NRT reader's checkpoint download shares the mirror target's cancellation: a
+   newer commit cancels its files not yet begun, so under frequent commits a refresh can see Cancelled and keep its
+   old reader (files already local are kept, so progress accumulates across refreshes).
+   Recommended fix: before AspenNrtReaderManager (and a plain reopen through a helper) switches readers to a new
+   point, prefetch the hot files of its new segments (term dictionaries, points, doc values metadata) through the
+   existing ChunkReader prefetch, bounded in bytes and time, then switch. Give each mirror NRT download its own
+   cancellation, cancelled only when a newer checkpoint supersedes the one it fetches.
 
-2. Faster writer failover
-   A crashed writer's lock can be taken only once its lease expires (leaseExpiry, 30 s); OpenSearch promotes
-   a replica in seconds. Options: a writer-side leaseExpiry shorter than readers' (already possible per
-   instance, but needs guidance on the clock and pause limits it implies, and tests); an explicit handoff
-   in which a live writer releases the fence to a named successor; a standby instance that holds a reader
-   and a renewing lease, so on takeover it already has the index open and warm. With item 1, the new writer
-   replays the translog, so failover loses nothing that was acknowledged.
+2. An on-disk cache tier for remote mode, and a size limit for mirror mode
+   Gap: remote mode caches blocks only in memory, so a working set larger than the block cache is read from Aspen
+   on every miss; mirror mode copies the whole index, with no size limit, so it needs local disk for all of it.
+   Recommended fix: a second, on-disk block cache tier (files under a configured path, written with os-lib, evicted
+   by size), below the in-memory cache, for remote mode: a mode between today's remote mode and full mirroring. Build
+   mirror mode's size limit on the same tier, so a mirror keeps the hottest files local and reads the rest remotely.
 
-3. Off-heap and on-disk block cache
-   The block cache holds on-heap byte arrays today. Moving it off-heap would let a large cache coexist with
-   the JVM heap and GC. A second, on-disk tier (like OpenSearch's warm-tier file cache) would let remote
-   mode cache far more than memory allows, between today's remote mode and full mirroring. Also: prewarm a
-   newly visible commit's or checkpoint's segments (prefetch their hot files) before a reader switches to
-   it, so a refresh does not turn into a burst of cache misses.
-
-4. Solr DirectoryFactory / OpenSearch store plugin adapters
-   Thin wrappers so those products can use AspenDirectory without code changes. A non-goal for the core.
-   For OpenSearch there are two routes, to be compared in a spec:
-   - A repository plugin backed by Aspen, used as the remote segment and translog store. It fits
-     OpenSearch's remote-store design as it is, but keeps its local copies and gains only Aspen's
-     durability, placement and operations.
-   - An IndexStorePlugin supplying AspenDirectory per shard, with replicas reading the primary's index in
-     place instead of copying it. That gives copy-free replicas, but needs a replica mode OpenSearch does not
-     have (closer to its warm tier), and the translog from item 1.
-   Route B is chosen (docs/superpowers/specs/2026-12-12-durable-translog-design.md). Item 1's OpenSearch translog
-   (in ../lucene-aspen-opensearch) works around engine internals OpenSearch keeps from plugins: it reaches
-   InternalEngine's LocalCheckpointTracker by reflection, and writes a scratch local translog before each engine
-   starts because Store.trimUnsafeCommits reads the global checkpoint from a local file. Modifying OpenSearch is the
-   right long-term solution: a protected tracker accessor (or a persisted-seqno consumer for createTranslogManager)
-   and a translog-manager hook for the global checkpoint, proposed upstream together with the replica mode this
-   route needs.
-   For Solr, a DirectoryFactory alone gives every replica its own index; the useful form is one writer per
-   shard with searcher replicas opening its index (a PULL replica whose replication step is openIfChanged).
+3. Off-heap block cache
+   Gap: the block cache holds on-heap byte arrays, so a large cache burdens the JVM heap and GC.
+   Recommended fix: store blocks in off-heap memory (MemorySegment arenas), with inputs reading from them directly,
+   keeping Scaffeine for the index and eviction.

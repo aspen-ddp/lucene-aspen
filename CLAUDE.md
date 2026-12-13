@@ -11,6 +11,11 @@ part was decided.
 defaults, trade-offs, suitable and unsuitable workloads, operational requirements), updates `docs/Design.md` in the same
 change. A part that is designed but not yet built is marked as planned there; mark it implemented when it lands.
 
+**Stay agnostic of users.** This library knows nothing of the projects that use it: no code, docs or Todo items
+specific to one (OpenSearch's lives in `../lucene-aspen-opensearch`, which consumes this library through
+`sbt publishLocal`). When a user project needs something from this library, add it here as a general library feature,
+with its own tests and `docs/Design.md` update, when that project needs it; then rerun `sbt publishLocal`.
+
 ## Aspen
 - Aspen is a library here: `sbt publishLocal` in an Aspen checkout (normally `../aspen`) publishes its classes and its test
   fixtures. **Rerun it after every Aspen change**, or this repository keeps building against the old jars
