@@ -41,8 +41,10 @@ The root holds `config` (the configuration below), `state` (an `IndexStateRecord
 bytes, nodes on the metadata allocator) under each of the keys `files`, `chunks`, `pending`, `leases` and `locks`. The
 first bind of an `AspenLog` on the index adds a sixth, `logs` (below); an index whose logs were never used lacks it, so
 older indexes need no migration. An empty tree has no node: the first insert creates it, and of racing first inserts
-(concurrent `createOutput`s on a fresh index, say) the losers fail `InitialNodeAlreadyExists`, staging nothing. Every
-retried step treats that as a collision and retries, inserting into the winner's node.
+(concurrent `createOutput`s on a fresh index, say) a loser whose fresh read of the root finds the winner's node fails
+`InitialNodeAlreadyExists`, staging nothing, while one whose read also found the tree empty aborts at commit on the
+root's key revision (`TransactionAborted`). Every retried step treats both as collisions and retries, inserting into
+the winner's node.
 
 The configuration, fixed at creation, names a metadata allocator and a content allocator and a chunk size. The default
 chunk size is 8 MiB; the stored chunk size is the requested one capped at the content allocator's `maxObjectSize` (about

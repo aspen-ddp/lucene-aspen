@@ -430,19 +430,29 @@ class IndexDeletionSuite extends LuceneAspenSuite:
       log = new AspenLog(dir, "ops", "h1")
       // Appends one 1000-byte record after another, each awaited, until one fails: several segments by then
       acked = new java.util.concurrent.atomic.AtomicInteger(0)
+      // Stops appending, without a failure, after a deadline: the delete then failed to fence the log
       appending = blockingly:
+        val deadline = 60.seconds.fromNow
         var failure: Option[Throwable] = None
-        while failure.isEmpty do
+        while failure.isEmpty && deadline.hasTimeLeft() do
           try
             impl.Blocking.await(log.append(Array.fill[Byte](1000)(acked.get.toByte)), 60.seconds, "append")
             acked.incrementAndGet()
           catch case e: Throwable => failure = Some(e)
-        failure.get
+        failure
+      // Fails at once if the appender stopped before 10 appends, and after a deadline
       _ <- blockingly:
-        while acked.get < 10 do Thread.sleep(10)
+        val deadline = 60.seconds.fromNow
+        while acked.get < 10 && !appending.isCompleted && deadline.hasTimeLeft() do Thread.sleep(10)
+        if acked.get < 10 then
+          val why = appending.value.flatMap(_.toOption).flatten.fold("")(e => s": $e")
+          throw new AssertionError(s"Only ${acked.get} of 10 appends completed before the delete$why",
+            appending.value.flatMap(_.toOption).flatten.orNull)
       // The fences go first, so the log can commit nothing more; the rest of the delete runs after it failed
       _ <- IndexDeletion.run(client, testName, force = true, opts, until = IndexDeletion.Phase.Fences)
-      failure <- appending
+      appended <- appending
+      failure = appended.getOrElse(throw new AssertionError(
+        s"The log kept appending for 60 s after the delete freed the fences (${acked.get} appends)"))
       next <- log.append(Array[Byte](1)).failed
       segments <- new impl.LogStore(index, "ops", opts)(using executionContext).segments(0, Long.MaxValue, client)
       logNodes <- nodes(index.tree(Keys.RootLogs))

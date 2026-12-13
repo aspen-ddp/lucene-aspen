@@ -213,8 +213,9 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
 
   /** Starts the history `historyId` if the log holds another: the state becomes `LogState(historyId, LogPosition(n,
     * 0))`, where `n` is after every segment the log holds and not before its start, so segment numbers, and the
-    * positions of durable records, are never reused across histories (zero for a log that never had a segment). Returns the state as left and its revision. The old
-    * history's segments, now below `start`, are freed by `freeBelow`
+    * positions of durable records, are never reused across histories (zero for a log that never had a segment).
+    * Returns the state as left and its revision. The old history's segments, now below `start`, are freed by
+    * `freeBelow`
     */
   def resetHistory(fence: FenceHolder, historyId: String): Future[(LogState, ObjectRevision)] =
     rewriteState(fence): state =>
