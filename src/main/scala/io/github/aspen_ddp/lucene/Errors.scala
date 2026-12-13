@@ -18,3 +18,6 @@ class LeaseLost(msg: String) extends IOException(msg)
 
 class MirrorInUse(val path: String)
   extends IOException(s"Mirror directory $path is in use by another AspenDirectory")
+
+class DiskCacheInUse(val path: String)
+  extends IOException(s"Disk cache directory $path is in use by another BlockCache")

@@ -8,6 +8,10 @@ import scala.util.Try
 final case class MirrorOptions(path: os.Path, downloadParallelism: Int = 4):
   require(downloadParallelism > 0, s"downloadParallelism ($downloadParallelism) must be positive")
 
+/** An on-disk tier of a `BlockCache`: the directory it lives in and the most bytes of block files it keeps there */
+final case class DiskCacheOptions(path: os.Path, maxBytes: Long):
+  require(maxBytes > 0, s"maxBytes ($maxBytes) must be positive")
+
 /** Warming of the files a new reader's segments use (see `Prewarm`): at most `maxBytes` of them per warm, within
   * `timeout`, of the `extensions` in priority order. Either limit at zero disables warming
   */
