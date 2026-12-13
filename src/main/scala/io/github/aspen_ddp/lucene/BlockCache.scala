@@ -24,7 +24,7 @@ final case class BlockKey(fileId: UUID, chunk: Int, offset: Int, length: Int)
   *
   * Blocks are kept off-heap, in slots of `slotSize` bytes (a power of two) of a `SlotMemory`: the off-heap bytes
   * allocated never exceed `maxBytes` rounded down to whole slots (the capacity). A block of `n` bytes takes
-  * `ceil(n / slotSize)` slots, weighed as their bytes. A block is returned as a `CachedBlock`: an `OffHeapBlock` whose
+  * `ceil(n / slotSize)` slots, weighed as their bytes; a reserve of 1/32 of the slots is kept free. A block is returned as a `CachedBlock`: an `OffHeapBlock` whose
   * slots are freed, and reused, once it is evicted (readers check `valid` after reading), or, when no slots could be
   * had, a `HeapBlock` served to the callers waiting on it and not kept. A capacity of zero caches nothing.
   *
@@ -39,14 +39,23 @@ final class BlockCache(maxBytes: Long, disk: Option[DiskCacheOptions] = None,
                        slotSize: Int = BlockCache.DefaultSlotSize):
   private val memory = SlotMemory(maxBytes, slotSize)
 
+  /** Caffeine's maximum: the capacity less a reserve of 1/32 of the slots (none in a cache under 32 slots). Caffeine
+    * weighs a block only once filled, and evicts only above its maximum, so the reserve is what leaves free slots for
+    * the next fills
+    */
+  private val maxWeight: Long =
+    val totalSlots = memory.capacity / slotSize
+    (totalSlots - totalSlots / 32) * slotSize
+
   /** Loads complete with their outcome rather than failing, so Caffeine does not log failures the caller handles.
     * Caffeine weighs a value, and passes it to the eviction listener, only once its future has completed. Maintenance,
-    * so eviction, runs on the calling thread, so freed slots follow the writes that cause them. Only evictions free
-    * slots: the entries removed explicitly (failures and `HeapBlock`s) hold none
+    * so eviction, runs on the calling thread, so freed slots follow the writes that cause them. Evictions free slots
+    * through the listener; `takeRoom`'s explicit removals free their own; the other entries removed explicitly
+    * (failures and `HeapBlock`s) hold none
     */
   private val cache: caffeine.AsyncCache[BlockKey, Try[CachedBlock]] =
     Scaffeine()
-      .maximumWeight(memory.capacity)
+      .maximumWeight(maxWeight)
       .weigher[BlockKey, Try[CachedBlock]]((_, v) => v match
         case Success(o: OffHeapBlock) => memory.slotsFor(o.length) * slotSize
         case _ => 0)
@@ -57,9 +66,6 @@ final class BlockCache(maxBytes: Long, disk: Option[DiskCacheOptions] = None,
       .buildAsync[BlockKey, Try[CachedBlock]]().underlying
 
   private lazy val eviction = cache.synchronous().policy().eviction().get()
-
-  /** Serializes the changes `makeRoom` and `evictAll` make to Caffeine's maximum */
-  private val roomLock = new Object
 
   private val hits = new AtomicLong
   private val misses = new AtomicLong
@@ -119,34 +125,43 @@ final class BlockCache(maxBytes: Long, disk: Option[DiskCacheOptions] = None,
     misses.incrementAndGet()
     fetch(key, load).map(HeapBlock(_))
 
-  /** The bytes in slots; else, outside `get`'s mapping function, in slots freed by `makeRoom`; else on the heap */
+  /** The bytes in slots; else, outside `get`'s mapping function, in slots freed by `takeRoom`; else on the heap */
   private def fill(data: Array[Byte]): CachedBlock =
     memory.fill(data)
       .orElse:
-        val need = memory.slotsFor(data.length)
-        if BlockCache.inMapping.get || need.toLong * slotSize > memory.capacity then
+        if BlockCache.inMapping.get || memory.slotsFor(data.length).toLong * slotSize > memory.capacity then
           None
         else
-          makeRoom(need)
-          memory.fill(data)
+          takeRoom(data)
       .getOrElse(HeapBlock(data))
 
-  /** Evicts at least `need` slots' worth of blocks. Caffeine evicts only above its maximum, and a cache at its maximum
-    * has no free slot for the next block (weighed only once filled), so the maximum is lowered by `need` slots for one
-    * maintenance, then restored. Never inside a Caffeine `compute`
+  /** Normally the reserve leaves free slots; when concurrent fills, or blocks filled but not yet weighed, have taken
+    * them, the coldest blocks are removed, and their slots freed, one at a time until `data` fits or no block is left
+    * to remove. Each removal is of exactly the entry seen, so a block replaced meanwhile is left alone. Never inside a
+    * Caffeine `compute`: the removals update the map
     */
-  private def makeRoom(need: Int): Unit = roomLock.synchronized {
-    val weighed = eviction.weightedSize().orElse(0L)
-    eviction.setMaximum(math.max(0L, weighed - need.toLong * slotSize))
-    eviction.setMaximum(memory.capacity)
-  }
+  private def takeRoom(data: Array[Byte]): Option[OffHeapBlock] =
+    var filled: Option[OffHeapBlock] = None
+    var progress = true
+    while filled.isEmpty && progress do
+      progress = false
+      val it = eviction.coldest(BlockCache.ColdestBatch).entrySet().iterator()
+      while filled.isEmpty && it.hasNext do
+        val e = it.next()
+        e.getValue match
+          case v @ Success(o: OffHeapBlock) =>
+            val cf = cache.asMap().get(e.getKey)
+            if cf != null && cf.isDone && (cf.getNow(null) eq v) && cache.asMap().remove(e.getKey, cf) then
+              memory.free(o)
+              progress = true
+              filled = memory.fill(data)
+          case _ => ()
+    filled
 
   /** Evicts every block kept (tests): their slots are freed, as on any eviction */
-  private[lucene] def evictAll(): Unit = roomLock.synchronized {
+  private[lucene] def evictAll(): Unit =
     eviction.setMaximum(0)
-    cache.synchronous().cleanUp()
-    eviction.setMaximum(memory.capacity)
-  }
+    eviction.setMaximum(maxWeight)
 
   /** The capacity, the bytes of slabs allocated, and the bytes of slots holding blocks */
   def memoryStats: (capacity: Long, allocated: Long, used: Long) = memory.stats
@@ -174,6 +189,9 @@ final class BlockCache(maxBytes: Long, disk: Option[DiskCacheOptions] = None,
 object BlockCache:
   val DefaultMaxBytes: Long = 256L * 1024 * 1024
   val DefaultSlotSize: Int = 16 * 1024
+
+  /** The coldest blocks `takeRoom` looks at per pass */
+  private val ColdestBatch = 16
 
   /** True on a thread running any cache's `get` mapping function, inside Caffeine's `compute`, where nothing may evict */
   private val inMapping: ThreadLocal[Boolean] = ThreadLocal.withInitial(() => false)

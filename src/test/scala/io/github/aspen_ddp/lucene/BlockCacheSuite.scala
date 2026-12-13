@@ -52,6 +52,20 @@ class BlockCacheSuite extends AnyFunSuite with Matchers with Eventually:
       c.memoryStats.allocated should be <= 640L
       c.memoryStats.capacity shouldBe 640L
 
+  test("with loads completing after get returns, a small cache keeps every new block off-heap, within its bound"):
+    val c = BlockCache(10 * 64 + 30, slotSize = 64)
+    for i <- 0 until 200 do
+      val k = blockKey(i)
+      val p = Promise[Array[Byte]]()
+      val f = c.get(k, p.future)
+      p.success(bytes(k))
+      val b = await(f)
+      if i >= 1 then
+        b shouldBe an[OffHeapBlock]
+      bytesOf(b).toSeq shouldBe bytes(k).toSeq
+      c.memoryStats.allocated should be <= c.memoryStats.capacity
+    c.memoryStats.capacity shouldBe 640L
+
   test("eviction frees slots and invalidates handles to them"):
     val c = BlockCache(1L << 20, slotSize = 64)
     val loads = new AtomicInteger
@@ -83,7 +97,10 @@ class BlockCacheSuite extends AnyFunSuite with Matchers with Eventually:
     await(c.get(k1, Future.successful(bytes(k1)))) shouldBe an[OffHeapBlock]
     await(c.get(k2, Future.successful(bytes(k2)))) shouldBe an[OffHeapBlock]
     // Already complete: the fill runs inside Caffeine's compute, where it must not evict
-    bytesOf(await(c.get(k3, Future.successful(bytes(k3))))).toSeq shouldBe bytes(k3).toSeq
+    val b3 = await(c.get(k3, Future.successful(bytes(k3))))
+    b3 shouldBe a[HeapBlock]
+    bytesOf(b3).toSeq shouldBe bytes(k3).toSeq
+    (c.contains(k1) && c.contains(k2)) shouldBe true
     // Completed after `get` returns, so the fill runs on this thread outside the mapping function, and may evict
     val p = Promise[Array[Byte]]()
     val f4 = c.get(k4, p.future)
