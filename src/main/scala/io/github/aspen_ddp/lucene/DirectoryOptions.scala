@@ -8,6 +8,20 @@ import scala.util.Try
 final case class MirrorOptions(path: os.Path, downloadParallelism: Int = 4):
   require(downloadParallelism > 0, s"downloadParallelism ($downloadParallelism) must be positive")
 
+/** Warming of the files a new reader's segments use (see `Prewarm`): at most `maxBytes` of them per warm, within
+  * `timeout`, of the `extensions` in priority order. Either limit at zero disables warming
+  */
+final case class PrewarmOptions(maxBytes: Long = 64L * 1024 * 1024,
+                                timeout: FiniteDuration = 5.seconds,
+                                extensions: Vector[String] = Vector("tip", "kdi", "nvd", "liv", "tim")):
+  require(maxBytes >= 0, s"maxBytes ($maxBytes) must not be negative")
+  require(timeout >= Duration.Zero, s"timeout ($timeout) must not be negative")
+  extensions.foreach: e =>
+    require(e.nonEmpty && !e.contains('.') && e == e.toLowerCase,
+      s"extension '$e' must be non-empty, lower-case and without a dot")
+
+  def enabled: Boolean = maxBytes > 0 && timeout > Duration.Zero
+
 /** Tuning of an `AspenDirectory`. The defaults are the design's: see `docs/Design.md` */
 final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds,
                                   leaseExpiry: FiniteDuration = 30.seconds,
@@ -20,7 +34,8 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
                                   blockCache: BlockCache = BlockCache.shared,
                                   ioTimeout: FiniteDuration = 60.seconds,
                                   holder: String = DirectoryOptions.localHostName,
-                                  mirror: Option[MirrorOptions] = None):
+                                  mirror: Option[MirrorOptions] = None,
+                                  prewarm: PrewarmOptions = PrewarmOptions()):
   // Leases store their expiry in whole milliseconds, and the renewal is scheduled in them
   require(leaseRenewInterval >= 1.milli, s"leaseRenewInterval ($leaseRenewInterval) must be at least 1 millisecond")
   require(leaseRenewInterval < leaseExpiry,

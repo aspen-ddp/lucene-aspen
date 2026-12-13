@@ -19,7 +19,7 @@ import scala.jdk.CollectionConverters.*
   * so the manager holds each segment reader's files until that reader is closed. Holds live in memory only, and
   * `close` does nothing
   */
-final class CheckpointView(directory: AspenDirectory, val epoch: Long) extends Directory:
+final class CheckpointView(private[lucene] val directory: AspenDirectory, val epoch: Long) extends Directory:
 
   private val files = new ConcurrentHashMap[String, FileEntry]()
   /** How many holds each name in `files` has. Guarded by `this` */
