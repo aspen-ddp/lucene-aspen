@@ -3,8 +3,3 @@ lucene-aspen: planned work, in priority order
 lucene-aspen is a library and stays agnostic of the projects that use it. Work a user project needs from it is
 tracked in that project and done here when it is needed, as a general library feature, then published locally
 (sbt publishLocal). This file lists the library's own planned work.
-
-1. Off-heap block cache
-   Gap: the block cache holds on-heap byte arrays, so a large cache burdens the JVM heap and GC.
-   Recommended fix: store blocks in off-heap memory (MemorySegment arenas), with inputs reading from them directly,
-   keeping Scaffeine for the index and eviction.

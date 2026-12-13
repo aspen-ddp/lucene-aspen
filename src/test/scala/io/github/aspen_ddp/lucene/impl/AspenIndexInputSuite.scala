@@ -685,8 +685,9 @@ class AspenIndexInputSuite extends LuceneAspenSuite with Eventually:
         g.close()
     yield ()
 
-  /** After the held block of `in` was evicted and its slots refilled: reads at 1, 126 and 250 (each straddling two slots of one block),
-    * 130, 508 and 600 */
+  /** After the held block of `in` was evicted and its slots refilled: reads at 1, 126 and 250 (each straddling two
+    * slots of one block), 130, 508 and 600
+    */
   private def readsAfterReuse(in: AspenIndexInput, bytes: Array[Byte]) =
     val one = in.readByte()
     val int = in.readInt(130)

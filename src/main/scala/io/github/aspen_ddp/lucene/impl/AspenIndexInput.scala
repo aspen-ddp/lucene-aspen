@@ -138,7 +138,8 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
       done = read((abs - blockStart).toInt)
 
   /** Makes the block holding file position `abs` the current one, through the cache for the first
-    * `AspenIndexInput.CachedAttempts` attempts and uncached after, then, on a read's first attempt, starts the read-ahead if enabled
+    * `AspenIndexInput.CachedAttempts` attempts and uncached after, then, on a read's first attempt, starts the
+    * read-ahead if enabled
     */
   private def load(abs: Long, attempt: Int): Unit =
     ensureOpen()

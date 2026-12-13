@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, FileTable, LeaseManager, AspenIndexOutput}
+import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, AspenIndexOutput, FileTable, LeaseManager}
 import org.apache.lucene.store.IOContext
 
 import java.nio.ByteBuffer
@@ -63,33 +63,33 @@ class OffHeapStressSuite extends LuceneAspenSuite:
         val done = new CountDownLatch(16)
         val threads = (0 until 16).map: tid =>
           val th = new Thread(new Runnable:
-           def run(): Unit =
-            try
-              val rnd = new Random(1000 + tid)
-              val ins = masters.map(_.clone())
-              for _ <- 0 until 2000 do
-                val f = rnd.nextInt(files.length)
-                val (_, bytes) = files(f)
-                val in = ins(f)
-                rnd.nextInt(3) match
-                  case 0 =>
-                    val p = rnd.nextInt(bytes.length)
-                    in.seek(p)
-                    if in.readByte() != bytes(p) then mismatches.incrementAndGet()
-                  case 1 =>
-                    val p = rnd.nextInt(bytes.length - 3)
-                    val expected = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt(p)
-                    if in.readInt(p.toLong) != expected then mismatches.incrementAndGet()
-                  case _ =>
-                    val p = rnd.nextInt(bytes.length)
-                    val n = rnd.nextInt(math.min(3000, bytes.length - p) + 1)
-                    val buf = new Array[Byte](n)
-                    in.seek(p)
-                    in.readBytes(buf, 0, n)
-                    if !java.util.Arrays.equals(buf, java.util.Arrays.copyOfRange(bytes, p, p + n)) then
-                      mismatches.incrementAndGet()
-            catch case e: Throwable => errors.add(e)
-            finally done.countDown()
+            def run(): Unit =
+              try
+                val rnd = new Random(1000 + tid)
+                val ins = masters.map(_.clone())
+                for _ <- 0 until 2000 do
+                  val f = rnd.nextInt(files.length)
+                  val (_, bytes) = files(f)
+                  val in = ins(f)
+                  rnd.nextInt(3) match
+                    case 0 =>
+                      val p = rnd.nextInt(bytes.length)
+                      in.seek(p)
+                      if in.readByte() != bytes(p) then mismatches.incrementAndGet()
+                    case 1 =>
+                      val p = rnd.nextInt(bytes.length - 3)
+                      val expected = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).getInt(p)
+                      if in.readInt(p.toLong) != expected then mismatches.incrementAndGet()
+                    case _ =>
+                      val p = rnd.nextInt(bytes.length)
+                      val n = rnd.nextInt(math.min(3000, bytes.length - p) + 1)
+                      val buf = new Array[Byte](n)
+                      in.seek(p)
+                      in.readBytes(buf, 0, n)
+                      if !java.util.Arrays.equals(buf, java.util.Arrays.copyOfRange(bytes, p, p + n)) then
+                        mismatches.incrementAndGet()
+              catch case e: Throwable => errors.add(e)
+              finally done.countDown()
           )
           th.start()
           th

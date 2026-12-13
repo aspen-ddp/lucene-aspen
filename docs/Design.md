@@ -5,9 +5,10 @@ deletions work, the trade-offs behind those choices, the workloads it suits, and
 date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs/` record how each part was decided;
 where they and this document differ, this document and the code are current.
 
-**Status:** implemented, both reader modes (remote and local mirror), an optional on-disk tier of remote mode's block
-cache, near-real-time visibility in both modes, and a durable operation log (`AspenLog`). `AspenDirectory` passes
-Lucene's `BaseDirectoryTestCase` in both modes and with the disk tier (Operational requirements).
+**Status:** implemented, both reader modes (remote and local mirror), remote mode's off-heap block cache and its
+optional on-disk tier, near-real-time visibility in both modes, and a durable operation log (`AspenLog`).
+`AspenDirectory` passes Lucene's `BaseDirectoryTestCase` in both modes and with the disk tier (Operational
+requirements).
 
 ## What it is
 
@@ -261,11 +262,50 @@ and the position after the last durable record, and `trimBefore(position)` frees
   `readRanges`. A block shorter than the entry says is an `IOException`.
 - **Block cache:** `BlockCache.shared`, one per JVM (256 MiB, `BlockCache.DefaultMaxBytes`), unless
   `DirectoryOptions.blockCache` names another. A Caffeine async cache keyed by (file id, chunk, offset in the chunk,
-  length), weighted by block bytes. A key names exact bytes, so directories with different block sizes can share the
-  cache, and the short last block an input of a `Writing` file read is never given to an input opened after the file
+  length), weighted by the bytes of the slots a block takes (below); the cached bytes are off-heap. A key names exact bytes, so directories with different block sizes can share
+  the cache, and the short last block an input of a `Writing` file read is never given to an input opened after the file
   grew. Concurrent misses of a block share one Aspen read; a failed load is removed before any caller sees the failure,
   so the next read retries. Written bytes never change and file ids are never reused, so blocks are never invalidated,
   only evicted.
+- **Off-heap memory (implemented: `SlotMemory`, `CachedBlock`).** The cached bytes live outside the heap, in
+  `java.lang.foreign` memory, so a large cache adds nothing for the GC to scan or copy.
+  - *Slots and slabs.* The memory is a pool of slots of `slotSize` bytes (`BlockCache`'s third constructor parameter,
+    a power of two, default `BlockCache.DefaultSlotSize` 16 KiB). The capacity is `maxBytes` rounded down to whole
+    slots; the off-heap bytes allocated never exceed it, at any moment, regardless of GC timing. Memory is allocated
+    on demand in slabs of 4 MiB (fewer when the capacity is smaller), only when no slot is free, and never released
+    while the cache lives, so a large cache that is barely used holds little, and slots are reused rather than
+    unmapped. A block of `n` bytes takes `ceil(n / slotSize)` slots, not necessarily contiguous, so a 64 KiB block
+    takes four 16 KiB slots and a short last block wastes the rest of its last slot. A capacity of zero caches
+    nothing: blocks are served as they are loaded. `maxBytes` of more than `Int.MaxValue` slots is refused at
+    construction: use a larger `slotSize`.
+  - *Generations.* Every slot has a generation, advanced when its block is freed. A block read from the cache is a
+    `CachedBlock` that is read without a lock, so its slots may be freed and refilled meanwhile; every read from one is
+    followed by a `valid` check of the slots covering the bytes read (generations unchanged since the fill), and
+    what was read is discarded when it fails. Eviction is therefore never blocked by readers.
+  - *Stale reads.* An input that finds its block stale loads it again through the cache, and repeats the read. A
+    block found stale 3 times within one read is loaded uncached for that read (a `HeapBlock`, which is never
+    stale), so a read completes however busy the cache. This is counted per block, so a read of several blocks
+    reloads only those that went stale. Read-ahead starts only on a read's first attempt.
+  - *Eviction and free slots.* Caffeine's maximum weight is `(totalSlots - totalSlots / 32) * slotSize`: a reserve of
+    1/32 of the slots (none in a cache of under 32 slots), because Caffeine evicts only when its weight is strictly
+    above the maximum, and weighs a block only once its load has completed, so without a reserve a full cache would
+    never free a slot. An eviction listener frees the slots of an evicted block, and Caffeine's maintenance runs on
+    the thread that writes (no background thread), so freed slots follow the writes that cause them.
+  - *Full cache.* A fill takes free slots, growing by a slab when there are none and the capacity allows. When it
+    still finds none and it is outside `get`'s mapping function (where Caffeine is mid-`compute` and nothing may be
+    removed), it removes the coldest entries (`policy().eviction().coldest`) and frees their slots itself, one at a
+    time, until the block fits or none is left. Otherwise, and for a block larger than the capacity, the block is
+    served as a `HeapBlock` to the callers waiting on it and not kept (removed before any caller sees it, so the next
+    read loads it again). The coldest-entry fallback takes Caffeine's eviction lock; in a cache of under 32 slots,
+    which has no reserve, it runs on every miss. Fills, and so this fallback, run on the thread that completes the
+    load: an Aspen callback thread, or a disk tier io thread.
+  - *Allocation failure.* A slab that cannot be allocated (`OutOfMemoryError`, normally the direct-memory limit,
+    Operational requirements) counts as no room: fills use the slots there are or fall back to `HeapBlock`, and
+    growth is not tried again for 60 seconds. A warning is logged, at most once per 60 seconds.
+  - *Statistics.* `BlockCache.memoryStats` is `(capacity, allocated, used)`: the capacity, the bytes of slabs
+    allocated, and the bytes of slots holding blocks. `stats` and `diskStats` are unchanged.
+  - *On the heap.* Caffeine's entries and the handles of cached blocks (small, per block), the disk tier's write queue
+    (as before), and the transient arrays Aspen returns for a load, which are copied into slots and dropped.
 - An input holds the bytes of its current block, so `readByte` and short reads copy from it without a cache lookup.
   A read of more than a block reads all its blocks at once through the cache, and copies them into the caller's buffer
   only once all have loaded, on the caller's thread, so a read that failed or timed out never writes into it later.
@@ -339,10 +379,10 @@ and the position after the last durable record, and `trimBefore(position)` frees
     is done the index alone decides.
   - *Threads.* Daemon threads named `lucene-aspen-disk-cache-N`: an io pool of 4 (disk reads, the scan, deletes and the
     index's maintenance) and a write pool of 2 whose queue holds 1024 writes and drops new ones when full (the tier is
-    best effort). Each queued write holds its block's array, so the queue may keep up to 1024 blocks on the heap
-    beyond the memory tier's bound (64 MiB at 64 KiB blocks). After open, disk work never runs on the caller's thread
-    or on Aspen's callback threads; open itself (creating the directory, taking the lock, the manifest, creating
-    `blocks/`) runs on the thread constructing the `BlockCache`. A disk read always completes: one that throws, even
+    best effort). Each queued write holds its block's array, so the queue may keep up to 1024 blocks on the heap,
+    which the memory tier's off-heap bound does not cover (64 MiB at 64 KiB blocks). After open, disk work never runs
+    on the caller's thread or on Aspen's callback threads; open itself (creating the directory, taking the lock, the
+    manifest, creating `blocks/`) runs on the thread constructing the `BlockCache`. A disk read always completes: one that throws, even
     fatally, is a disk miss (a fatal error is rethrown on the io thread afterwards), so a lookup never hangs on it.
   - *Close.* `BlockCache.close()` stops the tier's work (pools shut down without waiting) and releases the lock and the
     registry entry. The cache keeps working memory-only: lookups skip the disk, writes offered later are dropped,
@@ -880,10 +920,18 @@ objects those name would not be freed.
   tier's files is refused, so a mistyped path never has its files deleted. Linux is the supported OS. Nothing removes
   a tier directory no longer used: the operator does, while no process has it open. The tier is a cache: its
   directory may be deleted whenever no process uses it, and is rebuilt from Aspen as blocks are read.
-- **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`); pass another
+- **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`), off-heap; pass another
   `BlockCache` in `DirectoryOptions.blockCache` to change it. Warming fills up to `prewarm.maxBytes` (64 MiB) of the
   block cache per warm (concurrent warms add up), evicting older blocks; lower it, or set it to zero, for a small
   cache. Each output buffers `writeBufferSize` (1 MiB).
+- **Direct memory.** Off-heap allocation through `java.lang.foreign` counts against `-XX:MaxDirectMemorySize` (verified
+  on JDK 25), which defaults to the maximum heap size. It must cover the sum of every `BlockCache`'s `maxBytes` (rounded
+  down to whole slots) plus the application's other direct allocations (NIO buffers, Netty and the like); when it does
+  not, a slab fails with `OutOfMemoryError`, the cache stops growing for a minute and serves what does not fit as
+  heap blocks, so set it explicitly for a large cache. Size a container for the heap, plus the caches' `maxBytes`, plus
+  the JVM's own overheads (metaspace, thread stacks, code cache, GC structures, typically a few hundred MiB to 1 GiB or
+  more) and other native memory. The off-heap memory is allocated only as the cache fills, so a container's use grows
+  toward that sum over time, and a cache never gives memory back while it lives.
 - **Crash-only.** Nothing depends on `close`: leases and locks of crashed instances expire, half-written files are
   deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, an interrupted `AspenIndex.delete`
   resumes when called again, a mirror's half-written local files are deleted at its next `open`, and segments a crash
@@ -935,7 +983,6 @@ objects those name would not be freed.
 
 ## Open work
 
-- Off-heap block cache.
 - Possible later, not planned: a hybrid mirror mode, a size-limited mirror that keeps its highest-priority files local
   and reads the rest remotely through the disk tier. The disk tier was chosen over it for simplicity of implementation
   and the most benefit for the work; it does not preclude it, should the need arise.

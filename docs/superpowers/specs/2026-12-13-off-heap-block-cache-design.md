@@ -1,6 +1,6 @@
 # Off-heap block cache: design
 
-Item 1 of `Todo.txt`. Status: designed, not yet built.
+Item 1 of `Todo.txt`. Status: implemented.
 
 ## Intent
 
@@ -184,3 +184,14 @@ block's array, and the GC keeps it alive after eviction.
 - Exact data structures (free list, generation array), slab size tuning, names.
 - How stale retries are threaded through `AspenIndexInput` and `ChunkReader.copy`.
 - Whether `slotSize` is also exposed through `DirectoryOptions` (it is a property of the cache, so likely not).
+
+## Changes during implementation
+
+- **Full cache: reserve and coldest removal, not `cleanUp()` and retry.** Caffeine evicts only when its weight is
+  strictly above its maximum, so a cache at its maximum would never free a slot however often `cleanUp()` ran. Caffeine's
+  maximum is instead `(totalSlots - totalSlots / 32) * slotSize`, a reserve of 1/32 of the slots (none under 32 slots),
+  so its own eviction normally leaves free slots. A fill outside `get`'s mapping function that still finds none removes
+  the coldest entries (`policy().eviction().coldest`) one at a time and frees their slots itself; if that fails too, the
+  block is served as a `HeapBlock`. Inside the mapping function nothing is removed (Caffeine's `compute` is running).
+- **Stale handling is per block within a read:** after 3 stale cached attempts a block is loaded uncached, and
+  read-ahead starts only on a read's first attempt.

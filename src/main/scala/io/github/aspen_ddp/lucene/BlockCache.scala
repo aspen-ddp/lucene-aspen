@@ -24,9 +24,10 @@ final case class BlockKey(fileId: UUID, chunk: Int, offset: Int, length: Int)
   *
   * Blocks are kept off-heap, in slots of `slotSize` bytes (a power of two) of a `SlotMemory`: the off-heap bytes
   * allocated never exceed `maxBytes` rounded down to whole slots (the capacity). A block of `n` bytes takes
-  * `ceil(n / slotSize)` slots, weighed as their bytes; a reserve of 1/32 of the slots is kept free. A block is returned as a `CachedBlock`: an `OffHeapBlock` whose
-  * slots are freed, and reused, once it is evicted (readers check `valid` after reading), or, when no slots could be
-  * had, a `HeapBlock` served to the callers waiting on it and not kept. A capacity of zero caches nothing.
+  * `ceil(n / slotSize)` slots, weighed as their bytes; a reserve of 1/32 of the slots is kept free. A block is
+  * returned as a `CachedBlock`: an `OffHeapBlock` whose slots are freed, and reused, once it is evicted (readers check
+  * `valid` after reading), or, when no slots could be had, a `HeapBlock` served to the callers waiting on it and not
+  * kept. A capacity of zero caches nothing.
   *
   * With `disk` set, blocks are also kept on local disk below the memory tier, bounded by `disk.maxBytes`: a block
   * missing from memory is read from disk, and only on a disk miss loaded by `load`; a block loaded is offered to disk in
