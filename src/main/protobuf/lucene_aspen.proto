@@ -3,7 +3,7 @@ syntax = "proto3";
 package io.github.aspen_ddp.lucene.codec;
 
 // Aspen values (allocator ids, object pointers) are bytes in the encodings Aspen defines.
-// Every record, the index state included, carries format_version = 1.
+// Every record, the index state included, carries format_version = 1, except LogSegmentHeaderRecord (2).
 
 message IndexConfigRecord {
   uint32 format_version = 1;
@@ -95,11 +95,15 @@ message LogStateRecord {
   uint32 start_offset = 4;        // ... and offset from the segment object's first byte
 }
 
-// The first bytes of every log segment object
+// The first bytes of every log segment object. Version 2 adds first_frame; a version-1 header has none
 message LogSegmentHeaderRecord {
-  uint32 format_version = 1;
+  uint32 format_version = 1;      // 2
   string history_id = 2;
   uint64 segment = 3;
+  // The offset of the first frame that starts in the segment, 0 if none does (a record continues to the segment's end,
+  // or fewer than 8 bytes are left after it). Fixed-width and always present, so the header's length does not depend
+  // on the value, which depends on that length
+  optional fixed32 first_frame = 4;
 }
 
 // The manifest file of a disk-tier block cache directory

@@ -186,3 +186,82 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
 
   test("decoding an empty log yields nothing"):
     LogFrames.decode(LogPosition.Zero, history, Iterator.empty).toSeq shouldBe empty
+
+  /** The first frame each segment's header records: `None` for none, as `first_frame` 0 means */
+  private def firstFrames(log: MemLog): Map[Long, Option[Int]] =
+    log.segs.toMap.map((n, b) => n -> LogFrames.readHeader(n, b)._1.firstFrame.get).map((n, f) => n -> Option.when(f != 0)(f))
+
+  test("each segment header records the first frame starting in it, across many random layouts"):
+    val r = new Random(23)
+    val log = new MemLog(512)
+    var rest = Seq.fill(400)(bytes(r, r.nextInt(1500)))
+    while rest.nonEmpty do
+      val (batch, others) = rest.splitAt(1 + r.nextInt(10))
+      log.append(batch)
+      rest = others
+    val decoded = log.decoded().map(_._1)
+    firstFrames(log).foreach: (n, recorded) =>
+      decoded.find(_.segment == n) match
+        case Some(first) => recorded shouldBe Some(first.offset)
+        // The end's segment may record where the next frame will start, at its end
+        case None => recorded.foreach(f => (n, f) shouldBe (log.end.segment, log.end.offset))
+    firstFrames(log).values.count(_.isEmpty) should be > 10
+
+  test("first_frame: a continuation ending exactly at the segment's end leaves 0"):
+    val r = new Random(29)
+    val log = new MemLog(256)
+    val hdr0 = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    log.append(Seq(bytes(r, (256 - hdr0 - LogFrames.FrameHeaderBytes) + (256 - hdr1))))
+    log.end shouldBe LogPosition(1, 256)
+    firstFrames(log) shouldBe Map(0L -> Some(hdr0), 1L -> None)
+    // The next record starts the next segment, right after its header
+    val hdr2 = LogFrames.segmentHeader(LogSegmentHeader(history, 2)).length
+    log.append(Seq(bytes(r, 10))) shouldBe Seq(LogPosition(2, hdr2))
+    firstFrames(log)(2L) shouldBe Some(hdr2)
+
+  test("first_frame: fewer than 8 bytes left after a continuation leaves 0; 8 bytes record the next frame"):
+    val hdr0 = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    for room <- 0 to LogFrames.FrameHeaderBytes do
+      val r = new Random(room)
+      val log = new MemLog(256)
+      val continued = 256 - hdr1 - room
+      log.append(Seq(bytes(r, (256 - hdr0 - LogFrames.FrameHeaderBytes) + continued), bytes(r, 0)))
+      val expected = Option.when(room >= LogFrames.FrameHeaderBytes)(hdr1 + continued)
+      firstFrames(log)(1L) shouldBe expected
+      log.decoded().map(_._1).find(_.segment == 1).map(_.offset) shouldBe expected
+
+  test("first_frame: a continuation that leaves room records where the next batch's frame will start"):
+    val r = new Random(31)
+    val log = new MemLog(256)
+    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    log.append(Seq(bytes(r, 300)))
+    val recorded = firstFrames(log)(1L)
+    recorded shouldBe Some(log.end.offset)
+    log.append(Seq(bytes(r, 10))) shouldBe Seq(LogPosition(1, recorded.get))
+    recorded.get should be > hdr1
+
+  test("first_frame: a segment a batch starts for a frame records the offset right after its header"):
+    val r = new Random(37)
+    val log = new MemLog(256)
+    val hdr0 = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+    // The log's first segment
+    log.append(Seq(bytes(r, 10)))
+    firstFrames(log) shouldBe Map(0L -> Some(hdr0))
+    // A frame that does not fit the room left starts segment 1
+    log.append(Seq(bytes(r, 256 - log.end.offset - LogFrames.FrameHeaderBytes - 3)))
+    log.append(Seq(bytes(r, 10)))
+    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    firstFrames(log)(1L) shouldBe Some(hdr1)
+
+  test("a version-1 segment header records no first frame and still decodes"):
+    val r = new Random(41)
+    val log = new MemLog(256)
+    val record = bytes(r, 20)
+    log.append(Seq(record))
+    val (h, after) = LogFrames.readHeader(0, log.segs(0))
+    val v1 = LogFrames.segmentHeader(h.copy(firstFrame = None))
+    log.segs(0) = v1 ++ log.segs(0).drop(after)
+    LogFrames.readHeader(0, log.segs(0))._1.firstFrame shouldBe None
+    log.decoded().map(_._2.toSeq) shouldBe Seq(record.toSeq)

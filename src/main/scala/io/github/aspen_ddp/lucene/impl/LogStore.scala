@@ -110,6 +110,25 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
   def readSegment(segment: DataObjectPointer, reader: ObjectReader): Future[Array[Byte]] =
     reader.readRange(segment, 0, None).map(_.data.getByteArray)
 
+  /** A segment's header bytes alone, its length prefix included (as `LogFrames.readHeader` takes them): two range reads */
+  def readSegmentHeader(segment: DataObjectPointer, reader: ObjectReader): Future[Array[Byte]] =
+    reader.readRange(segment, 0, Some(4)).flatMap: prefix =>
+      val bytes = prefix.data.getByteArray
+      if bytes.length < 4 then Future.successful(bytes)
+      else
+        val length = java.nio.ByteBuffer.wrap(bytes, 0, 4).getInt
+        if length <= 0 then Future.successful(bytes)
+        else reader.readRange(segment, 0, Some(4 + length)).map(_.data.getByteArray)
+
+  /** The log's state as a settled read finds it, `None` if the index has no `logs` tree or the log no state key. Takes
+    * no fence and writes nothing, so it needs no `write.lock`
+    */
+  def readStateIfAny(): Future[Option[LogState]] =
+    val reader = settled()
+    reader.read(index.root).flatMap: root =>
+      if !root.contents.contains(Keys.RootLogs) then Future.successful(None)
+      else logs(reader).get(stateKey).map(_.map(vs => LogState.fromArray(vs.value.bytes)))
+
   /** Commits one batch laid out by `LogFrames.layout`: one transaction, guarded by `fence`, appending `layout.tail` at
     * `tail` (required exactly when the tail is not empty), allocating each new segment on the content allocator with
     * its bytes and inserting its segment key. A batch that appends nothing rewrites the state key with the bytes it

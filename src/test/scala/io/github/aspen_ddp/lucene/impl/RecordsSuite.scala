@@ -150,13 +150,19 @@ class RecordsSuite extends AnyFunSuite with Matchers:
   test("LogState and LogSegmentHeader round-trip"):
     val s = LogState("uuid-1", LogPosition(7, 4096))
     LogState.fromArray(s.toArray) shouldBe s
-    val h = LogSegmentHeader("uuid-1", 7)
+    val h = LogSegmentHeader("uuid-1", 7, Some(57))
     LogSegmentHeader.fromArray(h.toArray) shouldBe h
+    LogSegmentHeader.fromArray(h.copy(firstFrame = Some(0)).toArray) shouldBe h.copy(firstFrame = Some(0))
+
+  test("a version-1 LogSegmentHeader reads with its first frame unknown; first_frame does not change the length"):
+    LogSegmentHeader.fromArray(codec.LogSegmentHeaderRecord(1, "h", 3).toByteArray) shouldBe
+      LogSegmentHeader("h", 3, None)
+    LogSegmentHeader("h", 3, Some(0)).toArray.length shouldBe LogSegmentHeader("h", 3, Some(4000)).toArray.length
 
   test("log records of an unknown format version are refused"):
     val bad = codec.LogStateRecord(2, "h", 0, 0).toByteArray
     an[IOException] should be thrownBy LogState.fromArray(bad)
-    val badHeader = codec.LogSegmentHeaderRecord(2, "h", 0).toByteArray
+    val badHeader = codec.LogSegmentHeaderRecord(3, "h", 0).toByteArray
     an[IOException] should be thrownBy LogSegmentHeader.fromArray(badHeader)
 
   test("a log's state key sorts before its segment keys, segments sort by number, and the range holds only them"):

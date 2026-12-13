@@ -17,7 +17,8 @@ final case class Layout(positions: Seq[LogPosition], tail: Array[Byte],
                         newSegments: Seq[(Long, Array[Byte])], end: LogPosition)
 
 /** Pure layout and decoding of record frames: `length (u32) | crc32 of payload (u32) | payload`, big-endian. A payload
-  * that does not fit continues right after the next segment's header; a frame header is never split across segments
+  * that does not fit continues right after the next segment's header; a frame header is never split across segments.
+  * Each segment's header records the offset of the first frame that starts in it (`LogSegmentHeader.firstFrame`)
   */
 object LogFrames:
   val FrameHeaderBytes = 8
@@ -36,6 +37,22 @@ object LogFrames:
   def fitsSegment(historyId: String, segmentSize: Int): Boolean =
     segmentSize > segmentHeader(LogSegmentHeader(historyId, Long.MaxValue)).length + FrameHeaderBytes
 
+  /** The header at the start of segment `n`'s `bytes` (which may be only the header) and the offset just after it.
+    * `IOException` if the bytes are too short for it or it is unreadable; its history and number are not checked
+    */
+  def readHeader(n: Long, bytes: Array[Byte]): (LogSegmentHeader, Int) =
+    if bytes.length < 4 then
+      throw new IOException(s"log segment $n is shorter than its header length")
+    val hlen = ByteBuffer.wrap(bytes, 0, 4).getInt
+    if hlen < 0 || hlen > bytes.length - 4 then
+      throw new IOException(s"log segment $n has a truncated header")
+    val h =
+      try LogSegmentHeader.fromArray(java.util.Arrays.copyOfRange(bytes, 4, 4 + hlen))
+      catch
+        case e: IOException => throw e
+        case e: Exception => throw new IOException(s"log segment $n has an unreadable header", e)
+    (h, 4 + hlen)
+
   def layout(records: Seq[Array[Byte]], end: LogPosition, endIsInSegment: Boolean, segmentSize: Int,
              historyId: String): Layout =
     require(fitsSegment(historyId, segmentSize), s"segmentSize $segmentSize is too small")
@@ -47,8 +64,15 @@ object LogFrames:
     var out: ByteArrayOutputStream = tail
     var size = end.offset
 
-    def startSegment(n: Long): Unit =
-      val hdr = segmentHeader(LogSegmentHeader(historyId, n))
+    /** Starts segment `n`, `continuing` bytes of a record's payload still to write into it (0 when a frame starts it).
+      * The header's length does not depend on `firstFrame`'s value
+      */
+    def startSegment(n: Long, continuing: Int): Unit =
+      val headerBytes = segmentHeader(LogSegmentHeader(historyId, n)).length
+      val after = headerBytes.toLong + continuing
+      // No frame starts here if the continuation reaches the end, or leaves no room for a frame header
+      val firstFrame = if segmentSize - after < FrameHeaderBytes then 0 else after.toInt
+      val hdr = segmentHeader(LogSegmentHeader(historyId, n, Some(firstFrame)))
       val s = new ByteArrayOutputStream()
       s.write(hdr)
       created += ((n, s))
@@ -57,12 +81,12 @@ object LogFrames:
       size = hdr.length
 
     if !endIsInSegment then
-      startSegment(end.segment)
+      startSegment(end.segment, 0)
 
     val positions = Vector.newBuilder[LogPosition]
     for rec <- records do
       if segmentSize - size < FrameHeaderBytes then
-        startSegment(segNo + 1)
+        startSegment(segNo + 1, 0)
       positions += LogPosition(segNo, size)
       val fh = ByteBuffer.allocate(FrameHeaderBytes).putInt(rec.length).putInt(crcOf(rec, 0, rec.length)).array()
       out.write(fh)
@@ -70,7 +94,7 @@ object LogFrames:
       var done = 0
       while done < rec.length do
         if size == segmentSize then
-          startSegment(segNo + 1)
+          startSegment(segNo + 1, rec.length - done)
         val n = math.min(rec.length - done, segmentSize - size)
         out.write(rec, done, n)
         done += n
@@ -109,23 +133,14 @@ object LogFrames:
       val (n, bytes) = seg
       if cur != null && n != curNo + 1 then
         throw new IOException(s"log segments are not contiguous: $curNo then $n")
-      if bytes.length < 4 then
-        throw new IOException(s"log segment $n is shorter than its header length")
-      val hlen = ByteBuffer.wrap(bytes, 0, 4).getInt
-      if hlen < 0 || hlen > bytes.length - 4 then
-        throw new IOException(s"log segment $n has a truncated header")
-      val h =
-        try LogSegmentHeader.fromArray(java.util.Arrays.copyOfRange(bytes, 4, 4 + hlen))
-        catch
-          case e: IOException => throw e
-          case e: Exception => throw new IOException(s"log segment $n has an unreadable header", e)
+      val (h, after) = readHeader(n, bytes)
       if h.segment != n then
         throw new IOException(s"log segment $n holds the header of segment ${h.segment}")
       if h.historyId != historyId then
         throw new IOException(s"log segment $n is of history ${h.historyId}, not $historyId")
       curNo = n
       cur = bytes
-      4 + hlen
+      after
 
     def next(): Option[(LogPosition, Array[Byte])] =
       if !started then

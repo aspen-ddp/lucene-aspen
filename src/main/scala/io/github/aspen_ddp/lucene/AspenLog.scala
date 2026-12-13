@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.aspen.client.AppendPosition
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
-import io.github.aspen_ddp.lucene.impl.{Blocking, FenceHolder, Keys, LogFrames, LogSegment, LogStore}
+import io.github.aspen_ddp.lucene.impl.{Blocking, FenceHolder, Keys, LogFrames, LogStore, LogStream}
 import scribe.Logging
 
 import java.io.IOException
@@ -71,6 +71,7 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   private val index = directory.index
   private val ioTimeout = directory.options.ioTimeout
   private val store = new LogStore(index, name, directory.options)
+  private val reading = new LogStream(store, historyId, ioTimeout)
   private val segmentSize = index.config.chunkSize
   require(LogFrames.fitsSegment(historyId, segmentSize), s"History id of ${historyId.length} characters leaves no " +
     s"room for a record frame in a segment of the index's chunk size ($segmentSize bytes)")
@@ -363,7 +364,7 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
   def read(from: LogPosition): LogCursor =
     ensureBound()
     val (first, upTo) = lock.synchronized((Ordering[LogPosition].max(from, startPosition), durableEnd))
-    new SegmentCursor(first, upTo)
+    reading.cursor(first, upTo)
 
   /** The record at `position`. `IllegalArgumentException` if it is outside the log's live records */
   def readAt(position: LogPosition): Array[Byte] =
@@ -371,41 +372,7 @@ final class AspenLog(directory: AspenDirectory, val name: String, val historyId:
     val (first, upTo) = lock.synchronized((startPosition, durableEnd))
     require(Ordering[LogPosition].gteq(position, first) && Ordering[LogPosition].lt(position, upTo),
       s"Position $position is outside log $name's records [$first, $upTo)")
-    streamed(position, upTo).nextOption() match
-      case Some((_, record)) => record
-      case None => throw new IOException(s"Log $name has no complete record at $position")
-
-  /** The records from `from` up to `upTo`, reading each segment only when decoding reaches it: at most the segments one
-    * record spans are held at once
-    */
-  private def streamed(from: LogPosition, upTo: LogPosition): Iterator[(LogPosition, Array[Byte])] =
-    if Ordering[LogPosition].gteq(from, upTo) then Iterator.empty
-    else
-      val listed = Blocking.await(store.segments(from.segment, upTo.segment, store.settled()), ioTimeout * 2,
-        s"listing segments of log $name")
-      LogFrames.decode(from, historyId, listed.iterator.map(s => load(s, upTo)))
-
-  /** A segment's bytes, cut at `upTo` if it is the end's segment */
-  private def load(segment: LogSegment, upTo: LogPosition): (Long, Array[Byte]) =
-    val bytes = Blocking.await(store.readSegment(segment.pointer, store.settled()), ioTimeout * 2,
-      s"reading segment ${segment.number} of log $name")
-    val cut =
-      if segment.number == upTo.segment && bytes.length > upTo.offset then java.util.Arrays.copyOf(bytes, upTo.offset)
-      else bytes
-    (segment.number, cut)
-
-  /** Lists the segments on first use, then reads each one as decoding reaches it */
-  private final class SegmentCursor(from: LogPosition, upTo: LogPosition) extends LogCursor:
-    private lazy val records: Iterator[(LogPosition, Array[Byte])] = streamed(from, upTo)
-    private var closed = false
-
-    override def hasNext: Boolean = !closed && records.hasNext
-
-    override def next(): (LogPosition, Array[Byte]) =
-      if closed then throw new NoSuchElementException(s"Cursor over log $name is closed")
-      records.next()
-
-    override def close(): Unit = closed = true
+    reading.readAt(position, upTo)
 
   // --- trimming
 

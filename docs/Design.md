@@ -99,7 +99,14 @@ name is a key prefix, so it must be non-empty and hold no control character; the
 segment keys, and those sort by segment number. The state is a `LogStateRecord` (`format_version`, history id, `start`,
 the first live position). A *segment* is a DataObject on the content allocator, grown by appends as a chunk is, up to
 the index's chunk size. Its first bytes, written in the transaction that allocates it, are a header: a `u32` length,
-then a `LogSegmentHeaderRecord` (`format_version`, history id, the segment's own number). Records follow as frames,
+then a `LogSegmentHeaderRecord` (`format_version` 2, history id, the segment's own number, and `first_frame`, the
+offset of the first frame that starts in the segment). `first_frame` is 0 when no frame starts there: a record
+continues to the segment's end, or leaves fewer than 8 bytes after it. A segment begun for a frame records the offset
+just after its header; one begun mid-record, that offset plus the bytes of the record continuing into it, which is
+where the next frame starts even when it comes in a later batch. The batch that creates a segment knows this, so the
+header is written once, with the segment. It is a `fixed32`, always present, so the header's length does not depend
+on its value (which depends on that length). A version-1 header, without it, still decodes; nothing records its first
+frame. Records follow as frames,
 `length (u32) | CRC32 of the payload (u32) | payload`, big-endian, so a cursor walks a segment without an index. A
 record may span segments: a payload that does not fit continues right after the next segment's header, up to
 `LogOptions.maxRecordBytes` (Writing and committing). A frame's 8-byte header is never split: a segment with less room
@@ -155,7 +162,8 @@ again.
 - `rename` is one transaction, so a Lucene commit (`pending_segments_N` to `segments_N`) is one atomic Aspen
   transaction.
 
-**Durable operation log (implemented: `AspenLog`, `impl.LogStore`, `impl.LogFrames`).** Lucene has no translog: the
+**Durable operation log (implemented: `AspenLog`, `AspenLogReader`, `impl.LogStore`, `impl.LogFrames`,
+`impl.LogStream`).** Lucene has no translog: the
 documents a writer added since its last commit live in its memory and die with it. `AspenLog(directory, name, historyId,
 options)` is an append-only log of opaque byte records (stored as in Storage model, Logs) that an application, or an
 adapter mapping its own translog onto it, uses as one: it appends each operation and acknowledges it once the append is
@@ -213,9 +221,23 @@ and the position after the last durable record, and `trimBefore(position)` frees
   from its start on, then reads each segment whole with `readRange`, not through the block cache, only when decoding
   reaches it, so at most the segments one record spans are in memory. Decoding checks each segment's header (its own
   number, and the log's own history id) and each frame's CRC; a gap, a frame running past the last segment or a
-  mismatch is an `IOException`, never skipped. The log's writer is its only reader, so there are no reader
-  registrations: a cursor that reaches a segment trimmed meanwhile fails `IOException`, and the owner does not trim
-  what it is still reading.
+  mismatch is an `IOException`, never skipped. There are no reader registrations: a cursor that reaches a segment
+  trimmed meanwhile fails `IOException`, and the owner does not trim what it is still reading. `AspenLog` and
+  `AspenLogReader` share this code (`impl.LogStream`).
+- **Read-only view.** `AspenLogReader.open(directory, name)` reads a log without binding it, for a process that must
+  see a log before, or without, writing it (finding where replay starts before a writer opens, say). It needs no
+  `write.lock`, takes no fence and never writes, so it works on any directory, a writer's or a reader's (remote or
+  mirror mode). It is `None` if the index has no `logs` tree or the log no state key. Otherwise it is a snapshot as of
+  `open`: a settled read of the state key, then of the last segment from `start` on and its append position (as the
+  bind reads them, giving `end`), then of the state key again, starting over (within `ioTimeout`) if the state changed
+  meanwhile, so `historyId`, `start` and `end` are of one moment. It gives those three, `read(from)` and
+  `readAt(position)` up to that `end`, settled as `AspenLog`'s, so batches committed after `open` are not seen; and
+  `firstRecordIn(segment)`, the first record starting in a segment within [`start`, `end`), from the segment's header
+  alone (`first_frame`), so a log's tail is found by reading back from the last segment one header at a time rather
+  than decoding the log from `start`. `firstRecordIn` fails `IOException` on a version-1 header. Records are read only
+  when asked for, so a writer that trims or starts a new history after `open` may free segments the view covers: a
+  read reaching one fails `IOException`, and the history check of each segment header means it never returns another
+  history's records.
 - **Trimming.** `trimBefore(p)` fails `IllegalArgumentException` if `p` is after `end`. One fenced transaction moves
   `start` to `p`, never backwards (a `p` not after `start` writes nothing); then the segments wholly before `start` are
   freed, `reclaimBatch` per fenced transaction, each setting their refcounts to 0 (`deferAllocationRelease`) and
@@ -683,14 +705,14 @@ leaseExpiry)`. `start` inserts it and a daemon scheduler (one per manager) renew
 re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is *lost*
 when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock (a manager not yet started is not
 lost). `stop` stops the renewals and deletes the key once any renewal already begun has finished, best effort; a renewal
-begun after `stop` does nothing, so none re-inserts the key after the delete.
+begun after `stop` does nothing, so none re-inserts the key after the delete. A lease insert (at `start`, or a
+renewal's re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is `Deleting` or freed; otherwise it
+guards the `state` key at the revision it read (`Transaction.guardKeys`, a shared guard that folds into the root update
+the first insert into the empty `leases` tree makes). So no directory starts on an index being deleted (see "Closing and
+deleting an index").
 
 `AspenDirectory.stopLeaseRenewal()` is public, for tests and fault injection: the instance stops renewing its leases but
-removes nothing, so it behaves as a crashed process would once they expire. A lease insert (at `start`, or a renewal's
-re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is `Deleting` or freed; otherwise it guards the
-`state` key at the revision it read (`Transaction.guardKeys`, a shared guard that folds into the root update the first
-insert into the empty `leases` tree makes). So no directory starts on an index being deleted (see "Closing and deleting
-an index").
+removes nothing, so it behaves as a crashed process would once they expire.
 
 **Registrations.** A registration is the key `readerKey(instanceId, seq)` in the file's readers object. Sequence numbers
 are per instance, start at 0 and are never reused. Opens of one file in an instance share one key (a local count, with
@@ -1009,7 +1031,9 @@ objects those name would not be freed.
   remote reader with a 64 KiB memory tier and a disk tier, searching an index several times that size, restarted on
   the same disk path, which returns the same results with disk hits and fewer Aspen loads than before the restart.
   `AspenLogSuite` covers the log's rules one by one (group commit, fencing, unknown outcomes, trimming,
-  history resets, crashes between steps, the record size limit), and `IndexDeletionSuite` that a delete frees every
+  history resets, crashes between steps, the record size limit), `AspenLogReaderSuite` the read-only view (without
+  `write.lock`, in mirror mode, its snapshot, resets, trims and `firstRecordIn`), `impl.LogFramesSuite` the layout's
+  `first_frame` at each boundary, and `IndexDeletionSuite` that a delete frees every
   log segment and the `logs` tree, and that a forced delete under a live, appending log fences it and leaves nothing of
   it. `MirrorDirectorySuite` covers the mirror's rules one by one, `NrtPublisherSuite`, `NrtReaderManagerSuite` and
   `NrtMirrorSuite` the NRT publisher and the reader manager in remote and mirror mode, and `impl.NrtChoiceSuite` and

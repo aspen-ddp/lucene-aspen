@@ -179,12 +179,27 @@ object LogState:
     checkVersion(m.formatVersion, "LogStateRecord")
     LogState(m.historyId, LogPosition(m.startSegment, m.startOffset))
 
-/** The header at the start of every log segment object */
-final case class LogSegmentHeader(historyId: String, segment: Long):
-  def toArray: Array[Byte] = codec.LogSegmentHeaderRecord(FormatVersion, historyId, segment).toByteArray
+/** The header at the start of every log segment object.
+  *
+  * @param firstFrame the offset of the first frame that starts in the segment, `Some(0)` if none does; `None` for a
+  *                   version-1 header, which does not record it (written only as such, by tests)
+  */
+final case class LogSegmentHeader(historyId: String, segment: Long, firstFrame: Option[Int] = Some(0)):
+  def toArray: Array[Byte] = firstFrame match
+    case Some(f) =>
+      codec.LogSegmentHeaderRecord(LogSegmentHeader.FormatVersion, historyId, segment, Some(f)).toByteArray
+    case None => codec.LogSegmentHeaderRecord(1, historyId, segment, None).toByteArray
 
 object LogSegmentHeader:
+  /** Version 2 records `first_frame`; version 1 is still read */
+  val FormatVersion = 2
+
   def fromArray(arr: Array[Byte]): LogSegmentHeader =
     val m = codec.LogSegmentHeaderRecord.parseFrom(arr)
-    checkVersion(m.formatVersion, "LogSegmentHeaderRecord")
-    LogSegmentHeader(m.historyId, m.segment)
+    m.formatVersion match
+      case 1 => LogSegmentHeader(m.historyId, m.segment, None)
+      case FormatVersion =>
+        val f = m.firstFrame.getOrElse(throw new java.io.IOException("LogSegmentHeaderRecord has no first_frame"))
+        if f < 0 then throw new java.io.IOException(s"LogSegmentHeaderRecord has an impossible first_frame $f")
+        LogSegmentHeader(m.historyId, m.segment, Some(f))
+      case v => throw new java.io.IOException(s"Unsupported LogSegmentHeaderRecord format version $v")
