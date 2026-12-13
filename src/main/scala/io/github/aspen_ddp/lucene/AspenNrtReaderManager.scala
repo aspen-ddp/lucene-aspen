@@ -21,11 +21,12 @@ import scala.util.control.NonFatal
   * newest commit and its NRT checkpoint (published by an `AspenNrtPublisher`), so it sees uncommitted documents.
   *
   * A refresh reads the newest commit's generation and the checkpoint record, chooses with `NrtChoice`, and opens the
-  * winner reusing the current reader's unchanged segment readers. A checkpoint is opened through its writer epoch's
-  * `CheckpointView`, so its files are read by the entries the record names. A checkpoint one of whose files is gone is skipped for good
-  * and the refresh starts again, which then shows a newer checkpoint or the newest commit; a second gone file in one
-  * refresh keeps the current reader, and the next refresh retries. The constructor fails if nothing can be opened:
-  * `IndexNotFoundException` with neither a commit nor a usable checkpoint. Other failures propagate.
+  * winner reusing the current reader's unchanged segment readers, then warms its new segments (`Prewarm`) before showing
+  * it. A checkpoint is opened through its writer epoch's `CheckpointView`, so its files are read by the entries the
+  * record names. A checkpoint one of whose files is gone is skipped for good and the refresh starts again, which then
+  * shows a newer checkpoint or the newest commit; a second gone file in one refresh keeps the current reader, and the
+  * next refresh retries. The constructor fails if nothing can be opened: `IndexNotFoundException` with neither a commit
+  * nor a usable checkpoint. Other failures propagate.
   *
   * Over a mirror-mode directory the newest commit is the file table's, and a winner is shown only once it is local: a
   * commit once the mirror shows it (the refresh starts its download), a checkpoint once the manager has downloaded its
@@ -68,6 +69,15 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
   /** Tests: how many checkpoints were skipped */
   private[lucene] def skippedCount: Int = synchronized(skips)
 
+  /** Tests: runs before the warmer opens each file (tests delay opens there) */
+  @volatile private[lucene] var beforeWarmOpen: String => Unit = _ => ()
+
+  @volatile private var lastWarmReport: Option[WarmReport] = None
+
+  /** Tests: what the newest warm did */
+  private[lucene] def lastWarm: Option[WarmReport] = lastWarmReport
+
+  // Declared last: the constructor's open uses the fields above
   current = openNewest(None).getOrElse:
     throw new IndexNotFoundException(s"No commit or usable NRT checkpoint in $directory")
 
@@ -124,6 +134,7 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
                     logger.info(s"Starting the reader of $directory on commit $newestCommit: NRT checkpoint " +
                       s"($epoch, $version) is not local ($failure)")
                     openCommitOf(newestCommit)
+            opened.foreach((reader, _) => warm(reader, old))
             opened.foreach((reader, shown) => track(reader, shown))
             result = opened.map(_._1)
             done = true
@@ -141,6 +152,17 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
                 logger.info(s"Keeping the current reader of $directory: two files were gone in one refresh")
                 done = true
     result
+
+  /** Warms `reader`'s new segments before it is shown, within the directory's `prewarm` bounds. Warming swallows its
+    * failures, gone files included, but for `AlreadyClosedException`: then `reader` is closed, which releases what it
+    * holds (a checkpoint's names and local copies), and the exception propagates
+    */
+  private def warm(reader: DirectoryReader, old: Option[DirectoryReader]): Unit =
+    try lastWarmReport = Some(Prewarm.run(reader, old, directory.options.prewarm, beforeWarmOpen))
+    catch
+      case e: Throwable =>
+        IOUtils.closeWhileHandlingException(reader)
+        throw e
 
   /** The commit to open when `generation` is the newest: itself, unless the mirror does not show it yet. Then the
     * mirror is told to download it (by `listAll`) and the current reader stays (`None`); the constructor, which has

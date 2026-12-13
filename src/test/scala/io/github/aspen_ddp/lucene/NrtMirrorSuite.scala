@@ -267,3 +267,40 @@ class NrtMirrorSuite extends LuceneAspenSuite:
             (heldBefore, goneSi.nonEmpty, manager.heldLocal, goneSi.exists(isLocal(rd, _)))
           finally manager.release(reader)
     yield res should be ((1, true, 0, false))
+
+  atest("in mirror mode warming skips files that are not local"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, writer, _, rd) =>
+          val gate = new Gate
+          try
+            rd.localMirror.get.beforeFile = gate.hook
+            add(writer, "c", 5)
+            writer.commit()
+            // The mirror cannot download the commit, so the constructor reads it remotely
+            withManager(rd)(m => (m.lastWarm.get.skippedRemote, numDocs(m)))
+          finally gate.open()
+    yield
+      val (skipped, docs) = res
+      skipped should be > 0
+      docs should be (5)
+
+  atest("a checkpoint refresh in mirror mode warms its local files"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            add(writer, "u", 5)
+            publisher.publish()
+            manager.maybeRefresh()
+            (manager.lastWarm.get, numDocs(manager))
+    yield
+      val (r, docs) = res
+      docs should be (10)
+      r.files.nonEmpty should be (true)
+      r.skippedRemote should be (0)

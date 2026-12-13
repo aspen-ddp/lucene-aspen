@@ -4,24 +4,14 @@ lucene-aspen is a library and stays agnostic of the projects that use it. Work a
 tracked in that project and done here when it is needed, as a general library feature, then published locally
 (sbt publishLocal). This file lists the library's own planned work.
 
-1. Prewarming and superseded mirror downloads
-   Gap: when a reader switches to a newly visible commit or NRT checkpoint, its first searches miss the block cache
-   on every new segment. And a mirror NRT reader's checkpoint download shares the mirror target's cancellation: a
-   newer commit cancels its files not yet begun, so under frequent commits a refresh can see Cancelled and keep its
-   old reader (files already local are kept, so progress accumulates across refreshes).
-   Recommended fix: before AspenNrtReaderManager (and a plain reopen through a helper) switches readers to a new
-   point, prefetch the hot files of its new segments (term dictionaries, points, doc values metadata) through the
-   existing ChunkReader prefetch, bounded in bytes and time, then switch. Give each mirror NRT download its own
-   cancellation, cancelled only when a newer checkpoint supersedes the one it fetches.
-
-2. An on-disk cache tier for remote mode, and a size limit for mirror mode
+1. An on-disk cache tier for remote mode, and a size limit for mirror mode
    Gap: remote mode caches blocks only in memory, so a working set larger than the block cache is read from Aspen
    on every miss; mirror mode copies the whole index, with no size limit, so it needs local disk for all of it.
    Recommended fix: a second, on-disk block cache tier (files under a configured path, written with os-lib, evicted
    by size), below the in-memory cache, for remote mode: a mode between today's remote mode and full mirroring. Build
    mirror mode's size limit on the same tier, so a mirror keeps the hottest files local and reads the rest remotely.
 
-3. Off-heap block cache
+2. Off-heap block cache
    Gap: the block cache holds on-heap byte arrays, so a large cache burdens the JVM heap and GC.
    Recommended fix: store blocks in off-heap memory (MemorySegment arenas), with inputs reading from them directly,
    keeping Scaffeine for the index and eviction.

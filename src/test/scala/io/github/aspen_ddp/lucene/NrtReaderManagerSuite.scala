@@ -6,6 +6,7 @@ import org.apache.lucene.index.{DirectoryReader, IndexNotFoundException, IndexWr
 import org.apache.lucene.search.{IndexSearcher, MatchAllDocsQuery}
 import org.apache.lucene.store.LockObtainFailedException
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -42,8 +43,11 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
 
   private def numDocs(manager: AspenNrtReaderManager): Int = withReader(manager)(_.numDocs())
 
-  /** Runs `body` with a writer and its publisher on a new directory of `index`, and a reader directory in remote mode */
-  private def withWriter[T](index: AspenIndex, iwc: IndexWriterConfig = config())(
+  /** Runs `body` with a writer and its publisher on a new directory of `index`, and a reader directory in remote mode
+    * with `readerOptions`
+    */
+  private def withWriter[T](index: AspenIndex, iwc: IndexWriterConfig = config(),
+                            readerOptions: DirectoryOptions = opts)(
       body: (AspenDirectory, IndexWriter, AspenNrtPublisher, AspenDirectory) => T): T =
     val dir = open(index)
     try
@@ -51,12 +55,35 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
       try
         val publisher = new AspenNrtPublisher(writer, dir)
         try
-          val rd = open(index)
+          val rd = open(index, readerOptions)
           try body(dir, writer, publisher, rd)
           finally rd.close()
         finally publisher.close()
       finally writer.close()
     finally dir.close()
+
+  /** Whether `name` is a file of segment `seg` */
+  private def inSegment(seg: String)(name: String): Boolean = name.startsWith(s"${seg}_") || name.startsWith(s"$seg.")
+
+  /** Every block of `name` is in `cache` */
+  private def cachedFully(dir: AspenDirectory, cache: BlockCache, name: String): Boolean =
+    val e = dir.lookupEntries(Seq(name))(name)
+    val bs = dir.options.blockSize
+    val keys =
+      for
+        c <- 0 until e.chunkCount
+        chunkLength = math.min(e.chunkSize.toLong, e.length - c.toLong * e.chunkSize).toInt
+        b <- 0 until (chunkLength + bs - 1) / bs
+      yield BlockKey(e.fileId, c, b * bs, math.min(bs, chunkLength - b * bs))
+    keys.forall(cache.contains)
+
+  /** Runs `body` with a writer of separate (not compound) files and a reader directory with its own block cache */
+  private def withWarmWriter[T](index: AspenIndex, prewarm: PrewarmOptions = PrewarmOptions())(
+      body: (IndexWriter, AspenNrtPublisher, AspenDirectory, BlockCache) => T): T =
+    val cache = new BlockCache(1L << 26)
+    withWriter(index, config().setUseCompoundFile(false).setMergePolicy(NoMergePolicy.INSTANCE),
+        opts.copy(blockCache = cache, prewarm = prewarm)): (_, writer, publisher, rd) =>
+      body(writer, publisher, rd, cache)
 
   private def withManager[T](dir: AspenDirectory)(body: AspenNrtReaderManager => T): T =
     val manager = new AspenNrtReaderManager(dir)
@@ -240,3 +267,69 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
           // Closing the manager closes its reader, which releases every name it held
           (result, manager.heldViews)
     yield res should be (((true, true, 7, 1), 0))
+
+  atest("the constructor warms every segment"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWarmWriter(index): (writer, _, rd, _) =>
+          add(writer, "c", 50)
+          writer.commit()
+          withManager(rd)(_.lastWarm)
+    yield res.get.files.exists(_.endsWith(".tip")) should be (true)
+
+  /** Commits segment `_0`, opens a manager, adds segment `_1` and makes it visible with `show`, refreshes; the report
+    * of the refresh's warm, and whether each of its files of `_1` was cached once the refresh returned
+    */
+  private def refreshWarm(show: (IndexWriter, AspenNrtPublisher) => Unit) =
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWarmWriter(index): (writer, publisher, rd, cache) =>
+          add(writer, "c", 50)
+          writer.commit()
+          withManager(rd): manager =>
+            add(writer, "u", 50)
+            show(writer, publisher)
+            manager.maybeRefresh()
+            val r = manager.lastWarm.get
+            (r, r.files.filter(inSegment("_1")).forall(cachedFully(rd, cache, _)), numDocs(manager))
+    yield res
+
+  atest("a refresh to a checkpoint warms its new segments before showing it"):
+    refreshWarm((_, publisher) => publisher.publish()).map: (r, cached, docs) =>
+      docs should be (100)
+      r.files.exists(inSegment("_1")) should be (true)
+      cached should be (true)
+      r.files.exists(inSegment("_0")) should be (false)
+
+  atest("a refresh to a commit warms its new segments"):
+    refreshWarm((writer, _) => writer.commit()).map: (r, cached, docs) =>
+      docs should be (100)
+      r.files.exists(inSegment("_1")) should be (true)
+      cached should be (true)
+      r.files.exists(inSegment("_0")) should be (false)
+
+  atest("a refresh stuck in warming shows the new reader at about the time limit"):
+    val latch = new CountDownLatch(1)
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWarmWriter(index, PrewarmOptions(timeout = 300.millis)): (writer, publisher, rd, _) =>
+          add(writer, "c", 5)
+          writer.commit()
+          withManager(rd): manager =>
+            try
+              manager.beforeWarmOpen = _ => latch.await(30, TimeUnit.SECONDS)
+              add(writer, "u", 5)
+              publisher.publish()
+              val start = System.nanoTime()
+              manager.maybeRefreshBlocking()
+              val elapsed = (System.nanoTime() - start).nanos
+              (elapsed, numDocs(manager), manager.lastWarm.get.timedOut)
+            finally latch.countDown()
+    yield
+      val (elapsed, docs, timedOut) = res
+      elapsed should be < 3.seconds
+      docs should be (10)
+      timedOut should be (true)

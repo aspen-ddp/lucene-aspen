@@ -435,7 +435,8 @@ small fenced transaction.
   record's bytes with its recorded generation, and `dir` is a `CheckpointView`. The constructor does the same with no
   current reader and fails `IndexNotFoundException` on an index with neither a commit nor a usable checkpoint. Failures
   other than gone files propagate as `IOException`, as `SearcherManager`'s do. `executor`, if given, opens segment
-  readers in parallel.
+  readers in parallel. Every reader opened, the constructor's included, is warmed (Warming, below) before it is shown,
+  so a refresh returns only once the new reader's new segments are warm or the warm's time limit has passed.
 - **Checkpoint views.** A `CheckpointView` is a read-only `Directory` that resolves each name to the entry a checkpoint
   recorded and opens it by that entry (`AspenDirectory.openEntry`: the mirror's local copy if it has the file, else a
   remote input registered as usual), so a file the writer has since deleted is still read until it is reclaimed, and a
@@ -468,13 +469,55 @@ small fenced transaction.
   keep, opens it at once through the directory, reading the files not yet local remotely. For a checkpoint the manager
   holds its files' local copies (`LocalMirror.hold`) before downloading them with the mirror's `Downloader`
   (`ensureLocal`, which registers each file while it downloads, as a commit's download does; only the directory's
-  close cancels it), and keeps the hold while a reader on that checkpoint is open, releasing it when that reader closes, at once if no reader opens, and all of
-  them when the manager closes. A download that fails for a gone file skips the checkpoint; any other failure
-  (`Cancelled`, say) keeps the current reader and the next refresh tries again; the constructor then starts on the
-  newest commit, failing only if there is none. A newer checkpoint arriving mid-download does not cancel it.
+  close cancels it), and keeps the hold while a reader on that checkpoint is open, releasing it when that reader
+  closes, at once if no reader opens, and all of them when the manager closes. A download that fails for a gone file
+  skips the checkpoint; any other failure (`Cancelled`, say) keeps the current reader and the next refresh tries
+  again; the constructor then starts on the newest commit, failing only if there is none. A newer checkpoint arriving
+  mid-download does not cancel it.
 - **Crash-only.** Nothing depends on closing the publisher or the manager: the publisher's hold is in the writer's
   memory, the manager's holds and views in its own, and every file a reader uses is registered under its directory's
   lease, which expires on its own.
+
+**Warming (implemented: `Prewarm`, `PrewarmOptions`).** A reader's first searches on a newly visible segment miss the
+block cache (remote mode) or the page cache (mirror mode), so a refresh would be followed by a burst of slow queries.
+Warming loads the parts of each new segment that searches touch first before the reader is shown.
+
+- **When.** `AspenNrtReaderManager` warms every reader it opens, commit or checkpoint, after opening it and before
+  showing it; the constructor warms its first reader, all of whose segments are new. Applications that reopen readers
+  themselves (`DirectoryReader.openIfChanged`, a `SearcherFactory`) call `Prewarm.warm(reader, previous, options)`
+  between opening a reader and publishing it. It works on any `DirectoryReader`.
+- **What.** The files the reader's segments use that the previous reader's segments did not, compared by (segment id,
+  file name): names are write-once within one writer, and the id tells a name reused after a takeover. Segment readers
+  reused from the previous reader are not warmed, and a segment that only gained deletes warms only its new `.liv`. Of
+  those files, the ones whose extension is in `PrewarmOptions.extensions`, in list order across all new segments (every
+  `.tip` first, then every `.kdi`, ...), smaller segments first within one extension. The default list is `tip` (terms
+  index), `kdi` (points index), `nvd` (norms), `liv` (live docs), `tim` (terms dictionary); it is data, so a codec
+  change is an edit to a default. A compound segment's sub-files are warmed through the codec's compound reader, whose
+  inputs are slices of the `.cfs`, so the right ranges of the `.cfs` are loaded. Each file is warmed whole, or the
+  part of it that fits in the remaining budget.
+- **Bounds and defaults.** `DirectoryOptions.prewarm`: at most `maxBytes` (64 MiB, a quarter of the default block
+  cache) per warm, counted as file bytes asked for whether or not their blocks are already cached, and a `timeout`
+  (5 s) covering the whole warm: opening inputs (in remote mode a file-table lookup, a registration and a chunk-pointer
+  read each), opening compound readers, and waiting for loads. Either limit at zero disables warming. When the time
+  limit passes the reader is shown and the warm carries on in the background: it starts no new opens or loads, waits
+  for those already started (each bounded by `ioTimeout`, as every block load is), then closes every input it opened.
+- **Remote and mirror inputs.** A remote input's prefetch completes once its blocks are in the block cache, and the
+  warm waits for all of them together up to the time limit. A local (mirror) input is prefetched with `madvise`
+  (`IndexInput.prefetch`), with nothing to wait for; so is an input of another `Directory`. In mirror mode a file that
+  is not local is skipped: the mirror is downloading it whole, and warming it remotely would double the transfer and
+  fill the block cache, which mirror mode avoids. So a mirror-mode constructor that opens a commit still downloading
+  warms only what is already local.
+- **Failures.** Any failure while warming is logged (warn, with the segment) and the reader is shown anyway; a gone
+  file included, which never makes the manager skip a checkpoint: the reader is already open and holds its files.
+  `AlreadyClosedException` from the directory's close within the time limit propagates, as a refresh's would; the
+  manager then closes the reader it opened, releasing a checkpoint's holds.
+- **Its own threads.** Warms run on a JVM-wide pool of daemon threads, `lucene-aspen-prewarm`, not the directory's
+  `ExecutionContext`, as they block on Aspen reads whose callbacks may need that context. Nothing needs cleanup on
+  close: a warm left running finishes on its own.
+- **Cost.** In remote mode each warmed file is opened by the warmer as well as by the segment reader (Lucene's API
+  gives no way to reuse the segment reader's inputs), so a refresh registers one more read per warmed file: one Aspen
+  transaction, and one more for its unregistration on close. With five extensions that is a handful of transactions
+  per new segment.
 
 ## Deletion and reader leases
 
@@ -637,16 +680,16 @@ objects those name would not be freed.
 
 - **Remote reads or local copies.** In remote mode readers keep nothing on local disk: every block not in the block
   cache is an Aspen range read (a network round trip and an IDA decode), so a search touching cold parts of a large
-  index is bounded by Aspen's read latency. The shared 256 MiB cache, 64 KiB blocks and read-ahead for sequential and
-  merge reads soften it. Mirror mode removes it, reading local copies through `MMapDirectory`, at the price of local
-  disk (about the live index) and of downloading each commit's new files before readers see it, so a mirror reader
-  sees a commit later than a remote one.
+  index is bounded by Aspen's read latency. The shared 256 MiB cache, 64 KiB blocks, read-ahead for sequential and
+  merge reads, and the NRT reader manager's warming of new segments soften it. Mirror mode removes it, reading local
+  copies through `MMapDirectory`, at the price of local disk (about the live index) and of downloading each commit's
+  new files before readers see it, so a mirror reader sees a commit later than a remote one.
 - **Commit-level or near-real-time visibility.** Plain `DirectoryReader`s see changes when the writer commits and they
   reopen. Readers through `AspenNrtReaderManager` also see each point the writer publishes, at the cost of one fenced
   transaction per publish (the application's refresh cadence bounds the rate) and, for every reader, one object read
-  per refresh plus opening the new segments. Documents a reader saw only in a checkpoint are not durable: if the writer
-  crashes they disappear from readers once its successor publishes or commits, or once a skipped checkpoint sends them
-  back to the last commit. Checkpoint retention is a time (`reclaimGrace`) rather than a count of readers, so a reader
+  per refresh plus opening and warming the new segments (a refresh may wait up to the warm's time limit, 5 s, for
+  its loads). Documents a reader saw only in a checkpoint are not durable: if the writer crashes they disappear from
+  readers once its successor publishes or commits, or once a skipped checkpoint sends them back to the last commit. Checkpoint retention is a time (`reclaimGrace`) rather than a count of readers, so a reader
   paused past it can find a checkpoint's files gone and moves on to a newer point; it never reads wrong bytes.
 - **One writer per index.** `write.lock` is a fence: a writer that lost it can change nothing, but a crashed writer's
   lock can only be taken once its lease expires (`leaseExpiry`, 30 s), so writer failover takes up to that long. A
@@ -731,7 +774,9 @@ objects those name would not be freed.
   `AspenDirectory.open` blocks until the newest commit is local, so it must not run on a thread of a bounded pool
   that the directory's `ExecutionContext` uses.
 - **Memory.** The shared block cache holds up to 256 MiB per JVM (`BlockCache.DefaultMaxBytes`); pass another
-  `BlockCache` in `DirectoryOptions.blockCache` to change it. Each output buffers `writeBufferSize` (1 MiB).
+  `BlockCache` in `DirectoryOptions.blockCache` to change it. Warming fills up to `prewarm.maxBytes` (64 MiB) of the
+  block cache per refresh, evicting older blocks; lower it, or set it to zero, for a small cache. Each output buffers
+  `writeBufferSize` (1 MiB).
 - **Crash-only.** Nothing depends on `close`: leases and locks of crashed instances expire, half-written files are
   deleted by the next writer's `IndexFileDeleter` and freed by its reclaimer, an interrupted `AspenIndex.delete`
   resumes when called again, a mirror's half-written local files are deleted at its next `open`, and segments a crash
@@ -776,9 +821,5 @@ objects those name would not be freed.
 
 ## Open work
 
-- Prewarming a newly visible commit's or checkpoint's segments before readers switch to it, and cancelling a mirror
-  NRT reader's checkpoint download once a newer checkpoint supersedes it. Today a mirror NRT download shares the mirror
-  target's cancellation: a newer commit cancels its files not yet begun, so under frequent commits a refresh can see
-  `Cancelled` and keep its reader (files already local are kept, so progress accumulates across refreshes).
 - An on-disk cache tier for remote mode, and a size limit or partial local cache for mirror mode.
 - Off-heap block cache.
