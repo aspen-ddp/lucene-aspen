@@ -9,7 +9,8 @@ import scala.concurrent.{ExecutionContext, Future}
 
 /** Reads the bytes `[0, entry.length)` of one file from its chunks, through the block cache. Block `b` of chunk `c`
   * is the chunk's bytes `[b * blockSize, (b + 1) * blockSize)`, the last one short where the chunk ends. Blocks one
-  * read misses in a chunk are fetched with one `readRanges`. Failures are Aspen's, unmapped
+  * read finds in neither the cache's memory tier nor its disk tier are fetched from Aspen, those of a chunk with one
+  * `readRanges`. Failures are Aspen's, unmapped
   */
 final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], reader: ObjectReader, cache: BlockCache,
                         blockSize: Int)(using ExecutionContext):
@@ -90,22 +91,24 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
       val end = blockStart(lc, lb) + blockLength(lc, lb)
       if start < end then fetch(start, end - start, onlyMissing = true)
 
-  /** The blocks covering `[pos, pos + len)` and their loads. The blocks of one chunk not cached when this is called
-    * share one `readRanges`; a block evicted meanwhile is loaded on its own. With `onlyMissing` the cached blocks are
-    * left out, so a prefetch does not count as a hit
+  /** The blocks covering `[pos, pos + len)` and their loads. The blocks of one chunk in neither the memory tier nor the
+    * disk tier when this is called share one `readRanges`, so a block the disk holds costs no Aspen transfer; a block
+    * evicted meanwhile, or whose disk read fails, is loaded on its own. With `onlyMissing` the blocks in memory are
+    * left out, so a prefetch does not count as a hit, while the blocks on disk are kept (a prefetch promotes them)
     */
   private def fetch(pos: Long, len: Long, onlyMissing: Boolean): Vector[(Int, Int, Future[Array[Byte]])] =
     val (c0, b0) = locate(pos)
     val (c1, b1) = locate(pos + len - 1)
     (c0 to c1).toVector.flatMap: c =>
       val blocks = (if c == c0 then b0 else 0) to (if c == c1 then b1 else blocksIn(c) - 1)
-      val missing = blocks.filterNot(b => cache.contains(key(c, b))).toVector
+      val notInMemory = blocks.filterNot(b => cache.contains(key(c, b))).toVector
+      val fromAspen = notInMemory.filterNot(b => cache.onDisk(key(c, b)))
       lazy val batch: Future[Vector[Array[Byte]]] =
-        reader.readRanges(chunks(c), missing.toList.map(b => (b * blockSize, blockLength(c, b))))
+        reader.readRanges(chunks(c), fromAspen.toList.map(b => (b * blockSize, blockLength(c, b))))
           .map(_.toVector.map(_.data.getByteArray))
-      val wanted = if onlyMissing then missing else blocks.toVector
+      val wanted = if onlyMissing then notInMemory else blocks.toVector
       wanted.map: b =>
-        val i = missing.indexOf(b)
+        val i = fromAspen.indexOf(b)
         val f = cache.get(key(c, b),
           if i >= 0 then batch.map(all => checked(c, b, all(i))) else loadOne(c, b))
         (c, b, f)

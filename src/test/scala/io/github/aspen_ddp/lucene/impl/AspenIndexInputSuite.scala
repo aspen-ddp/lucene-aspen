@@ -1,7 +1,12 @@
 package io.github.aspen_ddp.lucene.impl
 
-import io.github.aspen_ddp.aspen.common.objects.{Key, KeyValueObjectPointer}
-import io.github.aspen_ddp.lucene.{AspenIndex, BlockCache, BlockKey, DirectoryOptions, LeaseLost, LuceneAspenSuite}
+import io.github.aspen_ddp.aspen.client.{AppendPosition, AspenClient, DataObjectRangeState, DataObjectState, KeyValueObjectState,
+  MetadataObjectState, ObjectReader, RangedWrite, RangedWriteState}
+import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, Key, KeyOrdering, KeyValueObjectPointer, ObjectPointer}
+import io.github.aspen_ddp.lucene.{AspenIndex, BlockCache, BlockKey, DirectoryOptions, DiskCacheOptions, LeaseLost,
+  LuceneAspenSuite}
+import org.scalatest.concurrent.Eventually
+import org.scalatest.time.{Millis, Seconds, Span}
 import org.apache.lucene.store.{AlreadyClosedException, DataAccessHint, IOContext}
 
 import java.io.{EOFException, IOException}
@@ -10,11 +15,14 @@ import java.nio.ByteOrder
 import java.nio.file.NoSuchFileException
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger, AtomicLong}
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.concurrent.duration.*
 import scala.util.Random
 
-class AspenIndexInputSuite extends LuceneAspenSuite:
+class AspenIndexInputSuite extends LuceneAspenSuite with Eventually:
+  override implicit val patienceConfig: PatienceConfig =
+    PatienceConfig(timeout = Span(10, Seconds), interval = Span(20, Millis))
+
   private val opts = DirectoryOptions(ioTimeout = 10.seconds, writeBufferSize = 1024, blockSize = 512,
     readAheadBlocks = 2, holder = "test")
 
@@ -573,3 +581,80 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
       results.forall(identity) should be (true)
       cache.stats.misses should be <= cache.stats.hits
 
+  /** An ObjectReader that counts the byte ranges read through it */
+  private class CountingReader(underlying: ObjectReader) extends ObjectReader:
+    val rangesRead = new AtomicInteger(0)
+
+    def client: AspenClient = underlying.client
+    def read(pointer: DataObjectPointer, comment: String): Future[DataObjectState] = underlying.read(pointer, comment)
+    def read(pointer: KeyValueObjectPointer, comment: String): Future[KeyValueObjectState] =
+      underlying.read(pointer, comment)
+    def readKeys(pointer: KeyValueObjectPointer, keys: List[Key], comment: String): Future[KeyValueObjectState] =
+      underlying.readKeys(pointer, keys, comment)
+    def readKeyRange(pointer: KeyValueObjectPointer, startKey: Key, endKey: Key, ordering: KeyOrdering,
+                     comment: String): Future[KeyValueObjectState] =
+      underlying.readKeyRange(pointer, startKey, endKey, ordering, comment)
+    def readMetadata(pointer: ObjectPointer, comment: String): Future[MetadataObjectState] =
+      underlying.readMetadata(pointer, comment)
+    def readRange(pointer: DataObjectPointer, offset: Int, length: Option[Int],
+                  comment: String): Future[DataObjectRangeState] =
+      rangesRead.incrementAndGet()
+      underlying.readRange(pointer, offset, length, comment)
+    def readRanges(pointer: DataObjectPointer, ranges: List[(Int, Int)],
+                   comment: String): Future[List[DataObjectRangeState]] =
+      rangesRead.addAndGet(ranges.size)
+      underlying.readRanges(pointer, ranges, comment)
+    def readRangedWriteState(pointer: DataObjectPointer, writes: List[RangedWrite],
+                             comment: String): Future[RangedWriteState] =
+      underlying.readRangedWriteState(pointer, writes, comment)
+    def readAppendPosition(pointer: DataObjectPointer, comment: String): Future[AppendPosition] =
+      underlying.readAppendPosition(pointer, comment)
+
+  /** Blocks 0-3 of chunk 0 of a 10000 byte file are on disk, in a second cache over the same directory that has
+    * finished its restart scan and holds nothing in memory. Runs `body` with that cache's chunk reader (over a counting
+    * reader) and the entry
+    */
+  private def withDiskBlocks[T](body: (ChunkReader, CountingReader, BlockCache, FileEntry, Array[Byte]) => Future[T]): Future[T] =
+    val bytes = randomBytes(10000)
+    val dir = os.temp.dir()
+    val cache1 = new BlockCache(1L << 20, Some(DiskCacheOptions(dir, 1L << 20)))
+    var cache2: BlockCache = null
+    val result =
+      for
+        (index, t, lm) <- setup(bytes)
+        entry <- t.lookup("f", client).map(_.get)
+        pointers <- t.chunkPointers(entry, client)
+        chunks1 = new ChunkReader(entry, pointers, new CountingReader(client), cache1, 512)(using executionContext)
+        _ <- chunks1.blocks(0, 2048)
+        _ <- blockingly:
+          (0 until 4).foreach(b => eventually(cache1.onDisk(BlockKey(entry.fileId, 0, b * 512, 512)) shouldBe true))
+          cache1.close()
+          cache2 = new BlockCache(1L << 20, Some(DiskCacheOptions(dir, 1L << 20)))
+          Await.result(cache2.diskTier.get.scanned, 10.seconds)
+        counting = new CountingReader(client)
+        chunks2 = new ChunkReader(entry, pointers, counting, cache2, 512)(using executionContext)
+        r <- body(chunks2, counting, cache2, entry, bytes)
+        _ <- lm.stop()
+      yield r
+    result.andThen(_ => if cache2 != null then cache2.close())
+
+  atest("a read fetches from Aspen only the blocks in neither tier"):
+    withDiskBlocks: (chunks2, counting, cache2, entry, bytes) =>
+      for
+        _ <- chunks2.blocks(2560, 512) // block 5, now in memory
+        _ = counting.rangesRead.set(0)
+        loaded <- chunks2.blocks(0, 4096)
+      yield
+        val buffer = new Array[Byte](4096)
+        chunks2.copy(loaded, 0, buffer, 0, 4096)
+        counting.rangesRead.get shouldBe 3 // blocks 4, 6, 7
+        cache2.diskStats.hits shouldBe 4L
+        buffer.toSeq shouldBe bytes.slice(0, 4096).toSeq
+
+  atest("prefetchLoaded promotes disk blocks into memory without reading Aspen"):
+    withDiskBlocks: (chunks2, counting, cache2, entry, _) =>
+      counting.rangesRead.set(0)
+      chunks2.prefetchLoaded(0, 2048).map: _ =>
+        (0 until 4).forall(b => cache2.contains(BlockKey(entry.fileId, 0, b * 512, 512))) shouldBe true
+        cache2.diskStats.hits shouldBe 4L
+        counting.rangesRead.get shouldBe 0
