@@ -7,7 +7,7 @@ import scribe.Logging
 
 import java.io.IOException
 import java.nio.channels.{FileChannel, FileLock, OverlappingFileLockException}
-import java.nio.file.{Files, NoSuchFileException, StandardCopyOption, StandardOpenOption}
+import java.nio.file.{NoSuchFileException, StandardOpenOption}
 import java.util.UUID
 import java.util.concurrent.{ArrayBlockingQueue, ConcurrentHashMap, Executor, LinkedBlockingQueue,
   RejectedExecutionException, ThreadFactory, ThreadPoolExecutor, TimeUnit}
@@ -24,7 +24,9 @@ import scala.util.control.NonFatal
   * place, and a block evicted by size has its file deleted. Reads, deletes and the index's maintenance run on the *io*
   * pool, writes on the *write* pool, whose bounded queue drops writes when full: the tier is best effort. A key's
   * write, eviction delete and discard of a bad file are serialised by a striped lock, so an eviction never deletes a
-  * newer file of the same key. See "Layout on disk" to "Threads" in the disk block cache design.
+  * newer file of the same key. Open starts a scan that indexes the block files already on disk; until it finishes, a
+  * lookup of a key not yet indexed checks for its file. See "Layout on disk" to "Threads" in the disk block cache
+  * design.
   *
   * Thread-safe. Crash-only: `close` stops new work and releases the lock, but nothing depends on it.
   */
@@ -81,21 +83,72 @@ final class DiskTier private (
     if !closed.get then
       withStripe(k):
         if !index.underlying.asMap().containsKey(k) then
-          try Files.deleteIfExists(fileOf(k).toNIO)
+          try os.remove(fileOf(k), checkExists = false)
           catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting evicted block ${fileOf(k)} failed: $e")
 
   def contains(k: BlockKey): Boolean = index.underlying.asMap().containsKey(k)
 
   def touch(k: BlockKey): Unit = index.getIfPresent(k): Unit
 
+  private val scan = Promise[Unit]()
+
+  /** Completes when the scan started by open has finished, successfully or not */
+  private[lucene] def scanned: Future[Unit] = scan.future
+
+  private def startScan(): Unit =
+    try io.execute(() => runScan())
+    catch case _: RejectedExecutionException => scan.trySuccess(()): Unit
+
+  /** Indexes the block files on disk, deleting temps and anything else not named as a block file. A file is indexed
+    * under its key's stripe and only while it exists, so the scan never resurrects a file deleted meanwhile; a key
+    * already indexed is replaced with the same weight, so nothing is counted twice
+    */
+  private def runScan(): Unit =
+    try
+      if os.isDir(blocksDir) then
+        val dirs = os.list(blocksDir).iterator
+        while !closed.get && dirs.hasNext do
+          val entry = dirs.next()
+          if os.isDir(entry, followLinks = false) then
+            val files = os.list(entry).iterator
+            while !closed.get && files.hasNext do
+              scanFile(entry.last, files.next())
+          else
+            removeForeign(entry)
+    catch
+      case NonFatal(e) => logger.warn(s"Disk cache $path: scanning $blocksDir failed: $e; its index may be incomplete")
+    finally scan.trySuccess(()): Unit
+
+  private def scanFile(dirName: String, file: os.Path): Unit =
+    val name = file.last
+    def blockKey(n: String) = DiskBlockFiles.parse(n).filter(k => DiskBlockFiles.relativePath(k) == os.sub / dirName / n)
+    if name.endsWith(".tmp") then
+      // `<block file>.<uuid>.tmp`. A write holds its key's stripe while its temp exists: deleting under it never
+      // removes the temp of a write in progress, only those left by a crash
+      blockKey(name.split('.').dropRight(2).mkString(".")) match
+        case Some(k) => withStripe(k)(removeForeign(file))
+        case None => removeForeign(file)
+    else
+      blockKey(name) match
+        case Some(k) if os.isFile(file, followLinks = false) =>
+          withStripe(k):
+            if !closed.get && os.exists(file) then
+              index.put(k, os.size(file).toInt)
+        case _ => removeForeign(file)
+
+  private def removeForeign(p: os.Path): Unit =
+    try os.remove.all(p)
+    catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting $p failed: $e")
+
   /** The block's bytes; `None` on a miss, an unreadable or invalid file (deleted and unindexed), or once closed */
   def read(k: BlockKey): Future[Option[Array[Byte]]] =
     if closed.get then
       Future.successful(None)
-    else if !contains(k) then
+    else if !contains(k) && scan.isCompleted then
       misses.incrementAndGet()
       Future.successful(None)
     else
+      // An unindexed key during the scan: its file may be there, not yet reached
       val p = Promise[Option[Array[Byte]]]()
       try io.execute(() => p.success(readNow(k)))
       catch case _: RejectedExecutionException => p.success(None)
@@ -108,14 +161,20 @@ final class DiskTier private (
       val file = fileOf(k)
       val found =
         try
-          val data = DiskBlockFiles.decode(k, os.read.bytes(file))
+          val encoded = os.read.bytes(file)
+          val data = DiskBlockFiles.decode(k, encoded)
           if data.isEmpty then
             logger.debug(s"Disk cache $path: block file $file is invalid; deleting it")
             discard(k, file)
+          else if index.getIfPresent(k).isEmpty then
+            // Found during the scan, before it reached the file; indexed only while the file is still there
+            withStripe(k):
+              if !closed.get && os.exists(file) then index.put(k, encoded.length)
           data
         catch
           case _: NoSuchFileException =>
-            // Evicted meanwhile. A newer file may have been written since: unindex only if there is still none
+            // Evicted meanwhile, or (during the scan) never there. A newer file may have been written since: unindex
+            // only if there is still none
             withStripe(k):
               if !os.exists(file) then index.invalidate(k)
             None
@@ -129,7 +188,7 @@ final class DiskTier private (
   private def discard(k: BlockKey, file: os.Path): Unit =
     withStripe(k):
       index.invalidate(k)
-      try Files.deleteIfExists(file.toNIO)
+      try os.remove(file, checkExists = false)
       catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting block file $file failed: $e")
 
   /** Stores the block on disk in the background, unless it is there already. Best effort: a write may be dropped */
@@ -150,7 +209,7 @@ final class DiskTier private (
           index.put(k, encoded.length)
         catch
           case NonFatal(e) =>
-            try Files.deleteIfExists(tmp.toNIO)
+            try os.remove(tmp, checkExists = false)
             catch case NonFatal(_) => ()
             writeFailed(target, e)
 
@@ -272,7 +331,7 @@ object DiskTier:
             mc.write(java.nio.ByteBuffer.wrap(codec.DiskCacheManifest(FormatVersion).toByteArray))
             mc.force(true)
           finally mc.close()
-          Files.move(tmp.toNIO, manifest.toNIO, StandardCopyOption.ATOMIC_MOVE)
+          os.move(tmp, manifest, atomicMove = true)
           syncDir(dir)
         }
       val found = wrap("read manifest") { codec.DiskCacheManifest.parseFrom(os.read.bytes(manifest)) }
@@ -281,7 +340,9 @@ object DiskTier:
           s"Disk cache directory $dir has manifest format version ${found.formatVersion}; this library knows only " +
             s"version $FormatVersion")
 
-      new DiskTier(dir, maxBytes, key, channel, lock)
+      val tier = new DiskTier(dir, maxBytes, key, channel, lock)
+      tier.startScan()
+      tier
     catch
       case e: Throwable =>
         if lock != null then Try(lock.release())
