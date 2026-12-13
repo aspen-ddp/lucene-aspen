@@ -101,3 +101,18 @@ message LogSegmentHeaderRecord {
   string history_id = 2;
   uint64 segment = 3;
 }
+
+// The manifest file of a disk-tier block cache directory
+message DiskCacheManifest {
+  uint32 format_version = 1;
+}
+
+// Precedes each block's bytes in its file of the disk tier
+message DiskBlockHeader {
+  uint32 format_version = 1;
+  bytes file_id = 2;              // 16 bytes, big-endian, as MirrorManifest.index_id
+  uint32 chunk = 3;
+  uint32 offset = 4;
+  uint32 length = 5;              // the block's byte count
+  uint32 crc32c = 6;              // CRC32C of the block's bytes
+}

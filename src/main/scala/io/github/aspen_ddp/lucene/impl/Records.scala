@@ -9,9 +9,9 @@ import io.github.aspen_ddp.lucene.{LogPosition, codec}
 import java.util.UUID
 import scala.concurrent.duration.{DurationLong, FiniteDuration}
 
-private def uuidBytes(id: UUID): ByteString = ByteString.copyFrom(Uuids.toArray(id))
+private[impl] def uuidBytes(id: UUID): ByteString = ByteString.copyFrom(Uuids.toArray(id))
 
-private def uuidFrom(bs: ByteString): UUID = Uuids.get(bs.asReadOnlyByteBuffer())
+private[impl] def uuidFrom(bs: ByteString): UUID = Uuids.get(bs.asReadOnlyByteBuffer())
 
 private val FormatVersion = 1
 
