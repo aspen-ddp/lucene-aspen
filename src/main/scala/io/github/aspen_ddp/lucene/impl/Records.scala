@@ -182,9 +182,11 @@ object LogState:
 /** The header at the start of every log segment object.
   *
   * @param firstFrame the offset of the first frame that starts in the segment, `Some(0)` if none does; `None` for a
-  *                   version-1 header, which does not record it (written only as such, by tests)
+  *                   version-1 header, which does not record it (written only as such, by tests). Explicit, so no
+  *                   header claims "no frame starts here" by omission; `LogFrames.segmentHeaderLength` gives the
+  *                   length, which does not depend on it
   */
-final case class LogSegmentHeader(historyId: String, segment: Long, firstFrame: Option[Int] = Some(0)):
+final case class LogSegmentHeader(historyId: String, segment: Long, firstFrame: Option[Int]):
   def toArray: Array[Byte] = firstFrame match
     case Some(f) =>
       codec.LogSegmentHeaderRecord(LogSegmentHeader.FormatVersion, historyId, segment, Some(f)).toByteArray

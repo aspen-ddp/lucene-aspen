@@ -106,15 +106,14 @@ just after its header; one begun mid-record, that offset plus the bytes of the r
 where the next frame starts even when it comes in a later batch. The batch that creates a segment knows this, so the
 header is written once, with the segment. It is a `fixed32`, always present, so the header's length does not depend
 on its value (which depends on that length). A version-1 header, without it, still decodes; nothing records its first
-frame. Records follow as frames,
-`length (u32) | CRC32 of the payload (u32) | payload`, big-endian, so a cursor walks a segment without an index. A
-record may span segments: a payload that does not fit continues right after the next segment's header, up to
-`LogOptions.maxRecordBytes` (Writing and committing). A frame's 8-byte header is never split: a segment with less room
-than that is left short and the frame starts in the next one. A position, `LogPosition(segment, offset)`, ordered, is
-that of a frame's start, its offset counted from the segment object's first byte, header included. The next segment
-number is the last segment key's plus one; segment numbers, and the positions of durable records, are never reused, even
-across histories. Positions handed out for a batch that failed were never durable, and a log opened anew may give them
-again.
+frame. Records follow as frames, `length (u32) | CRC32 of the payload (u32) | payload`, big-endian, so a cursor walks a
+segment without an index. A record may span segments: a payload that does not fit continues right after the next
+segment's header, up to `LogOptions.maxRecordBytes` (Writing and committing). A frame's 8-byte header is never split: a
+segment with less room than that is left short and the frame starts in the next one. A position, `LogPosition(segment,
+offset)`, ordered, is that of a frame's start, its offset counted from the segment object's first byte, header included.
+The next segment number is the last segment key's plus one; segment numbers, and the positions of durable records, are
+never reused, even across histories. Positions handed out for a batch that failed were never durable, and a log opened
+anew may give them again.
 
 ## Writing and committing
 
@@ -236,8 +235,9 @@ and the position after the last durable record, and `trimBefore(position)` frees
   alone (`first_frame`), so a log's tail is found by reading back from the last segment one header at a time rather
   than decoding the log from `start`. `firstRecordIn` fails `IOException` on a version-1 header. Records are read only
   when asked for, so a writer that trims or starts a new history after `open` may free segments the view covers: a
-  read reaching one fails `IOException`, and the history check of each segment header means it never returns another
-  history's records.
+  read reaching one fails `IOException` (one whose whole range was freed too: a non-empty range always holds its
+  end's segment, so a listing without it is not read as empty), and the history check of each segment header means it
+  never returns another history's records.
 - **Trimming.** `trimBefore(p)` fails `IllegalArgumentException` if `p` is after `end`. One fenced transaction moves
   `start` to `p`, never backwards (a `p` not after `start` writes nothing); then the segments wholly before `start` are
   freed, `reclaimBatch` per fenced transaction, each setting their refcounts to 0 (`deferAllocationRelease`) and

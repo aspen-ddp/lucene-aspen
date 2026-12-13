@@ -56,7 +56,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     val log = new MemLog(512)
     val big = bytes(r, 5000)
     val pos = log.append(Seq(big))
-    pos shouldBe Seq(LogPosition(0, LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length))
+    pos shouldBe Seq(LogPosition(0, LogFrames.segmentHeaderLength(history, 0)))
     log.segs.size should be >= 10
     val decoded = log.decoded()
     decoded.size shouldBe 1
@@ -67,7 +67,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
     for room <- 1 to 7 do
       val r = new Random(room)
       val log = new MemLog(256)
-      val hdr = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+      val hdr = LogFrames.segmentHeaderLength(history, 0)
       // frame of 8 + n bytes leaves `room` bytes in segment 0
       val n = 256 - hdr - LogFrames.FrameHeaderBytes - room
       val a = bytes(r, n)
@@ -76,7 +76,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
       log.end shouldBe LogPosition(0, 256 - room)
       log.segs(0).length shouldBe 256 - room
       val pb = log.append(Seq(b))
-      val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+      val hdr1 = LogFrames.segmentHeaderLength(history, 1)
       pb shouldBe Seq(LogPosition(1, hdr1))
       val decoded = log.decoded()
       decoded.map(_._1) shouldBe Seq(LogPosition(0, hdr), LogPosition(1, hdr1))
@@ -87,12 +87,12 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
   test("a record exactly filling a segment"):
     val r = new Random(7)
     val log = new MemLog(256)
-    val hdr = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+    val hdr = LogFrames.segmentHeaderLength(history, 0)
     val a = bytes(r, 256 - hdr - LogFrames.FrameHeaderBytes)
     val b = bytes(r, 20)
     log.append(Seq(a)) shouldBe Seq(LogPosition(0, hdr))
     log.end shouldBe LogPosition(0, 256)
-    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    val hdr1 = LogFrames.segmentHeaderLength(history, 1)
     log.append(Seq(b)) shouldBe Seq(LogPosition(1, hdr1))
     val decoded = log.decoded()
     decoded.map(_._1) shouldBe Seq(LogPosition(0, hdr), LogPosition(1, hdr1))
@@ -210,19 +210,19 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
   test("first_frame: a continuation ending exactly at the segment's end leaves 0"):
     val r = new Random(29)
     val log = new MemLog(256)
-    val hdr0 = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
-    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    val hdr0 = LogFrames.segmentHeaderLength(history, 0)
+    val hdr1 = LogFrames.segmentHeaderLength(history, 1)
     log.append(Seq(bytes(r, (256 - hdr0 - LogFrames.FrameHeaderBytes) + (256 - hdr1))))
     log.end shouldBe LogPosition(1, 256)
     firstFrames(log) shouldBe Map(0L -> Some(hdr0), 1L -> None)
     // The next record starts the next segment, right after its header
-    val hdr2 = LogFrames.segmentHeader(LogSegmentHeader(history, 2)).length
+    val hdr2 = LogFrames.segmentHeaderLength(history, 2)
     log.append(Seq(bytes(r, 10))) shouldBe Seq(LogPosition(2, hdr2))
     firstFrames(log)(2L) shouldBe Some(hdr2)
 
   test("first_frame: fewer than 8 bytes left after a continuation leaves 0; 8 bytes record the next frame"):
-    val hdr0 = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
-    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    val hdr0 = LogFrames.segmentHeaderLength(history, 0)
+    val hdr1 = LogFrames.segmentHeaderLength(history, 1)
     for room <- 0 to LogFrames.FrameHeaderBytes do
       val r = new Random(room)
       val log = new MemLog(256)
@@ -235,7 +235,7 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
   test("first_frame: a continuation that leaves room records where the next batch's frame will start"):
     val r = new Random(31)
     val log = new MemLog(256)
-    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    val hdr1 = LogFrames.segmentHeaderLength(history, 1)
     log.append(Seq(bytes(r, 300)))
     val recorded = firstFrames(log)(1L)
     recorded shouldBe Some(log.end.offset)
@@ -245,14 +245,14 @@ class LogFramesSuite extends AnyFunSuite with Matchers:
   test("first_frame: a segment a batch starts for a frame records the offset right after its header"):
     val r = new Random(37)
     val log = new MemLog(256)
-    val hdr0 = LogFrames.segmentHeader(LogSegmentHeader(history, 0)).length
+    val hdr0 = LogFrames.segmentHeaderLength(history, 0)
     // The log's first segment
     log.append(Seq(bytes(r, 10)))
     firstFrames(log) shouldBe Map(0L -> Some(hdr0))
     // A frame that does not fit the room left starts segment 1
     log.append(Seq(bytes(r, 256 - log.end.offset - LogFrames.FrameHeaderBytes - 3)))
     log.append(Seq(bytes(r, 10)))
-    val hdr1 = LogFrames.segmentHeader(LogSegmentHeader(history, 1)).length
+    val hdr1 = LogFrames.segmentHeaderLength(history, 1)
     firstFrames(log)(1L) shouldBe Some(hdr1)
 
   test("a version-1 segment header records no first frame and still decodes"):

@@ -21,12 +21,18 @@ final class LogStream(store: LogStore, historyId: String, ioTimeout: FiniteDurat
       case Some((_, record)) => record
       case None => throw new IOException(s"Log $name has no complete record at $position")
 
-  /** The records from `from` up to `upTo` */
+  /** The records from `from` up to `upTo`. A non-empty range always holds its end's segment: a listing without it means
+    * the range was freed after `upTo` was read (a trim or a new history), which fails `IOException` rather than reading
+    * as empty
+    */
   private def streamed(from: LogPosition, upTo: LogPosition): Iterator[(LogPosition, Array[Byte])] =
     if Ordering[LogPosition].gteq(from, upTo) then Iterator.empty
     else
       val listed = Blocking.await(store.segments(from.segment, upTo.segment, store.settled()), ioTimeout * 2,
         s"listing segments of log $name")
+      if !listed.lastOption.exists(_.number == upTo.segment) then
+        throw new IOException(s"Log $name no longer holds segment ${upTo.segment}, the end's: the records from $from " +
+          s"to $upTo were freed")
       LogFrames.decode(from, historyId, listed.iterator.map(s => load(s, upTo)))
 
   /** A segment's bytes, cut at `upTo` if it is the end's segment */

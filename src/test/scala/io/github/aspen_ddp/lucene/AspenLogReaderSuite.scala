@@ -148,6 +148,37 @@ class AspenLogReaderSuite extends LuceneAspenSuite:
             asVectors(reader.read(LogPosition.Zero)).map(_._1) shouldBe positions.dropWhile(_ != p)
     yield res
 
+  atest("a read of segments a reset freed after open fails IOException"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (a, logA) =>
+          appendMany(logA, 50)
+          val b = open(index)
+          withDirs(b):
+            val reader = AspenLogReader.open(b, "tlog").get
+            val p = asVectors(logA.read(logA.start))(17)._1
+            // The new history frees every segment of the old one, and numbers its own above them
+            new AspenLog(a, "tlog", "h2").end
+            an [java.io.IOException] should be thrownBy asVectors(reader.read(reader.start))
+            an [java.io.IOException] should be thrownBy reader.readAt(p)
+    yield res
+
+  atest("a read of segments a trim freed after open fails IOException"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, logA) =>
+          appendMany(logA, 50)
+          val b = open(index)
+          withDirs(b):
+            val reader = AspenLogReader.open(b, "tlog").get
+            val p = asVectors(logA.read(logA.start)).head._1
+            await(logA.trimBefore(logA.end))
+            an [java.io.IOException] should be thrownBy asVectors(reader.read(reader.start))
+            an [java.io.IOException] should be thrownBy reader.readAt(p)
+    yield res
+
   atest("a reader-mode directory can open the reader"):
     for
       index <- newIndex()

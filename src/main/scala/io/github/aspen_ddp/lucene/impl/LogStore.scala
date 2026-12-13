@@ -110,7 +110,9 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
   def readSegment(segment: DataObjectPointer, reader: ObjectReader): Future[Array[Byte]] =
     reader.readRange(segment, 0, None).map(_.data.getByteArray)
 
-  /** A segment's header bytes alone, its length prefix included (as `LogFrames.readHeader` takes them): two range reads */
+  /** A segment's header bytes alone, its length prefix included (as `LogFrames.readHeader` takes them): two range reads.
+    * `IOException` if the length prefix runs past the index's chunk size, the most a segment holds
+    */
   def readSegmentHeader(segment: DataObjectPointer, reader: ObjectReader): Future[Array[Byte]] =
     reader.readRange(segment, 0, Some(4)).flatMap: prefix =>
       val bytes = prefix.data.getByteArray
@@ -118,6 +120,9 @@ final class LogStore(index: AspenIndex, val name: String, options: DirectoryOpti
       else
         val length = java.nio.ByteBuffer.wrap(bytes, 0, 4).getInt
         if length <= 0 then Future.successful(bytes)
+        else if length.toLong + 4 > index.config.chunkSize then
+          Future.failed(new IOException(s"A segment of log $name has a header length of $length bytes, past the " +
+            s"index's chunk size (${index.config.chunkSize})"))
         else reader.readRange(segment, 0, Some(4 + length)).map(_.data.getByteArray)
 
   /** The log's state as a settled read finds it, `None` if the index has no `logs` tree or the log no state key. Takes

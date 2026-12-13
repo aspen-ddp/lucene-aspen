@@ -33,9 +33,15 @@ object LogFrames:
     c.update(payload, off, len)
     c.getValue.toInt
 
+  /** The length of segment `segment`'s header (as `segmentHeader` writes it) in a log of `historyId`, whatever its
+    * `firstFrame`: the field is fixed-width and always present
+    */
+  def segmentHeaderLength(historyId: String, segment: Long): Int =
+    segmentHeader(LogSegmentHeader(historyId, segment, Some(0))).length
+
   /** Whether a segment of `segmentSize` bytes has room, after a header of `historyId`, for a frame header and a byte */
   def fitsSegment(historyId: String, segmentSize: Int): Boolean =
-    segmentSize > segmentHeader(LogSegmentHeader(historyId, Long.MaxValue)).length + FrameHeaderBytes
+    segmentSize > segmentHeaderLength(historyId, Long.MaxValue) + FrameHeaderBytes
 
   /** The header at the start of segment `n`'s `bytes` (which may be only the header) and the offset just after it.
     * `IOException` if the bytes are too short for it or it is unreadable; its history and number are not checked
@@ -68,7 +74,7 @@ object LogFrames:
       * The header's length does not depend on `firstFrame`'s value
       */
     def startSegment(n: Long, continuing: Int): Unit =
-      val headerBytes = segmentHeader(LogSegmentHeader(historyId, n)).length
+      val headerBytes = segmentHeaderLength(historyId, n)
       val after = headerBytes.toLong + continuing
       // No frame starts here if the continuation reaches the end, or leaves no room for a frame header
       val firstFrame = if segmentSize - after < FrameHeaderBytes then 0 else after.toInt
