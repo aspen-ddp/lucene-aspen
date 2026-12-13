@@ -198,12 +198,17 @@ class DiskTierSuite extends AnyFunSuite with Matchers with Eventually:
     // parses, but is not the name the tier gives the key
     val nonCanonical = dir / s"$fid.+0.+100.+100"
     os.write(nonCanonical, DiskBlockFiles.encode(key(1), bytes(1)))
+    // block-named, but a directory
+    val notAFile = file(root, key(2))
+    os.makeDir.all(notAFile / "x")
     val t = DiskTier.open(DiskCacheOptions(root, 1L << 20))
     try
       Await.result(t.scanned, 10.seconds)
       os.exists(junk) shouldBe false
       os.exists(tmp) shouldBe false
       os.exists(nonCanonical) shouldBe false
+      os.exists(notAFile) shouldBe false
+      t.contains(key(2)) shouldBe false
       os.exists(file(root, key(1))) shouldBe true
       t.contains(key(1)) shouldBe true
       t.cleanUp()

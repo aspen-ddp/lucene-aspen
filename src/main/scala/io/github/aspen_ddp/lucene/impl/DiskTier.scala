@@ -130,11 +130,14 @@ final class DiskTier private (
         case None => removeForeign(file)
     else
       blockKey(name) match
-        case Some(k) if os.isFile(file, followLinks = false) =>
+        case Some(k) =>
+          // Decided under the stripe: a write may have put a newer file here since the listing
           withStripe(k):
-            if !closed.get && os.exists(file) then
-              index.put(k, os.size(file).toInt)
-        case _ => removeForeign(file)
+            if os.isFile(file, followLinks = false) then
+              if !closed.get then index.put(k, os.size(file).toInt)
+            else if os.exists(file, followLinks = false) then
+              removeForeign(file)
+        case None => removeForeign(file)
 
   private def removeForeign(p: os.Path): Unit =
     try os.remove.all(p)
