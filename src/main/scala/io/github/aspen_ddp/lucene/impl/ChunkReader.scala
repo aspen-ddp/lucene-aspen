@@ -62,9 +62,16 @@ final class ChunkReader(entry: FileEntry, chunks: Vector[DataObjectPointer], rea
 
   /** Starts loading the blocks covering `[pos, pos + len)`, clipped to the file, that are not cached */
   def prefetch(pos: Long, len: Long): Unit =
+    prefetchLoaded(pos, len)
+
+  /** As `prefetch`, completing once the loads it started (and those already under way for those blocks) complete;
+    * fails if one of them fails
+    */
+  def prefetchLoaded(pos: Long, len: Long): Future[Unit] =
     val from = math.max(0L, pos)
     val to = math.min(length, pos + math.max(0L, len))
-    if from < to then fetch(from, to - from, onlyMissing = true)
+    if from < to then Future.sequence(fetch(from, to - from, onlyMissing = true).map(_._3)).map(_ => ())
+    else Future.unit
 
   /** Starts loading up to `n` blocks following the one holding `pos` that are not cached */
   def prefetchAfter(pos: Long, n: Int): Unit =

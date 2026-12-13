@@ -167,6 +167,13 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     if offset >= 0 && length > 0 && offset < len then
       chunks.prefetch(base + offset, math.min(length, len - offset))
 
+  /** As `prefetch`, completing once the blocks of the range are cached; fails if a load fails */
+  private[lucene] def prefetchLoaded(offset: Long, length: Long): Future[Unit] =
+    ensureOpen()
+    if offset >= 0 && length > 0 && offset < len then
+      chunks.prefetchLoaded(base + offset, math.min(length, len - offset))
+    else Future.unit
+
   override def updateIOContext(context: IOContext): Unit = readAhead = AspenIndexInput.readsAhead(context)
 
   override def isLoaded(): Optional[java.lang.Boolean] = Optional.empty()

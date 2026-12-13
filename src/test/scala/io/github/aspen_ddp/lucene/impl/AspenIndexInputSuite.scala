@@ -176,6 +176,57 @@ class AspenIndexInputSuite extends LuceneAspenSuite:
       afterRead.hits should be >= 4L
       same should be (true)
 
+  atest("prefetchLoaded completes once every block of the range is cached"):
+    val bytes = randomBytes(10000)
+    val cache = new BlockCache(1L << 24)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f", cache)
+      e <- t.lookup("f", client)
+      _ <- in.prefetchLoaded(1000, 5000)
+      r <- blockingly:
+        val keys = (1000L until 6000L).map(p => (p / 4096).toInt -> (((p % 4096) / 512).toInt * 512)).distinct
+          .map((c, off) => BlockKey(e.get.fileId, c, off, math.min(512, math.min(4096, 10000 - c * 4096) - off)))
+        (keys.forall(cache.contains), cache.stats.hits)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      r._1 should be (true)
+      r._2 should be (0L)
+
+  atest("prefetchLoaded of a slice loads the slice's range of the file"):
+    val bytes = randomBytes(10000)
+    val cache = new BlockCache(1L << 24)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f", cache)
+      e <- t.lookup("f", client)
+      s = in.slice("s", 4096, 2000)
+      _ <- s.asInstanceOf[AspenIndexInput].prefetchLoaded(0, 2000)
+      r <- blockingly:
+        val fid = e.get.fileId
+        ((0 until 4).map(b => cache.contains(BlockKey(fid, 1, b * 512, 512))),
+          (0 until 8).exists(b => cache.contains(BlockKey(fid, 0, b * 512, 512))))
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield
+      r._1.forall(identity) should be (true)
+      r._2 should be (false)
+
+  atest("prefetchLoaded of a cached range starts no load"):
+    val bytes = randomBytes(10000)
+    val cache = new BlockCache(1L << 24)
+    for
+      (index, t, lm) <- setup(bytes)
+      in <- open(index, t, lm, "f", cache)
+      misses <- blockingly:
+        in.readBytes(new Array[Byte](2048), 0, 2048)
+        cache.stats.misses
+      _ <- in.prefetchLoaded(0, 2048)
+      _ <- blockingly(in.close())
+      _ <- lm.stop()
+    yield cache.stats.misses should be (misses)
+
   atest("a SEQUENTIAL context reads readAheadBlocks ahead; the default context does not"):
     val bytes = randomBytes(6000)
     val seqCache = new BlockCache(1L << 24)
