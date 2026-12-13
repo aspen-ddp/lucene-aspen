@@ -89,6 +89,17 @@ class DiskTierSuite extends AnyFunSuite with Matchers with Eventually:
     os.exists(stray / "manifest") shouldBe false
     os.exists(stray / "stray.txt") shouldBe true
 
+  test("a directory holding only cache.lock and a leftover manifest temp opens, and the temp is deleted"):
+    val root = os.temp.dir()
+    os.write(root / "cache.lock", "")
+    val tmp = root / s"manifest.${UUID.randomUUID()}.tmp"
+    os.write(tmp, "partial")
+    val t = DiskTier.open(DiskCacheOptions(root, 1L << 20))
+    try
+      os.exists(tmp) shouldBe false
+      codec.DiskCacheManifest.parseFrom(os.read.bytes(root / "manifest")).formatVersion shouldBe 1
+    finally t.close()
+
   test("size eviction keeps the weight under maxBytes and deletes evicted files"):
     val root = os.temp.dir()
     val w = DiskBlockFiles.encode(key(0), bytes(0)).length

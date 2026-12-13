@@ -73,12 +73,16 @@ final class DiskTier private (
 
   private def fileOf(k: BlockKey): os.Path = blocksDir / DiskBlockFiles.relativePath(k)
 
-  /** Deletes an evicted block's file, unless the key was indexed again (a newer file) since */
+  /** Deletes an evicted block's file, unless the key was indexed again (a newer file) since. Nothing once closed: then
+    * notifications run on the calling thread, which may hold another stripe, and a file left unindexed is harmless
+    * (the next open's scan indexes it). Before close they always run on io, never under a caller's stripe
+    */
   private def evicted(k: BlockKey): Unit =
-    withStripe(k):
-      if !index.underlying.asMap().containsKey(k) then
-        try Files.deleteIfExists(fileOf(k).toNIO)
-        catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting evicted block ${fileOf(k)} failed: $e")
+    if !closed.get then
+      withStripe(k):
+        if !index.underlying.asMap().containsKey(k) then
+          try Files.deleteIfExists(fileOf(k).toNIO)
+          catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting evicted block ${fileOf(k)} failed: $e")
 
   def contains(k: BlockKey): Boolean = index.underlying.asMap().containsKey(k)
 
@@ -226,6 +230,9 @@ object DiskTier:
         held.remove(key)
         throw e
 
+  private def isManifestTemp(name: String): Boolean =
+    name.startsWith(s"$ManifestName.") && name.endsWith(".tmp")
+
   private def syncDir(dir: os.Path): Unit =
     val ch = FileChannel.open(dir.toNIO, StandardOpenOption.READ)
     try ch.force(true)
@@ -250,10 +257,14 @@ object DiskTier:
 
       val manifest = dir / ManifestName
       if !wrap("check manifest") { os.exists(manifest) } then
-        val strangers = wrap("list") { os.list(dir).map(_.last).filter(_ != LockName) }
+        // A crash during a first open may leave a manifest temp; anything else is not ours
+        val (temps, strangers) = wrap("list") {
+          os.list(dir).filter(_.last != LockName).partition(p => isManifestTemp(p.last))
+        }
         if strangers.nonEmpty then
           throw new IOException(
             s"Disk cache directory $dir is not a disk cache directory: it has no manifest and is not empty")
+        wrap("delete manifest temps") { temps.foreach(os.remove(_)) }
         wrap("write manifest") {
           val tmp = dir / s"$ManifestName.${UUID.randomUUID()}.tmp"
           val mc = FileChannel.open(tmp.toNIO, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)
