@@ -683,7 +683,10 @@ leaseExpiry)`. `start` inserts it and a daemon scheduler (one per manager) renew
 re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is *lost*
 when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock (a manager not yet started is not
 lost). `stop` stops the renewals and deletes the key once any renewal already begun has finished, best effort; a renewal
-begun after `stop` does nothing, so none re-inserts the key after the delete. A lease insert (at `start`, or a renewal's
+begun after `stop` does nothing, so none re-inserts the key after the delete.
+
+`AspenDirectory.stopLeaseRenewal()` is public, for tests and fault injection: the instance stops renewing its leases but
+removes nothing, so it behaves as a crashed process would once they expire. A lease insert (at `start`, or a renewal's
 re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is `Deleting` or freed; otherwise it guards the
 `state` key at the revision it read (`Transaction.guardKeys`, a shared guard that folds into the root update the first
 insert into the empty `leases` tree makes). So no directory starts on an index being deleted (see "Closing and deleting
@@ -977,7 +980,7 @@ objects those name would not be freed.
 - **Bounded calls.** Each Aspen step of a blocking call is bounded by `ioTimeout` (60 s), and calls of several steps
   wait a small multiple of it; they fail with an `IOException` rather than hang when Aspen is unavailable.
 - **Directory contract.** `sbt conformance/test` runs Lucene's own `BaseDirectoryTestCase` (lucene-test-framework
-  10.6.0) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
+  10.6.1) against `AspenDirectory`, with a 4096-byte chunk and 512-byte blocks so that files span many blocks and
   chunks. Every test passes except two that skip themselves because they need an `FSDirectory` on a local filesystem:
   `testFsyncDoesntCreateNewFiles` (deletes a file behind the directory's back through the filesystem) and
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem

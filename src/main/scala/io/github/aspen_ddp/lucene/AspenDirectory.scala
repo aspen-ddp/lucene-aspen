@@ -263,8 +263,11 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   /** Tests: the id of this instance's lease */
   private[lucene] def leaseInstanceId: java.util.UUID = leases.instanceId
 
-  /** Tests: stops renewing this instance's lease without removing it or its registrations, as a crash does */
-  private[lucene] def stopLeaseRenewal(): Unit = leases.stopRenewing()
+  /** For tests and fault injection: this instance stops renewing its leases, so it behaves as a crashed process's would
+    * once they expire. Nothing is removed or released; other instances take over its write locks and reclaim its files
+    * only after the lease expiry.
+    */
+  def stopLeaseRenewal(): Unit = leases.stopRenewing()
 
   /** Tests: runs one reclaim pass now, under the held `write.lock` */
   private[lucene] def reclaimNow(): ReclaimReport =
