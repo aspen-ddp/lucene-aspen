@@ -138,7 +138,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
       done = read((abs - blockStart).toInt)
 
   /** Makes the block holding file position `abs` the current one, through the cache for the first
-    * `AspenIndexInput.CachedAttempts` attempts and uncached after, then starts the read-ahead if enabled
+    * `AspenIndexInput.CachedAttempts` attempts and uncached after, then, on a read's first attempt, starts the read-ahead if enabled
     */
   private def load(abs: Long, attempt: Int): Unit =
     ensureOpen()
@@ -146,7 +146,7 @@ final class AspenIndexInput private (desc: String, file: OpenFile, base: Long, l
     block = file.await(
       if attempt <= AspenIndexInput.CachedAttempts then chunks.block(c, b) else chunks.blockUncached(c, b))
     blockStart = chunks.blockStart(c, b)
-    if readAhead then chunks.prefetchAfter(abs, file.options.readAheadBlocks)
+    if readAhead && attempt == 1 then chunks.prefetchAfter(abs, file.options.readAheadBlocks)
 
   /** Copies the bytes from `abs` to the end of its block, at most `max`, into `dst` at `off`; returns how many */
   private def copyFromBlock(abs: Long, dst: Array[Byte], off: Int, max: Int): Int =
