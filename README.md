@@ -110,6 +110,12 @@ before committing them.
 | `holder` | the host name | names the instance in its lease, for operators |
 | `mirror` | `None` (remote mode) | `Some(MirrorOptions(path))` reads a local copy of each commit under `path` |
 
+Remote mode reads from Aspen through the block cache; mirror mode keeps a local copy of the whole index. An on-disk
+tier for remote mode's block cache, bounded by size, is planned for hosts whose disk cannot hold the whole index (see
+`Todo.txt`). It was chosen over a hybrid mode, a size-limited mirror that keeps its highest-priority files local and
+reads the rest remotely, because it is simpler to build and gives most of the benefit. It does not rule that hybrid
+out: it could be added later, on top of the disk tier, should the need arise.
+
 Once a directory's lease has expired, the write lock of a crashed writer can be taken and the files a crashed reader
 had open can be freed. `leaseExpiry` is stored in the lease and must exceed `leaseRenewInterval`. A call made of several
 Aspen steps waits a small multiple of `ioTimeout`.

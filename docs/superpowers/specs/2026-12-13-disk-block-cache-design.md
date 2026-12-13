@@ -26,7 +26,10 @@ disk. The disk tier survives restarts, so a restarted remote reader starts with 
   A Lucene reader keeps every file of its segments open for its life and the mirror cannot evict an mmapped file, so a
   size-limited mirror could only choose, per file, at open time, whether to read it locally, and would read the rest
   remotely through this tier. That is close to remote mode with a large disk tier, and would be a third set of read
-  behaviour to build and test. Where local disk cannot hold the index, use remote mode with a disk tier.
+  behaviour to build and test. Where local disk cannot hold the index, use remote mode with a disk tier. This
+  was chosen for simplicity of implementation and most benefit for the work; it does not preclude a hybrid mode
+  (local files for the highest-priority files, the rest remote through this tier), which could be added later on top
+  of this tier should the need arise.
 - Off-heap memory tier (Todo item 2).
 - Writing outputs' bytes into the disk tier (write-through of files being written). Only blocks read are cached.
 - Removing the blocks of deleted index files eagerly. They are never asked for again and size eviction removes them.
