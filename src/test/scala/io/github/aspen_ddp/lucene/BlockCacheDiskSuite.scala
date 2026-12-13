@@ -110,7 +110,11 @@ class BlockCacheDiskSuite extends AnyFunSuite with Matchers with Eventually:
   test("Review Focus 5: after close the cache keeps serving, memory-only"):
     val root = os.temp.dir()
     val c = BlockCache(1L << 20, Some(DiskCacheOptions(root, 1L << 20)))
+    get(c, k8)
+    eventually(c.onDisk(k8) shouldBe true)
     c.close()
+    // On disk before the close, but a closed cache skips its disk tier
+    c.onDisk(k8) shouldBe false
     get(c, k9).toSeq shouldBe bytes(k9).toSeq
     c.onDisk(k9) shouldBe false
     c.contains(k9) shouldBe true

@@ -86,7 +86,8 @@ final class DiskTier private (
           try os.remove(fileOf(k), checkExists = false)
           catch case NonFatal(e) => logger.warn(s"Disk cache $path: deleting evicted block ${fileOf(k)} failed: $e")
 
-  def contains(k: BlockKey): Boolean = index.underlying.asMap().containsKey(k)
+  /** True when the block is indexed on disk; false once closed, since a closed tier serves nothing */
+  def contains(k: BlockKey): Boolean = !closed.get && index.underlying.asMap().containsKey(k)
 
   def touch(k: BlockKey): Unit = index.getIfPresent(k): Unit
 
