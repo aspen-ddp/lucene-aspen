@@ -53,13 +53,15 @@ final class LocalStore private (
     catch case _: NoSuchFileException => None
 
   def openTemp(id: UUID): LocalTemp =
-    if closed.get then
-      throw new IOException("closed")
     val path = dir / s"$id.${UUID.randomUUID()}.tmp"
-    io("create temp") {
-      new LocalTemp(this, id, path, FileChannel.open(path.toNIO, StandardOpenOption.CREATE_NEW,
-        StandardOpenOption.WRITE))
-    }
+    // Under the commit lock, so a close cannot begin between the check and the temp's creation
+    commitLock.synchronized:
+      if closed.get then
+        throw new IOException("closed")
+      io("create temp") {
+        new LocalTemp(this, id, path, FileChannel.open(path.toNIO, StandardOpenOption.CREATE_NEW,
+          StandardOpenOption.WRITE))
+      }
 
   def remove(id: UUID): Unit =
     io("remove") { Files.deleteIfExists(file(id).toNIO) }

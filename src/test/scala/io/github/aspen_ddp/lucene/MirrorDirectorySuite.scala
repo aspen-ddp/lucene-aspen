@@ -381,6 +381,8 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             m.beforeTempWrite = () =>
               entered.countDown()
               release.await(30, TimeUnit.SECONDS)
+            val started = java.util.concurrent.ConcurrentHashMap.newKeySet[UUID]()
+            m.beforeFile = id => started.add(id)
             commit(w, "b", 200)
             d.listAll()
             entered.await(30, TimeUnit.SECONDS) should be (true)
@@ -393,6 +395,7 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             eventually { m.downloading should be (false) }
             names.filter(_.endsWith(".tmp")) should be (empty)
             names should be (settled)
+            started.asScala.foreach(id => names.filter(_.startsWith(id.toString)) should be (empty))
             os.remove.all(sub)
             Thread.sleep(1000)
             os.exists(sub) should be (false)
