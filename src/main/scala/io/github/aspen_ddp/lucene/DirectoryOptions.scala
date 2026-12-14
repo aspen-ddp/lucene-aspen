@@ -4,9 +4,28 @@ import java.net.InetAddress
 import scala.concurrent.duration.*
 import scala.util.Try
 
-/** A local mirror of the index's files: the directory it lives in and how many files are downloaded at once */
-final case class MirrorOptions(path: os.Path, downloadParallelism: Int = 4):
+/** A local mirror of the index's files.
+  *
+  * @param path the directory the mirror lives in
+  * @param downloadParallelism how many files are downloaded at once
+  * @param waitOnOpen planned: whether opening the directory, and each new commit, waits for the commit's files to be
+  *                   local (the default) or serves what is local and downloads in the background. Declared here; not
+  *                   yet acted on
+  * @param showBeforeLocal planned: whether a commit is shown before its files are local, reading the rest remotely
+  *                        until they are. Declared here; not yet acted on
+  * @param minFreeBytes planned: a floor of free bytes on the mirror's volume that downloads must leave, read at each
+  *                     download. The default, `MirrorOptions.NoFloor`, is zero. Declared here; not yet acted on
+  */
+final case class MirrorOptions(path: os.Path,
+                               downloadParallelism: Int = 4,
+                               waitOnOpen: Boolean = true,
+                               showBeforeLocal: Boolean = false,
+                               minFreeBytes: () => Long = MirrorOptions.NoFloor):
   require(downloadParallelism > 0, s"downloadParallelism ($downloadParallelism) must be positive")
+
+object MirrorOptions:
+  /** No free-space floor: `minFreeBytes` of zero */
+  val NoFloor: () => Long = () => 0L
 
 /** An on-disk tier of a `BlockCache`: the directory it lives in and the most bytes of block files it keeps there */
 final case class DiskCacheOptions(path: os.Path, maxBytes: Long):

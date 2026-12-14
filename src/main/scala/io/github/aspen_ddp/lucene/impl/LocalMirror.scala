@@ -422,8 +422,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     try removeIfUnused(id)
     catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
 
-  /** Idempotent. Stops starting downloads, the running target's later calls included; files in flight finish on their
-    * own
+  /** Idempotent. Stops starting downloads, the running target's later calls included; files in flight stop at their
+    * next chunk and are deleted: nothing is written to the mirror folder once this has begun
     */
   def close(): Unit =
     if closed.compareAndSet(false, true) then

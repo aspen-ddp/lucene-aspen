@@ -53,6 +53,8 @@ final class LocalStore private (
     catch case _: NoSuchFileException => None
 
   def openTemp(id: UUID): LocalTemp =
+    if closed.get then
+      throw new IOException("closed")
     val path = dir / s"$id.${UUID.randomUUID()}.tmp"
     io("create temp") {
       new LocalTemp(this, id, path, FileChannel.open(path.toNIO, StandardOpenOption.CREATE_NEW,
@@ -81,9 +83,15 @@ final class LocalStore private (
 
   private val closed = new java.util.concurrent.atomic.AtomicBoolean(false)
 
+  /** Whether `close` has begun: no temp writes or commits succeed after it */
+  private[impl] def isClosed: Boolean = closed.get
+
+  private[impl] val commitLock = new Object
+
   def close(): Unit =
-    if closed.compareAndSet(false, true) then
-      doClose()
+    commitLock.synchronized:
+      if closed.compareAndSet(false, true) then
+        doClose()
 
   private def doClose(): Unit =
     try mmap.close()
@@ -99,6 +107,8 @@ final class LocalStore private (
 final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path, ch: FileChannel):
   def write(b: Array[Byte], off: Int, len: Int): Unit =
     store.beforeTempWrite()
+    if store.isClosed then
+      throw new IOException("closed")
     try
       val buf = java.nio.ByteBuffer.wrap(b, off, len)
       while buf.hasRemaining do ch.write(buf)
@@ -106,17 +116,15 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
       case e: IOException => throw e
       case NonFatal(e) => throw new IOException(s"Writing $path failed: $e", e)
 
-  /** Makes the file visible under its id, durably. If the id already exists the temp is deleted instead. */
+  /** Makes the file visible under its id, durably. If the id already exists, or the store has closed, the temp is
+    * deleted instead.
+    */
   def commit(): Unit =
     try
-      ch.force(true)
-      ch.close()
-      val target = store.dir / id.toString
-      if Files.exists(target.toNIO) then
-        Files.deleteIfExists(path.toNIO)
+      if store.isClosed then
+        abandon()
       else
-        Files.move(path.toNIO, target.toNIO, StandardCopyOption.ATOMIC_MOVE)
-        store.syncDir()
+        commitOpen()
     catch
       case e: IOException =>
         abandon()
@@ -124,6 +132,18 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
       case NonFatal(e) =>
         abandon()
         throw new IOException(s"Committing $path failed: $e", e)
+
+  private def commitOpen(): Unit =
+    ch.force(true)
+    ch.close()
+    val target = store.dir / id.toString
+    // Under the store's commit lock, so a close cannot slip in between the check and the move
+    store.commitLock.synchronized:
+      if store.isClosed || Files.exists(target.toNIO) then
+        Files.deleteIfExists(path.toNIO)
+      else
+        Files.move(path.toNIO, target.toNIO, StandardCopyOption.ATOMIC_MOVE)
+        store.syncDir()
 
   def abandon(): Unit =
     try ch.close()

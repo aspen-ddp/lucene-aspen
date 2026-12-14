@@ -466,6 +466,11 @@ Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full loc
 serves reads from it through Lucene's `MMapDirectory`; `None`, the default, is remote mode. The application picks the
 mode per directory.
 
+`MirrorOptions` also declares three options of the planned serve-first mode, none yet acted on (planned): `waitOnOpen`
+(default `true`: opening, and each new commit, waits for the commit's files to be local), `showBeforeLocal` (default
+`false`: show a commit before its files are local, reading the rest remotely until they are) and `minFreeBytes` (a
+function read at each download, default `MirrorOptions.NoFloor`, zero: a floor of free bytes the volume must keep).
+
 - **Local layout.** Each index has its own subdirectory, `<path>/<index registry UUID>/` (the id `AspenIndex.create`
   registers), so one path serves several indexes and a deleted and re-created name gets a fresh one. It holds
   `mirror.lock`, whose OS lock (`FileChannel.tryLock`) the directory holds while open and the OS drops when the process
@@ -558,8 +563,9 @@ mode per directory.
   write-through falls back to remote reads. Each failure is logged; only a failing target is rate-limited, by its
   back-off. A crash leaves complete files, which the next
   `open` checks and reuses, temporary files, which it deletes, and `mirror.lock` free. `close` stops starting
-  downloads (the running target's later download calls included) and releases the lock; files in flight finish on
-  their own.
+  downloads (the running target's later download calls included) and releases the lock; files in flight stop at their
+  next chunk and are deleted, so nothing is written to the mirror folder once `close` has begun (a commit racing the
+  close is serialised with it and deletes its temp instead of renaming).
 
 Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`, seeing each commit; near-real-time readers use
 `AspenNrtReaderManager` instead (below).

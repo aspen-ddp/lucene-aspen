@@ -365,6 +365,39 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               finally after.close()
           finally w.close()
 
+  atest("a download in flight at close creates no file in the mirror folder afterwards"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            val m = mirrorOf(d)
+            val entered = new CountDownLatch(1)
+            val release = new CountDownLatch(1)
+            m.beforeTempWrite = () =>
+              entered.countDown()
+              release.await(30, TimeUnit.SECONDS)
+            commit(w, "b", 200)
+            d.listAll()
+            entered.await(30, TimeUnit.SECONDS) should be (true)
+            val sub = os.list(root).head
+            def names = os.list(sub).map(_.last).toSet
+            d.close()
+            // Files local before the close, and none of the in-flight ones, are all that may ever be there
+            val settled = names.filterNot(_.endsWith(".tmp"))
+            release.countDown()
+            eventually { m.downloading should be (false) }
+            names.filter(_.endsWith(".tmp")) should be (empty)
+            names should be (settled)
+            os.remove.all(sub)
+            Thread.sleep(1000)
+            os.exists(sub) should be (false)
+          finally w.close()
+
   atest("a failing target is retried only after a back-off that doubles; a newer commit is tried at once"):
     newIndex().flatMap: index =>
       blockingly:
