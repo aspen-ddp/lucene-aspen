@@ -289,3 +289,34 @@ class LeaseManagerSuite extends LuceneAspenSuite:
     yield
       results.size should be (50)
       results.forall(identity) should be (true)
+
+  private def awaitAllAdvanced(index: AspenIndex, managers: List[LeaseManager], before: Map[UUID, LeaseState],
+                               deadline: Deadline): Future[Map[UUID, LeaseState]] =
+    LeaseManager.readAll(index, client).flatMap: now =>
+      val done = managers.forall(m => now.get(m.instanceId).exists(_.renewedAt.asLong > before(m.instanceId).renewedAt.asLong))
+      if done || deadline.isOverdue() then Future.successful(now)
+      else Future(Thread.sleep(50))(using scala.concurrent.ExecutionContext.global).flatMap(_ => awaitAllAdvanced(index, managers, before, deadline))
+
+  atest("leases of many directories renew on one shared thread"):
+    val fast = opts.copy(leaseRenewInterval = 50.millis)
+    def threads(prefix: String) =
+      import scala.jdk.CollectionConverters.*
+      Thread.getAllStackTraces.keySet.asScala.count(t => t.isAlive && t.getName.startsWith(prefix))
+    for
+      index <- newIndex()
+      managers = List.fill(50)(new LeaseManager(index, fast))
+      _ <- Future.sequence(managers.map(_.start()))
+      before <- LeaseManager.readAll(index, client)
+      _ <- Future(Thread.sleep(300))(using scala.concurrent.ExecutionContext.global)
+      // Under load the renewals of 50 leases can take longer than 300 ms: wait (bounded) until all have advanced
+      after <- awaitAllAdvanced(index, managers, before, Deadline.now + 20.seconds)
+      perInstance = threads("lease-renewal-")
+      shared = threads("lucene-aspen-lease-renewal")
+      _ <- Future.sequence(managers.map(_.stop()))
+      gone <- LeaseManager.readAll(index, client)
+    yield
+      managers.foreach: m =>
+        after(m.instanceId).renewedAt.asLong should be > before(m.instanceId).renewedAt.asLong
+      perInstance should be (0)
+      shared should be (1)
+      gone.keySet.intersect(managers.map(_.instanceId).toSet) should be (Set.empty)

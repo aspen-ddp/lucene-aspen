@@ -11,7 +11,7 @@ import scribe.Logging
 import java.nio.file.NoSuchFileException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.{Executors, ScheduledExecutorService, TimeUnit}
+import java.util.concurrent.{Executors, ScheduledExecutorService, ScheduledFuture, TimeUnit}
 import scala.collection.mutable
 import scala.concurrent.duration.{Deadline, FiniteDuration}
 import scala.concurrent.{ExecutionContext, Future}
@@ -58,7 +58,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   private val renewing = new AtomicBoolean(false)
   /** Serialises renewals, so a renewal's floor cannot be overtaken by an older one */
   private var renewalTail: Future[Unit] = Future.unit
-  private var scheduler: Option[ScheduledExecutorService] = None
+  private var renewal: Option[ScheduledFuture[?]] = None
 
   private case class FileRegistration(seq: Long, count: Int, generation: Long)
 
@@ -77,7 +77,7 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   /** True when no renewal began successfully within `leaseExpiry`: the reclaimer may have removed the lease */
   def isLost: Boolean = monotonicNanos() - lastRenewalStartNanos > options.leaseExpiry.toNanos
 
-  /** Inserts the lease key, then renews it every `leaseRenewInterval` on a daemon thread. The insert counts as a
+  /** Inserts the lease key, then renews it every `leaseRenewInterval` on the process's shared timer. The insert counts as a
     * renewal, so `stop` waits for it
     */
   def start(): Future[Unit] =
@@ -90,13 +90,9 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
       lastRenewalStartNanos = started
       lock.synchronized:
         if !stopped then
-          val s = Executors.newSingleThreadScheduledExecutor: r =>
-            val t = new Thread(r, s"lease-renewal-$instanceId")
-            t.setDaemon(true)
-            t
-          scheduler = Some(s)
           val ms = options.leaseRenewInterval.toMillis
-          s.scheduleWithFixedDelay(() => scheduledRenewal(), ms, ms, TimeUnit.MILLISECONDS)
+          renewal = Some(LeaseManager.timer.scheduleWithFixedDelay(() => scheduledRenewal(), ms, ms,
+            TimeUnit.MILLISECONDS))
 
   private def scheduledRenewal(): Unit =
     // A renewal still in flight (slow cluster) is not queued behind: its successor is the next tick
@@ -134,14 +130,14 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
   private[lucene] def stopRenewing(): Unit =
     stopped = true
     lock.synchronized:
-      scheduler.foreach(_.shutdownNow())
-      scheduler = None
+      renewal.foreach(_.cancel(false))
+      renewal = None
 
   /** Tests: stops the scheduled renewals but still allows `renewNow`, for a reader whose renewal is merely late */
   private[lucene] def pauseRenewal(): Unit =
     lock.synchronized:
-      scheduler.foreach(_.shutdownNow())
-      scheduler = None
+      renewal.foreach(_.cancel(false))
+      renewal = None
 
   // ---- Leases ----
 
@@ -309,6 +305,15 @@ final class LeaseManager(index: AspenIndex, options: DirectoryOptions, monotonic
     LeaseManager.retrying(client, options.ioTimeout)(attempt)
 
 object LeaseManager:
+  /** The name of the timer thread below, which outlives every directory (crash-only: nothing stops it) */
+  val ThreadName = "lucene-aspen-lease-renewal"
+
+  /** Fires the renewals of every lease of the process; a renewal itself runs on the manager's execution context */
+  private lazy val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor: r =>
+    val t = new Thread(r, ThreadName)
+    t.setDaemon(true)
+    t
+
   /** Retries commits that collided or whose outcome is unknown, until `ioTimeout` has passed since the call (checked
     * before each attempt, each of which is itself bounded: reads by the read timeout, commits by Aspen's transaction
     * horizon). Any other failure, or the timeout, ends it with that failure, so no abandoned call keeps retrying.

@@ -705,8 +705,8 @@ is reading freed. Its reads of the freed chunks then fail with a plain `IOExcept
 lease gone and bumps its generation, and with `LeaseLost` after that. They never return wrong data.
 
 **Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt, openFloor,
-leaseExpiry)`. `start` inserts it and a daemon scheduler (one per manager) renews it every `leaseRenewInterval` (default
-5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision
+leaseExpiry)`. `start` inserts it and one daemon timer thread shared by every manager of the process
+(`lucene-aspen-lease-renewal`, as for the reclaimer) renews it every `leaseRenewInterval` (default 5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision
 (the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as expired) it is
 re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is *lost*
 when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock (a manager not yet started is not
