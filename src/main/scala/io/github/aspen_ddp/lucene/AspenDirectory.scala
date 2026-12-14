@@ -51,8 +51,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   private def await[T](f: scala.concurrent.Future[T], what: String, scale: Int = 1): T =
     Blocking.await(f, options.ioTimeout * scale, s"$what in ${index.name}")
 
-  /** Starts the lease, then in mirror mode blocks until the newest commit is local. If the mirror fails to start,
-    * the mirror is closed and the lease stopped before the failure is thrown
+  /** Starts the lease, then in mirror mode shows the newest commit: with `MirrorOptions.waitOnOpen` (the default) it
+    * blocks until that commit is local, without it it returns once the commit is parsed and downloads it in the
+    * background. If the mirror fails to start, the mirror is closed and the lease stopped before the failure is thrown
     */
   private[lucene] def start(): Unit =
     await(leases.start(), "starting the lease", 2)
@@ -331,7 +332,8 @@ object AspenDirectory:
   val WriteLock = "write.lock"
 
   /** Opens a directory on `index` and starts its lease; blocks until the lease is in place. In mirror mode it also
-    * blocks until the index's newest commit is local, and fails `MirrorInUse` if another directory holds the mirror
+    * blocks until the index's newest commit is local (with `MirrorOptions.waitOnOpen = false` only until it is parsed,
+    * reading what is not local from Aspen), and fails `MirrorInUse` if another directory holds the mirror
     */
   def open(index: AspenIndex, options: DirectoryOptions = DirectoryOptions())(using ExecutionContext): AspenDirectory =
     open(index, options, _ => ())

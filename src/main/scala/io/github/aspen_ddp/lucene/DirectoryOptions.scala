@@ -8,11 +8,11 @@ import scala.util.Try
   *
   * @param path the directory the mirror lives in
   * @param downloadParallelism how many files are downloaded at once
-  * @param waitOnOpen planned: whether opening the directory, and each new commit, waits for the commit's files to be
-  *                   local (the default) or serves what is local and downloads in the background. Declared here; not
-  *                   yet acted on
-  * @param showBeforeLocal planned: whether a commit is shown before its files are local, reading the rest remotely
-  *                        until they are. Declared here; not yet acted on
+  * @param waitOnOpen whether opening the directory waits for the newest commit's files to be local (the default), or
+  *                   shows that commit once it is parsed, reads what is not local from Aspen, and downloads it in the
+  *                   background
+  * @param showBeforeLocal whether a refresh (`listAll`) shows a newer commit at once, reading what is not local from
+  *                        Aspen until its download completes, or (the default) only once its files are local
   * @param minFreeBytes a floor of usable bytes the mirror's file system must keep, read at each download and
   *                     write-through: a download that would leave less (counting the downloads in flight in this JVM)
   *                     is held back and retried, a write-through keeps no local copy. Best effort. The default,

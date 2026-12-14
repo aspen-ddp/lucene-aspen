@@ -466,10 +466,14 @@ Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full loc
 serves reads from it through Lucene's `MMapDirectory`; `None`, the default, is remote mode. The application picks the
 mode per directory.
 
-`MirrorOptions` also declares two options of the planned serve-first mode, not yet acted on (planned): `waitOnOpen`
-(default `true`: opening, and each new commit, waits for the commit's files to be local) and `showBeforeLocal` (default
-`false`: show a commit before its files are local, reading the rest remotely until they are). Its `minFreeBytes`, the
-free-space floor, is implemented (see *The free-space floor* below).
+Two options of `MirrorOptions` make a *serve-first* mirror, one that serves a commit before it is local (implemented
+for commits; the NRT reader manager's side is planned). They are separate, and each default keeps the behaviour
+described below without them. `waitOnOpen` (default `true`) makes `open` wait for the newest commit to be local;
+`false` makes `open` show it at once and download it in the background (see *`open`*). `showBeforeLocal` (default
+`false`) makes a refresh show a newer commit only once it is local; `true` shows it at once and downloads it in the
+background (see *Refresh*). `waitOnOpen = false` with `showBeforeLocal = false` is a mirror that never blocks its
+opener yet moves to a new commit only once it is local; with `showBeforeLocal = true` as well it always serves the
+newest commit at once. Its `minFreeBytes`, the free-space floor, is described in *The free-space floor* below.
 
 - **Local size (implemented).** `AspenDirectory.localBytes` is the bytes of the complete local files plus the bytes
   written so far to downloads in flight; 0 in remote mode. `LocalStore` keeps it as a running total, initialised at open
@@ -516,8 +520,9 @@ free-space floor, is implemented (see *The free-space floor* below).
   the floor and the usable space, and later ones at debug, not at warn as other failures are, so a long hold does not
   log at every retry. `LocalMirror.heldByFloor` is true while the latest target ended held by the floor (a cancelled
   target leaves it as it was). Best effort, not a guarantee: other writers to the file system, write-throughs and the
-  downloads of mirrors without a floor are not reserved for. `open`, which waits for the newest commit, fails if the
-  floor holds a download back, as on any other failure.
+  downloads of mirrors without a floor are not reserved for. With `waitOnOpen` (the default), `open`, which waits for
+  the newest commit, fails if the floor holds a download back, as on any other failure; without it, `open` downloads
+  nothing before it returns (see *`open`*), so the floor never fails it, nor a refresh with `showBeforeLocal`.
 - **The shown commit.** A mirror directory shows one commit: a `segments_N` and the file id of every name it uses
   (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists at most one
   `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;
@@ -527,21 +532,38 @@ free-space floor, is implemented (see *The free-space floor* below).
   names even once they are gone from the table, and `openInput` and `fileLength` of those names use the local file
   with no Aspen access. So a reader whose commit the writer deleted,
   while the next one downloads, keeps a valid and readable commit rather than failing `IndexNotFoundException`. Lucene's
-  `DirectoryReader.openIfChanged` needs no change: it never sees a commit that is not fully local.
-- **Parsing a commit** reads only local files: `SegmentInfos.readCommit` runs on a view whose `openInput` fails for a
-  file that is not local, and that file (the `segments_N`, then each `.si`) is downloaded as a `Future` and the parse
-  retried. No pool thread waits on another future, so a bounded pool cannot starve. Then all the commit's files are
-  downloaded. The file lists of up to 64 parsed commits are cached by the file id of their `segments_N`.
-- **`open`** blocks the caller until the newest commit is local and shown; on an empty index it returns at once. It
-  waits on downloads that run on the directory's `ExecutionContext`, so it must not be called from a thread of a
-  bounded pool that the directory itself uses. If the commit loses a file meanwhile (`NoSuchFileException`: the writer
-  moved on), it starts again with the then-newest commit; any other failure, or the same commit failing twice, fails
-  `open`, which closes the mirror and stops the lease before throwing.
+  `DirectoryReader.openIfChanged` needs no change: without the serve-first options it never sees a commit that is not
+  fully local. With them (`waitOnOpen = false` at `open`, `showBeforeLocal` at a refresh) the shown commit may not be
+  local yet: it is then the download target, and its names that are not local are read remotely by the entries listed
+  when it was shown (no lookup; a file the writer deleted since stays readable until it is reclaimed), `fileLength`
+  being the entry's length, through switching inputs that move to the local copy as each file arrives. Its files are
+  kept from the sweep and `deleteFile`, local or arriving, as any shown commit's.
+- **Parsing a commit** for a download reads only local files: `SegmentInfos.readCommit` runs on a view whose
+  `openInput` fails for a file that is not local, and that file (the `segments_N`, then each `.si`) is downloaded as a
+  `Future` and the parse retried. No pool thread waits on another future, so a bounded pool cannot starve. Then all the
+  commit's files are downloaded. A commit shown before it is local (the serve-first options) is parsed on the caller's
+  thread through the same view, which reads a file that is not local from Aspen instead (the `segments_N` and `.si`
+  files, which are small): it waits for no download, so neither a download queue busy with large files nor the
+  free-space floor holds it up, and those files are then downloaded with the rest. The file lists of up to 64 parsed
+  commits are cached by the file id of their `segments_N`, so the target that follows does not parse again.
+- **`open`**, with `waitOnOpen` (the default), blocks the caller until the newest commit is local and shown; on an
+  empty index it returns at once. It waits on downloads that run on the directory's `ExecutionContext`, so it must not
+  be called from a thread of a bounded pool that the directory itself uses. With `waitOnOpen = false` it waits for no
+  download: it parses the newest commit, reading what is not local from Aspen, shows it, and makes it the download
+  target if it is not complete locally, then returns (a restart whose files are all local starts no download). Either
+  way, if the commit loses a file meanwhile (`NoSuchFileException`: the writer moved on), it starts again with the
+  then-newest commit; any other failure, or the same commit failing twice, fails `open`, which closes the mirror and
+  stops the lease before throwing. Without `waitOnOpen` a failure of the background download does not fail `open`: it
+  is retried as a refresh's target is (below).
 - **Refresh.** Every `listAll` lists the table and looks at its newest `segments_N`. If that is newer than the shown
   commit and complete locally (it and every file it names are local, as a commit of this directory's own writer is
   through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
   `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
-  downloads in the background; once done it is shown, from the next `listAll` on. There is one target at a time: a newer
+  downloads in the background; once done it is shown, from the next `listAll` on. With `showBeforeLocal` it is instead
+  shown by that `listAll` (parsed as *Parsing a commit* describes, reading what is not local from Aspen) and becomes the
+  target; if that parse fails it is only made the target (logged at warn, unless the commit was deleted meanwhile), and
+  shown once local. A shown commit that is not local yet and is not downloading (its target failed) is made the target
+  again by the next `listAll`, after the back-off below. There is one target at a time: a newer
   commit cancels the running target's own download calls (their files not yet begun; files in flight
   finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and becomes the target once that one
   ends; files already local are kept. A failed target is logged and dropped, and a later `listAll` takes
@@ -1102,10 +1124,11 @@ objects those name would not be freed.
   `testPendingDeletions` (installs a filesystem that refuses deletions, to check how deletions that the filesystem
   refused are emulated). The suite overrides no test; it runs with `reclaimGrace` 0, as the tests check that deleted
   files are freed. `TestAspenMirrorDirectory` runs the same suite in mirror mode (each test's mirror under its temporary
-  path), and `TestAspenDiskCacheDirectory` in remote mode with a disk tier (one cache for the whole suite, a 16 KiB
-  memory tier so that most reads go through the disk tier, and which fails unless the tier served blocks); both pass
-  with the same two tests skipped. The main project's tests also run with assertions enabled (`-ea`), so Lucene's own
-  assertions check how the library uses it.
+  path), `TestAspenServeFirstMirrorDirectory` in mirror mode with both serve-first options on (`waitOnOpen = false`,
+  `showBeforeLocal = true`), and `TestAspenDiskCacheDirectory` in remote mode with a disk tier (one cache for the whole
+  suite, a 16 KiB memory tier so that most reads go through the disk tier, and which fails unless the tier served
+  blocks); all pass with the same two tests skipped. The main project's tests also run with assertions enabled
+  (`-ea`), so Lucene's own assertions check how the library uses it.
 - **End-to-end scenarios.** `EndToEndSuite` runs real `IndexWriter`s and `DirectoryReader`s over several
   `AspenDirectory` instances, each with its own lease, on one in-memory Aspen system: readers refreshing while a
   writer commits; a reader open on an old commit that keeps searching correctly while merges delete its files, which

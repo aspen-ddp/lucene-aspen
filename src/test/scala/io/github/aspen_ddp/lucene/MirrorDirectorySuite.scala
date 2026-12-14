@@ -818,7 +818,7 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
         val floor = new AtomicLong(usableSpace(root) * 2 + (1L << 30))
         val r = remote(index)
         withDirs(r):
-          // waitOnOpen = false is not available yet: open on an empty index, so open waits for nothing
+          // Opened on an empty index, so open waits for nothing (see the waitOnOpen tests for an open under the floor)
           val d = floored(index, root, floor)
           withDirs(d):
             val m = mirrorOf(d)
@@ -971,3 +971,186 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
           bytesOf(d, "held.bin") should be (Array[Byte](1, 2, 3))
           floor.set(0L)
           m.store.isLocal(write("kept.bin")) should be (true)
+
+  /** A mirror directory with `waitOnOpen` and `showBeforeLocal` as given; `prepare` runs before its mirror starts */
+  private def serveFirst(index: AspenIndex, root: os.Path, waitOnOpen: Boolean, showBeforeLocal: Boolean,
+                         minFreeBytes: () => Long = MirrorOptions.NoFloor,
+                         prepare: AspenDirectory => Unit = _ => ()): AspenDirectory =
+    val mirror = MirrorOptions(root, waitOnOpen = waitOnOpen, showBeforeLocal = showBeforeLocal,
+      minFreeBytes = minFreeBytes)
+    AspenDirectory.open(index, opts.copy(mirror = Some(mirror)), prepare)(using global)
+
+  private def allLocal(d: AspenDirectory): Boolean =
+    mirrorOf(d).shown.exists(_.files.values.forall(mirrorOf(d).store.isLocal))
+
+  atest("with waitOnOpen false, open returns before the newest commit is local and reads it remotely"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          try
+            commit(w, "a", 5)
+            commit(w, "b", 5)
+            commit(w, "c", 5)
+          finally w.close()
+          val gate = new Gate
+          val started = System.nanoTime()
+          val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false,
+            prepare = d => mirrorOf(d).beforeFile = gate.hook)
+          withDirs(d):
+            try
+              (System.nanoTime() - started).nanos should be < 5.seconds
+              val m = mirrorOf(d)
+              m.shown.get.files.keySet should be (commitFiles(r))
+              m.store.localIds() should be (empty)
+              segmentsIn(d.listAll()) should be (Set(m.shown.get.segmentsName))
+              val reader = DirectoryReader.open(d)
+              try
+                reader.numDocs should be (15)
+                count(reader, "c") should be (5)
+              finally reader.close()
+              m.store.localIds() should be (empty)
+              // A shown name that is not local reads remotely and switches once it is local
+              val name = m.shown.get.files.keys.filterNot(_.startsWith("segments_")).head
+              val in = d.openInput(name, IOContext.DEFAULT)
+              try in shouldBe a [SwitchingIndexInput]
+              finally in.close()
+              gate.open()
+              eventually:
+                allLocal(d) should be (true)
+              val local = DirectoryReader.open(d)
+              try local.numDocs should be (15)
+              finally local.close()
+            finally gate.open()
+
+  atest("with waitOnOpen false, the free-space floor does not fail open, which reads every document remotely"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val floor = new AtomicLong(usableSpace(root) * 2 + (1L << 30))
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          try
+            commit(w, "a", 5)
+            commit(w, "b", 5)
+          finally w.close()
+          val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false, minFreeBytes = () => floor.get)
+          withDirs(d):
+            val m = mirrorOf(d)
+            m.shown.get.files.keySet should be (commitFiles(r))
+            val reader = DirectoryReader.open(d)
+            try reader.numDocs should be (10)
+            finally reader.close()
+            eventually:
+              m.heldByFloor should be (true)
+            m.store.localIds() should be (empty)
+            m.downloadsStarted should be (0L)
+            floor.set(0L)
+            eventually:
+              d.listAll()
+              allLocal(d) should be (true)
+            m.heldByFloor should be (false)
+
+  atest("with showBeforeLocal, a refresh shows a newer commit before it is local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 3)
+          // waitOnOpen stays true: the options are separate, so open waits for the first commit
+          val d = serveFirst(index, root, waitOnOpen = true, showBeforeLocal = true)
+          val gate = new Gate
+          withDirs(d):
+            try
+              allLocal(d) should be (true)
+              val reader = DirectoryReader.open(d)
+              try
+                mirrorOf(d).beforeFile = gate.hook
+                commit(w, "b", 4)
+                val newest = SegmentInfos.readLatestCommit(r)
+                segmentsIn(d.listAll()) should be (Set(newest.getSegmentsFileName))
+                generation(d) should be (newest.getGeneration)
+                allLocal(d) should be (false)
+                val next = DirectoryReader.openIfChanged(reader)
+                next should not be (null)
+                try
+                  next.numDocs should be (7)
+                  count(next, "b") should be (4)
+                finally next.close()
+                gate.open()
+                eventually:
+                  allLocal(d) should be (true)
+              finally reader.close()
+            finally
+              gate.open()
+              w.close()
+
+  atest("with showBeforeLocal false and waitOnOpen false, a newer commit is shown only once local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 3)
+          val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false)
+          val gate = new Gate
+          withDirs(d):
+            try
+              eventually:
+                d.listAll()
+                allLocal(d) should be (true)
+              val before = segmentsIn(d.listAll())
+              val reader = DirectoryReader.open(d)
+              try
+                mirrorOf(d).beforeFile = gate.hook
+                commit(w, "b", 4)
+                segmentsIn(d.listAll()) should be (before)
+                DirectoryReader.openIfChanged(reader) should be (null)
+                gate.open()
+                val next = eventually:
+                  val n = DirectoryReader.openIfChanged(reader)
+                  n should not be (null)
+                  n
+                try next.numDocs should be (7)
+                finally next.close()
+                allLocal(d) should be (true)
+              finally reader.close()
+            finally
+              gate.open()
+              w.close()
+
+  atest("beforeAnyFile holds the downloads of a directory opened without a hook of its own"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          try commit(w, "a", 3)
+          finally w.close()
+          val ids = r.lookupEntries(commitFiles(r)).values.map(_.fileId).toSet
+          val gate = new Gate
+          val held = new AtomicLong
+          // Only this index's files: other suites' mirrors in the JVM are not held
+          impl.LocalMirror.beforeAnyFile = id =>
+            if ids.contains(id) then
+              held.incrementAndGet()
+              gate.hook(id)
+          try
+            val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false)
+            withDirs(d):
+              eventually:
+                held.get should be > 0L
+              mirrorOf(d).store.localIds() should be (empty)
+              gate.open()
+              eventually:
+                allLocal(d) should be (true)
+          finally
+            impl.LocalMirror.beforeAnyFile = _ => ()
+            gate.open()

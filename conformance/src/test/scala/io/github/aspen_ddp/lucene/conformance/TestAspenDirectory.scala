@@ -28,14 +28,14 @@ import scala.jdk.CollectionConverters.*
   *
   * Thread leaks are checked per suite (`Scope.SUITE`). `@AfterClass` waits for the fixture client's per-read checker
   * threads to end, then stops the network's host and device threads, its client's timer and the `ExecutionContext`;
-  * each directory's lease thread stops when the test closes the directory. What may be left is covered by filters:
+  * each directory's leases stop when the test closes the directory. What may be left is covered by filters:
   * `AspenThreadsFilter` for the reclaimer's timer thread, which is shared by every directory of the JVM, started by the
   * first `write.lock` and never stopped (crash-only), likewise the lease-renewal timer thread, started by the first
-  * lease, and Lucene's own filter for the idle common-pool workers
-  * Caffeine uses.
+  * lease, and Lucene's own filter for the idle common-pool workers Caffeine uses.
   *
-  * `TestAspenMirrorDirectory` runs the same tests in mirror mode, and `TestAspenDiskCacheDirectory` in remote mode with a
-  * disk tier; JUnit runs this class's `@BeforeClass` and `@AfterClass` for each, with a network of its own.
+  * `TestAspenMirrorDirectory` runs the same tests in mirror mode, `TestAspenServeFirstMirrorDirectory` in mirror mode
+  * with the serve-first options, and `TestAspenDiskCacheDirectory` in remote mode with a disk tier; JUnit runs this
+  * class's `@BeforeClass` and `@AfterClass` for each, with a network of its own.
   *
   * `@RunWith` repeats LuceneTestCase's, as sbt finds JUnit tests by the annotations on the class itself.
   */

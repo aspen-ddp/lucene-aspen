@@ -19,9 +19,11 @@ import scala.util.control.NonFatal
 import scala.util.{Failure, Success}
 
 /** The commit a mirror directory shows: its `segments_N`, generation, and the file id of every name it uses
-  * (`segments_N` included)
+  * (`segments_N` included); `entries` are those names' entries as listed when the commit was parsed, by which a name
+  * that is not local is read remotely
   */
-final case class ShownCommit(segmentsName: String, generation: Long, files: Map[String, UUID])
+final case class ShownCommit(segmentsName: String, generation: Long, files: Map[String, UUID],
+                             entries: Map[String, FileEntry] = Map.empty)
 
 /** A file the parse view needs that is not local yet */
 private[impl] final class NotLocal(val name: String, val entry: FileEntry) extends IOException(s"$name is not local")
@@ -91,6 +93,10 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     */
   private val removal = new Object
   @volatile private var shownCommit: Option[ShownCommit] = None
+  /** The generation of the newest commit made fully local (-1: none). Without the serve-first options it is the shown
+    * commit's; with them the shown commit may be newer, and is the download target until it is local
+    */
+  private var localGeneration = -1L
   /** The target being downloaded */
   private var running: Option[Target] = None
   /** The newest commit wanted while an older target runs: started when that one ends */
@@ -136,17 +142,21 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   private def generationOf(c: Option[ShownCommit]): Long = c.fold(-1L)(_.generation)
 
-  /** Parses commit `name` through a view of `listing` that reads local files only: fails `NotLocal` for the first file
-    * it needs that is not local. A name of the commit missing from the listing is `NoSuchFileException`
+  /** Parses commit `name` through a view of `listing` that reads local files, and either fails `NotLocal` for the first
+    * file it needs that is not local or, with `remote`, reads that file from Aspen. A name of the commit missing from
+    * the listing is `NoSuchFileException`
     */
-  private def parse(name: String, generation: Long, listing: Map[String, FileEntry]): ShownCommit =
+  private def parse(name: String, generation: Long, listing: Map[String, FileEntry],
+                    remote: Boolean = false): ShownCommit =
     val segments = listing.getOrElse(name, throw new NoSuchFileException(name))
     val names = parsed.getIfPresent(segments.fileId).getOrElse:
-      val files = SegmentInfos.readCommit(new ParseView(listing), name).files(true).asScala.toVector
+      val files = SegmentInfos.readCommit(new ParseView(listing, remote), name).files(true).asScala.toVector
       parsed.put(segments.fileId, files)
       files
-    val ids = names.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n)).fileId).toMap
-    ShownCommit(name, generation, ids)
+    val entries = names.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n))).toMap
+    ShownCommit(name, generation, entries.view.mapValues(_.fileId).toMap, entries)
+
+  private def isComplete(c: ShownCommit): Boolean = c.files.values.forall(store.isLocal)
 
   /** Makes commit `name` local through `download`, asynchronously: parses it from local files, downloads each file the
     * parse lacks (`segments_N`, then its `.si` files one by one) and parses again, then downloads all its files. No
@@ -166,14 +176,19 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private def entries(c: ShownCommit, listing: Map[String, FileEntry]): Seq[(String, FileEntry)] =
     c.files.keys.toSeq.map(n => n -> listing.getOrElse(n, throw new NoSuchFileException(n)))
 
-  /** Blocks until the newest commit is local. Drops local files whose length differs from their entry first */
+  /** Shows the newest commit: with `waitOnOpen`, once it is local, blocking until then; without, at once, parsed from
+    * the local copies of the files parsing needs and Aspen for the rest, and the commit made the download target if it
+    * is not local. Drops local files whose length differs from their entry first
+    */
   def start(): Unit =
     val s = LocalStore.open(mirror.path, index.id)
     s.beforeTempWrite = () => beforeTempWrite()
     storeRef = s
     val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism, mirror.minFreeBytes,
       onLocal = fileLocal)
-    d.beforeFile = id => beforeFile(id)
+    d.beforeFile = id =>
+      LocalMirror.beforeAnyFile(id)
+      beforeFile(id)
     downloaderRef = d
     val seenBefore = s.localIds()
     var listing = list()
@@ -190,9 +205,21 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         case Some((name, generation)) =>
           val map = listing.toMap
           try
-            // On the caller's thread: the downloads run on the pool, and no pool thread waits on them
-            val c = waitFor(sync(name, generation, map, d.ensureLocal), s"downloading $name of ${index.name}")
-            state.synchronized { shownCommit = Some(c) }
+            if mirror.waitOnOpen then
+              // On the caller's thread: the downloads run on the pool, and no pool thread waits on them
+              val c = waitFor(sync(name, generation, map, d.ensureLocal), s"downloading $name of ${index.name}")
+              state.synchronized:
+                shownCommit = Some(c)
+                localGeneration = c.generation
+            else
+              // No download is waited for: the files parsing needs that are not local are read remotely (they are
+              // small, and the floor may hold their download back), and the commit downloads in the background
+              val c = parse(name, generation, map, remote = true)
+              val local = isComplete(c)
+              state.synchronized:
+                shownCommit = Some(c)
+                if local then localGeneration = c.generation
+              if !local then want(name, generation, map)
             done = true
           catch
             case e: NoSuchFileException if !failedBefore.contains(name) =>
@@ -288,12 +315,51 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       store.remove(id)
       true
 
+  /** Looks at the newest commit of `listing`. A newer one than the shown commit is shown at once if it is complete
+    * locally; else, with `showBeforeLocal`, shown at once anyway, parsed as `start` parses without `waitOnOpen`, and
+    * made the download target; else made the target, shown once it is local. A shown commit that is not local yet (its
+    * target failed, say) is made the target again, after the failure back-off
+    */
   private def advance(listing: Map[String, FileEntry]): Unit =
     if !closed.get() then
-      newest(listing.keys).filter(_._2 > generationOf(shownCommit)).foreach: (name, generation) =>
-        completeLocally(name, generation, listing) match
-          case Some(c) if showIfLocal(c) => ()
-          case _ => want(name, generation, listing)
+      newest(listing.keys).foreach: (name, generation) =>
+        val (shownGeneration, local) = state.synchronized((generationOf(shownCommit), localGeneration))
+        if generation > shownGeneration then
+          if mirror.showBeforeLocal then
+            parsedForShowing(name, generation, listing) match
+              case Some(c) if isComplete(c) && showIfLocal(c) => ()
+              case Some(c) =>
+                showBeforeLocal(c)
+                want(name, generation, listing)
+              case None => want(name, generation, listing)
+          else
+            completeLocally(name, generation, listing) match
+              case Some(c) if showIfLocal(c) => ()
+              case _ => want(name, generation, listing)
+        else if generation == shownGeneration && generation > local then
+          want(name, generation, listing)
+
+  /** Commit `name` parsed with remote reads of what is not local; `None` if that fails (logged unless the writer moved
+    * on): the target parses it again
+    */
+  private def parsedForShowing(name: String, generation: Long, listing: Map[String, FileEntry]): Option[ShownCommit] =
+    try Some(parse(name, generation, listing, remote = true))
+    catch
+      case _: NoSuchFileException => None
+      case NonFatal(e) =>
+        logger.warn(s"Mirror of ${index.name}: could not parse $name to show it before it is local: $e")
+        None
+
+  /** Makes `c` shown if it is newer, whether or not its files are local; a running target older than it is cancelled
+    * (the caller makes `c` the target)
+    */
+  private def showBeforeLocal(c: ShownCommit): Unit =
+    val cancel = removal.synchronized:
+      state.synchronized:
+        if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+        if wanted.exists(_._2 < c.generation) then wanted = None
+        running.filter(_.generation < c.generation)
+    cancel.foreach(_.cancel())
 
   private def completeLocally(name: String, generation: Long, listing: Map[String, FileEntry]): Option[ShownCommit] =
     try
@@ -313,6 +379,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       if !c.files.values.forall(store.isLocal) then None
       else Some(state.synchronized:
         if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+        if c.generation > localGeneration then localGeneration = c.generation
         if wanted.exists(_._2 <= c.generation) then wanted = None
         running.filter(_.generation < c.generation))
     cancel.foreach(_.foreach(_.cancel()))
@@ -376,14 +443,16 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
             Some(delay)
           case Success(c) =>
             if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
+            if c.generation > localGeneration then localGeneration = c.generation
             None
         // Before the next target starts. A cancelled target says nothing of the floor
         result match
           case Failure(_: Cancelled) => ()
           case Failure(_: FloorHeld) => held = true
           case _ => held = false
-        if failedTarget.exists(_.generation <= generationOf(shownCommit)) then failedTarget = None
-        val n = wanted.filter(w => !closed.get() && w._2 > generationOf(shownCommit))
+        if failedTarget.exists(_.generation <= localGeneration) then failedTarget = None
+        // A commit shown before it is local is still wanted until it is
+        val n = wanted.filter(w => !closed.get() && w._2 > localGeneration && w._2 >= generationOf(shownCommit))
         wanted = None
         (n.map((name, g, l) =>
           val t = new Target(g)
@@ -410,14 +479,17 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       next.foreach((n, t, l) => runTarget(n, t, l))
 
   /** A local input for `name` (`Right`), or the entry to read it remotely by (`Left`). Not `locked`: a name of the
-    * shown commit opens its local file with no Aspen access. Otherwise the name is looked up; it opens locally if its
-    * file id is local. A name with no entry is `NoSuchFileException`
+    * shown commit opens its local file with no Aspen access, or, if it is not local (a commit shown before it is),
+    * is read remotely by the entry it was shown with. Otherwise the name is looked up; it opens locally if its file id
+    * is local. A name with no entry is `NoSuchFileException`
     */
   def openInput(name: String, context: IOContext, locked: Boolean): Either[FileEntry, IndexInput] =
     val fromShown =
       if locked then None
-      else shownCommit.flatMap(_.files.get(name)).flatMap(id => openLocal(name, id, context))
-    fromShown.map(Right(_)).getOrElse:
+      else shownCommit.flatMap: c =>
+        c.files.get(name).flatMap: id =>
+          openLocal(name, id, context).map(Right(_)).orElse(c.entries.get(name).map(Left(_)))
+    fromShown.getOrElse:
       val entry = Blocking.await(table.lookup(name, index.client.withReadTimeout(options.ioTimeout)),
         options.ioTimeout, s"looking up ${index.name}/$name").getOrElse(throw new NoSuchFileException(name))
       val local = if store.isLocal(entry.fileId) then openLocal(name, entry.fileId, context) else None
@@ -477,10 +549,13 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   private def release(id: UUID): Unit =
     opens.computeIfPresent(id, (_, n) => if n <= 1 then null else n - 1)
 
-  /** The local length of `name` if, not `locked`, it is a name of the shown commit; `None` to look it up as usual */
+  /** The length of `name` if, not `locked`, it is a name of the shown commit: the local file's, or the entry's it was
+    * shown with if it is not local; `None` to look it up as usual
+    */
   def fileLength(name: String, locked: Boolean): Option[Long] =
     if locked then None
-    else shownCommit.flatMap(_.files.get(name)).flatMap(store.length)
+    else shownCommit.flatMap: c =>
+      c.files.get(name).flatMap(id => store.length(id).orElse(c.entries.get(name).map(_.length)))
 
   /** After `deleteFile`: removes the local copy unless an input has it open or the shown commit or running target uses
     * it (the sweep removes those later)
@@ -501,13 +576,20 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       if s != null then s.close()
 
   /** The directory `SegmentInfos.readCommit` parses a commit through: `openInput` opens the local copy of a file of
-    * `listing`, and fails `NotLocal` if there is none. Nothing else is supported
+    * `listing`; if there is none, it fails `NotLocal`, or with `remote` reads the file from Aspen. Nothing else is
+    * supported
     */
-  private final class ParseView(listing: Map[String, FileEntry]) extends Directory:
+  private final class ParseView(listing: Map[String, FileEntry], remote: Boolean) extends Directory:
     override def openInput(name: String, context: IOContext): IndexInput =
       val entry = listing.getOrElse(name, throw new NoSuchFileException(name))
-      if !store.isLocal(entry.fileId) then throw new NotLocal(name, entry)
-      store.openInput(entry.fileId, name, context)
+      def fromAspen = AspenIndexInput.openEntry(name, entry, index, table, leases, options, context)
+      if store.isLocal(entry.fileId) then
+        try store.openInput(entry.fileId, name, context)
+        catch
+          // Removed since the check
+          case _: NoSuchFileException | _: java.io.FileNotFoundException if remote => fromAspen
+      else if remote then fromAspen
+      else throw new NotLocal(name, entry)
 
     private def unsupported = new UnsupportedOperationException("the mirror's parse view only opens inputs")
     override def listAll(): Array[String] = throw unsupported
@@ -523,6 +605,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     override def getPendingDeletions(): java.util.Set[String] = throw unsupported
 
 object LocalMirror:
+  /** Tests: runs before every download of every mirror in the JVM, as each mirror's own `beforeFile` does */
+  @volatile private[lucene] var beforeAnyFile: UUID => Unit = _ => ()
+
   /** The generation of a `segments_N` name; None for any other name */
   private[lucene] def segmentsGeneration(name: String): Option[Long] =
     if name.startsWith(IndexFileNames.SEGMENTS + "_") then
