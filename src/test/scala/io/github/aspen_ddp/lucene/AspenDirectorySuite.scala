@@ -350,7 +350,8 @@ class AspenDirectorySuite extends LuceneAspenSuite:
           w.commit()
           val reader = DirectoryReader.open(a)
           try
-            // `a` still holds write.lock; b's writer takes it by token, which leaves a's lease, and so its reader's files
+            // `a` still holds write.lock; b's writer takes it by token, which leaves a's lease and so its reader's
+            // files
             val wb = new IndexWriter(b, new IndexWriterConfig())
             val (held, readable) =
               try

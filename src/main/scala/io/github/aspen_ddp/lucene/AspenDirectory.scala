@@ -143,9 +143,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
       this.token = token
 
   /** Takes the fence of `name` with `token`. A lock held by another instance under a live lease at the same token is
-    * retried with a backoff (100 ms, doubling, up to 1 s) until `options.lockWait` has passed since the call began, then
-    * the last failure is thrown. `LockSuperseded` is not retried. Sleeps on the calling thread: `obtainLock` is a
-    * blocking call
+    * retried with a backoff (100 ms, doubling, up to 1 s) until `options.lockWait` has passed since the call began,
+    * then the last failure is thrown. `LockSuperseded` is not retried. Sleeps on the calling thread: `obtainLock` is
+    * a blocking call
     */
   private def obtainFence(name: String, token: Long): FenceHolder =
     val deadline = options.lockWait.fromNow

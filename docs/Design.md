@@ -133,8 +133,8 @@ anew may give them again.
   win. A takeover at the fence's own token is allowed when the fence is released or the owner's instance lease is
   absent or expired (`LeaseManager.isExpired`, by the expiry stored in that lease; the lease is the heartbeat), judged
   from settled reads; otherwise it fails `LockObtainFailedException`, as it does at once for an instance whose own
-  lease is lost (a fence it owned would be free for anyone to take). The holder keeps the revision its takeover committed at. An unknown outcome
-  is recognised by the fence being owned by this instance at the epoch written.
+  lease is lost (a fence it owned would be free for anyone to take). The holder keeps the revision its takeover
+  committed at. An unknown outcome is recognised by the fence being owned by this instance at the epoch written.
 - **Lock tokens.** A fence also stores a `token` (0 when never set), and a caller takes it with one:
   `AspenDirectory.setLockToken(token)` sets the token the directory's next `obtainLock` uses (`lockToken` reads it; it
   starts at 0, a lock already held keeps the one it was taken with, and `obtainLock` reads it once per call, so a

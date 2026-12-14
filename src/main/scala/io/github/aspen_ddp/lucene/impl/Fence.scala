@@ -30,12 +30,12 @@ object Fence extends Logging:
     * fence whose token is below `token` is taken at once, with no lease read. A fence at an equal token is allowed
     * when it is `released`, the owner's lease is absent or expired (by its own stored expiry), or `reclaimOwn` is set
     * and the owner is this instance; otherwise fails `LockObtainFailedException`. Token 0, the default, orders
-    * nothing: every takeover is then an equal-token one. The takeover stores `token`, and releasing keeps it. The caller sets
-    * `reclaimOwn` only when it holds no live lock of that name, so a fence this instance left unreleased (a failed
-    * release) is not wedged until the process stops. Every takeover bumps the epoch, so a stale holder of the old
-    * revision is fenced. Every read is settled and the whole call is bounded by `options.ioTimeout`. An instance whose
-    * lease is lost (`isLost`: the reclaimer may have removed it) fails `LockObtainFailedException` at once: a fence it
-    * owned would be free for anyone to take
+    * nothing: every takeover is then an equal-token one. The takeover stores `token`, and releasing keeps it. The
+    * caller sets `reclaimOwn` only when it holds no live lock of that name, so a fence this instance left
+    * unreleased (a failed release) is not wedged until the process stops. Every takeover bumps the epoch, so a stale
+    * holder of the old revision is fenced. Every read is settled and the whole call is bounded by `options.ioTimeout`.
+    * An instance whose lease is lost (`isLost`: the reclaimer may have removed it) fails `LockObtainFailedException`
+    * at once: a fence it owned would be free for anyone to take
     */
   def obtain(index: AspenIndex, lockName: String, leases: LeaseManager, options: DirectoryOptions,
              reclaimOwn: Boolean = false, token: Long = 0)(using ExecutionContext): Future[FenceHolder] =

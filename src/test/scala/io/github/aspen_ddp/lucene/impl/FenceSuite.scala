@@ -3,7 +3,8 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.Value
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LockHeldElsewhere, LockSuperseded, LuceneAspenSuite, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LockHeldElsewhere, LockSuperseded, LuceneAspenSuite,
+  WriterFenced}
 import org.apache.lucene.store.LockObtainFailedException
 
 import scala.concurrent.Future
