@@ -124,16 +124,35 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         case Right(local) => local
         case Left(entry) => AspenIndexInput.openEntry(name, entry, index, table, leases, options, context)
 
-  /** Takes the fence of `name`. A lock held by another instance under a live lease is retried with a backoff (100 ms,
-    * doubling, up to 1 s) until `options.lockWait` has passed since the call began, then the last failure is thrown.
-    * Sleeps on the calling thread: `obtainLock` is a blocking call
+  @volatile private var token = 0L
+
+  /** The token this directory's locks are taken with, 0 until `setLockToken` */
+  def lockToken: Long = token
+
+  /** Sets the token the next `obtainLock` takes its lock with (a lock already held keeps the one it was taken with).
+    * A lock's token orders takeovers of it: a lock whose stored token is above the caller's is never taken (it fails
+    * `LockSuperseded` at once, whatever the lock's state and `lockWait`), one below it is taken at once even from a
+    * live holder, whose writes then fail `WriterFenced`, and one at the same token follows the lease rules. A
+    * directory that never sets a token takes every lock at token 0, which orders nothing. The token only rises:
+    * `IllegalArgumentException` for a negative one or one below the directory's current token
     */
-  private def obtainFence(name: String): FenceHolder =
+  def setLockToken(token: Long): Unit =
+    this.synchronized:
+      if token < 0 || token < this.token then
+        throw new IllegalArgumentException(s"Lock token $token of ${index.name} is below the current ${this.token}")
+      this.token = token
+
+  /** Takes the fence of `name` with `token`. A lock held by another instance under a live lease at the same token is
+    * retried with a backoff (100 ms, doubling, up to 1 s) until `options.lockWait` has passed since the call began, then
+    * the last failure is thrown. `LockSuperseded` is not retried. Sleeps on the calling thread: `obtainLock` is a
+    * blocking call
+    */
+  private def obtainFence(name: String, token: Long): FenceHolder =
     val deadline = options.lockWait.fromNow
     var backoff = 100.millis
     var result: FenceHolder = null
     while result == null do
-      try result = await(Fence.obtain(index, name, leases, options, reclaimOwn = true), s"obtaining lock $name", 3)
+      try result = await(Fence.obtain(index, name, leases, options, reclaimOwn = true, token = token), s"obtaining lock $name", 3)
       catch
         case e: LockHeldElsewhere if deadline.timeLeft > Duration.Zero =>
           Thread.sleep(backoff.min(deadline.timeLeft).toMillis.max(1))
@@ -141,14 +160,16 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     result
 
   /** Fails `LockObtainFailedException` at once if this directory holds the lock already. Otherwise it may take over a
-    * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`)
+    * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`). The
+    * lock is taken with the directory's `lockToken`, read once per call: a lock stored at a higher token fails
+    * `LockSuperseded` at once, never waiting `lockWait`; one at a lower token is taken at once from its holder
     */
   override def obtainLock(name: String): Lock =
     ensureOpen()
     if !heldNames.add(name) then
       throw new LockObtainFailedException(s"Lock $name of ${index.name} is already held by this directory")
     val holder =
-      try obtainFence(name)
+      try obtainFence(name, token)
       catch
         case e: Throwable =>
           heldNames.remove(name)

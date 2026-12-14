@@ -40,7 +40,8 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     val f = FenceState(42, UUID.randomUUID(), false)
     FenceState.fromArray(f.toArray) shouldBe f
     FenceState.fromArray(FenceState.Initial.toArray) shouldBe FenceState.Initial
-    FenceState.fromArray(FenceState(4, f.owner, false, 7).toArray).token shouldBe 7
+    val tokened = FenceState(4, f.owner, false, 7)
+    FenceState.fromArray(tokened.toArray) shouldBe tokened
     val l = LeaseState(UUID.randomUUID(), "host-1", HLCTimestamp(123456789L), 77L, scala.concurrent.duration.Duration(30, "s"))
     LeaseState.fromArray(l.toArray) shouldBe l
     // A lease without its holder's expiry cannot be judged

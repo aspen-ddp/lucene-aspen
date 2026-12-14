@@ -232,6 +232,140 @@ class AspenDirectorySuite extends LuceneAspenSuite:
         finally a.close()
     yield succeed
 
+  private def causes(e: Throwable): List[Throwable] =
+    Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).toList
+
+  private def isFenced(f: => Any): Boolean =
+    scala.util.Try(f).failed.toOption.exists(causes(_).exists(_.isInstanceOf[WriterFenced]))
+
+  atest("a higher lock token takes write.lock from a live writer at once, and the old writer is fenced"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts)(using executionContext)
+        val b = AspenDirectory.open(index, lockOpts.copy(lockWait = 10.seconds))(using executionContext)
+        a.setLockToken(1)
+        b.setLockToken(2)
+        try
+          // Keeps the lock the writer takes, to check its ensureValid
+          var writerLock: Option[org.apache.lucene.store.Lock] = None
+          val viaA = new org.apache.lucene.store.FilterDirectory(a):
+            override def obtainLock(name: String): org.apache.lucene.store.Lock =
+              val l = super.obtainLock(name)
+              writerLock = Some(l)
+              l
+          val writer = new IndexWriter(viaA, new IndexWriterConfig())
+          try
+            writer.addDocument(doc(1, "a"))
+            writer.commit()
+            val log = new AspenLog(a, "tlog", "h")
+            val publisher = new AspenNrtPublisher(writer, a)
+            try
+              // Added before the takeover: Lucene validates the lock as soon as a document opens a new file
+              writer.addDocument(doc(2, "a"))
+              val start = System.nanoTime()
+              val taken = b.obtainLock("write.lock")
+              val elapsed = (System.nanoTime() - start).nanos
+              try
+                elapsed should be < 1.second
+                // The commit goes last: a fenced commit closes the writer and releases its lock
+                (isFenced(writerLock.get.ensureValid()),
+                 isFenced(Blocking.await(log.append(Array[Byte](1)), 20.seconds, "append")),
+                 isFenced(publisher.maybeRefreshBlocking()),
+                 isFenced(writer.commit()))
+              finally taken.close()
+            finally scala.util.Try(publisher.close())
+          finally scala.util.Try(writer.rollback())
+        finally
+          a.close(); b.close()
+    yield res should be ((true, true, true, true))
+
+  atest("a lower lock token is refused at once despite lockWait"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts)(using executionContext)
+        val b = AspenDirectory.open(index, lockOpts.copy(lockWait = 10.seconds))(using executionContext)
+        a.setLockToken(2)
+        b.setLockToken(1)
+        try
+          val l = a.obtainLock("write.lock")
+          val start = System.nanoTime()
+          intercept[LockSuperseded](b.obtainLock("write.lock"))
+          ((System.nanoTime() - start).nanos) should be < 1.second
+          l.close()
+        finally
+          a.close(); b.close()
+    yield succeed
+
+  atest("a token raised between locks is used by the next obtainLock"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts)(using executionContext)
+        val b = AspenDirectory.open(index, lockOpts.copy(lockWait = 10.seconds))(using executionContext)
+        a.setLockToken(1)
+        b.setLockToken(1)
+        try
+          b.obtainLock("write.lock").close()
+          val held = a.obtainLock("write.lock")
+          try
+            Thread.sleep(2 * lockOpts.leaseRenewInterval.toMillis)
+            b.setLockToken(2)
+            val start = System.nanoTime()
+            b.obtainLock("write.lock").close()
+            ((System.nanoTime() - start).nanos) should be < 1.second
+          finally scala.util.Try(held.close())
+        finally
+          a.close(); b.close()
+    yield succeed
+
+  atest("setLockToken refuses a negative or decreasing token"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val d = AspenDirectory.open(index, opts)(using executionContext)
+        try
+          d.lockToken should be (0L)
+          intercept[IllegalArgumentException](d.setLockToken(-1))
+          d.setLockToken(3)
+          intercept[IllegalArgumentException](d.setLockToken(2))
+          d.setLockToken(3)
+          d.lockToken should be (3L)
+        finally d.close()
+    yield succeed
+
+  atest("after a takeover by token, files the old writer's readers hold are not reclaimed while its lease lives"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = AspenDirectory.open(index, opts)(using executionContext)
+        val b = AspenDirectory.open(index, opts.copy(reclaimInterval = 100.millis))(using executionContext)
+        a.setLockToken(1)
+        b.setLockToken(2)
+        try
+          val w = new IndexWriter(a, new IndexWriterConfig())
+          (0 until 20).foreach(i => w.addDocument(doc(i, "a")))
+          w.commit()
+          val reader = DirectoryReader.open(a)
+          try
+            // `a` still holds write.lock; b's writer takes it by token, which leaves a's lease, and so its reader's files
+            val wb = new IndexWriter(b, new IndexWriterConfig())
+            try
+              wb.deleteAll()
+              wb.commit()
+              // The obtain ran one pass; the interval runs more
+              Thread.sleep(1.second.toMillis)
+              val stored = reader.storedFields()
+              (reader.numDocs(), (0 until reader.maxDoc()).map(i => stored.document(i).get("id")).toSet.size)
+            finally scala.util.Try(wb.rollback())
+          finally
+            reader.close()
+            scala.util.Try(w.rollback())
+        finally
+          a.close(); b.close()
+    yield res should be ((20, 20))
+
   atest("a second obtainLock(write.lock) on the same instance fails LockObtainFailedException"):
     for
       index <- newIndex()

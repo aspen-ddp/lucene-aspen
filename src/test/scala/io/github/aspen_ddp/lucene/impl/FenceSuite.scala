@@ -323,6 +323,12 @@ class FenceSuite extends LuceneAspenSuite:
       viaClose should be (FenceState(2, a.instanceId, released = true, 5))
 
   atest("racing takeovers with different tokens leave the higher one holding"):
+    def guarded(index: AspenIndex, h: FenceHolder, name: String): Future[Unit] =
+      client.transact: tx =>
+        given Transaction = tx
+        h.guard(tx)
+        index.files.prepareUpdates(List(TKVLInsert(io.github.aspen_ddp.aspen.common.objects.Key(name),
+          Value(Array[Byte](1)), requireDoesNotExist = true)), Nil)
     for
       index <- newIndex()
       a <- started(index)
@@ -334,10 +340,13 @@ class FenceSuite extends LuceneAspenSuite:
       rb <- fb.transform(scala.util.Success(_))
       rc <- fc.transform(scala.util.Success(_))
       st <- fence(index, "write.lock")
+      // If b's takeover went through, c's followed it and fenced b's holder
+      fencedB <- rb.fold(_ => Future.successful(None), h => guarded(index, h, "b").failed.map(Some(_)))
       _ <- a.stop()
       _ <- b.stop()
       _ <- c.stop()
     yield
+      fencedB.foreach(_.isInstanceOf[TransactionAborted] should be (true))
       rc.isSuccess should be (true)
       rb.isSuccess || rb.failed.get.isInstanceOf[LockSuperseded] should be (true)
       st.token should be (3)

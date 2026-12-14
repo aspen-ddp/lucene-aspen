@@ -63,7 +63,7 @@ A file's content is a sequence of chunk DataObjects on the content allocator. Me
 |---|---|---|
 | root `config`, `state` | | allocators, chunk size; `Active`/`Deleting` |
 | root `nrt` (once published) | | pointer to the NRT checkpoint DataObject (below) |
-| locks | lock name | pointer to the lock's fence DataObject (epoch, owner instance, released) |
+| locks | lock name | pointer to the lock's fence DataObject (epoch, owner instance, released, token) |
 | file table | file name | file id, state (`Writing`/`Complete`), length, chunk size, chunk count, readers object |
 | chunk map | file id + chunk index | chunk pointer |
 | pending deletions | deletion HLC + file id | the deleted file entry, reclaim phase (`Pending`/`Freeing`) |
@@ -130,17 +130,31 @@ anew may give them again.
   DataObject (epoch 0, released) and inserts its pointer under the lock's name in the `locks` tree in one transaction
   (`requireDoesNotExist`); a racing first use re-reads and uses the winner's. Taking the lock overwrites the fence with
   `epoch + 1`, the instance id and `released = false`, requiring the revision read, so two racing takeovers cannot both
-  win. A takeover is allowed when the fence is released or the owner's instance lease is absent or expired
-  (`LeaseManager.isExpired`, by the expiry stored in that lease; the lease is the heartbeat), judged from settled reads;
-  otherwise it fails `LockObtainFailedException`, as it does at once for an instance whose own lease is lost (a fence it
-  owned would be free for anyone to take). The holder keeps the revision its takeover committed at. An unknown outcome
+  win. A takeover at the fence's own token is allowed when the fence is released or the owner's instance lease is
+  absent or expired (`LeaseManager.isExpired`, by the expiry stored in that lease; the lease is the heartbeat), judged
+  from settled reads; otherwise it fails `LockObtainFailedException`, as it does at once for an instance whose own
+  lease is lost (a fence it owned would be free for anyone to take). The holder keeps the revision its takeover committed at. An unknown outcome
   is recognised by the fence being owned by this instance at the epoch written.
+- **Lock tokens.** A fence also stores a `token` (0 when never set), and a caller takes it with one:
+  `AspenDirectory.setLockToken(token)` sets the token the directory's next `obtainLock` uses (`lockToken` reads it; it
+  starts at 0, a lock already held keeps the one it was taken with, and `obtainLock` reads it once per call, so a
+  `lockWait` retry loop uses one). Tokens are non-negative and only rise: `IllegalArgumentException` for a negative
+  one or one below the current. The caller picks values that order its writers, higher for the one that must win.
+  `Fence.obtain` orders a takeover three ways by comparing the fence's stored token with the caller's. A stored token
+  above the caller's is never taken: `LockSuperseded` (a `LockObtainFailedException`) at once, whether the fence is
+  released or not, whatever its owner's lease, and with `reclaimOwn`; `obtainLock` does not retry it, so it never
+  waits `lockWait`. A stored token below the caller's is taken at once with no lease read, even from a live holder,
+  which is fenced like any taken-over writer (its next fenced transaction aborts, `ensureValid` throws `WriterFenced`).
+  An equal token follows the lease rules above. A takeover stores the caller's token, and a release keeps the stored
+  one, so a released lock still refuses a lower token. Racing takeovers at different tokens leave the highest holding.
+  Token 0 everywhere, the default, makes every takeover an equal-token one: exactly the behaviour without tokens. A
+  fence written before tokens existed reads as token 0.
 - `DirectoryOptions.lockWait` (default zero: fail at once) makes `obtainLock` wait for a lock another instance holds
   under a live lease, which a crashed holder's lease releases on expiring. `Fence.obtain` fails such a lock with
   `LockHeldElsewhere`, a `LockObtainFailedException`; `obtainLock` retries only that, sleeping on the calling thread
   (100 ms, doubling, up to 1 s) until `lockWait` has passed since the call began, then throws the last failure. Not
-  retried: a lock this directory holds, an instance whose own lease is lost, `AlreadyClosedException` and other
-  `IOException`s. The lock name stays reserved in the directory across retries.
+  retried: a lock this directory holds, `LockSuperseded`, an instance whose own lease is lost, `AlreadyClosedException`
+  and other `IOException`s. The lock name stays reserved in the directory across retries.
 - `AspenDirectory` tracks the lock names it holds. Obtaining one it holds fails `LockObtainFailedException` at once.
   For a name it does not hold, a fence still owned by this instance (a release that failed, or a failed takeover whose
   release failed) may be taken over too: no live lock of the directory holds it, and the takeover bumps the epoch, so
@@ -718,6 +732,10 @@ expiries judge each other correctly. `DirectoryOptions` requires `leaseRenewInte
 by more than `leaseExpiry - leaseRenewInterval` (25 s by default) can have its live lease judged expired, and files it
 is reading freed. Its reads of the freed chunks then fail with a plain `IOException` until its next renewal finds the
 lease gone and bumps its generation, and with `LeaseLost` after that. They never return wrong data.
+
+A takeover of `write.lock` by token (see "Lock tokens" in "Writing and committing") changes none of this. It fences
+the old writer's transactions but leaves the old instance's lease, which its renewals keep live, so the reclaimer
+leaves the files that instance's readers hold until that lease expires or is stopped, as for any reader.
 
 **Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt, openFloor,
 leaseExpiry)`. `start` inserts it and one daemon timer thread shared by every manager of the process
