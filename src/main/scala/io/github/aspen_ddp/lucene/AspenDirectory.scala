@@ -297,6 +297,11 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   private[lucene] def holdLocal(ids: Set[UUID]): () => Unit =
     mirror.fold(() => ())(_.hold(ids))
 
+  /** Mirror mode: bytes of complete local files plus bytes written so far to downloads in flight; 0 in remote mode.
+    * A running total, cheap to read on every call
+    */
+  def localBytes: Long = mirror.fold(0L)(_.localBytes)
+
   /** Tests: the local mirror, in mirror mode */
   private[lucene] def localMirror: Option[LocalMirror] = mirror
 

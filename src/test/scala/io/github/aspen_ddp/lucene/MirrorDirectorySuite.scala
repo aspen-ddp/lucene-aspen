@@ -401,6 +401,78 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             os.exists(sub) should be (false)
           finally w.close()
 
+  atest("localBytes is the size of the complete local files once the newest commit is local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          commit(w, "a", 5)
+          commit(w, "b", 5)
+          w.close()
+          r.localBytes should be (0L)
+          val d = mirrored(index, root)
+          withDirs(d):
+            val shown = mirrorOf(d).shown.get
+            d.localBytes should be (shown.files.values.map(id => mirrorOf(d).store.length(id).get).sum)
+            d.localBytes should be > 0L
+
+  atest("localBytes counts a download's bytes while it is in flight"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            withDirs(d):
+              val m = mirrorOf(d)
+              val complete = d.localBytes
+              val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+              val entered = new CountDownLatch(1)
+              val release = new CountDownLatch(1)
+              m.beforeTempWrite = () =>
+                if writes.incrementAndGet() == 2 then
+                  entered.countDown()
+                  release.await(30, TimeUnit.SECONDS)
+              try
+                commit(w, "b", 300)
+                d.listAll()
+                entered.await(30, TimeUnit.SECONDS) should be (true)
+                val inFlight = d.localBytes
+                inFlight should be > complete
+                val total = r.listAll().map(r.fileLength).sum
+                inFlight should be < (complete + total)
+              finally release.countDown()
+              eventually { m.downloading should be (false) }
+              d.localBytes should be (os.list(os.Path(m.store.dir.toNIO)).filter(p =>
+                p.last.length == 36 && !p.last.endsWith(".tmp")).map(os.size(_)).sum)
+
+  atest("localBytes drops when the sweep removes a file"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          commit(w, "a", 3)
+          w.close()
+          val d = mirrored(index, root)
+          withDirs(d):
+            val m = mirrorOf(d)
+            val before = d.localBytes
+            val stray = UUID.randomUUID()
+            val t = m.store.openTemp(stray)
+            t.write(Array.fill[Byte](100)(1), 0, 100)
+            d.localBytes should be (before + 100)
+            t.commit()
+            d.localBytes should be (before + 100)
+            m.sweep(seenBefore = m.store.localIds(), listed = m.shown.get.files.values.toSet) should be (Set(stray))
+            d.localBytes should be (before)
+
   atest("a failing target is retried only after a back-off that doubles; a newer commit is tried at once"):
     newIndex().flatMap: index =>
       blockingly:

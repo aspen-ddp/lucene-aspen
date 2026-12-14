@@ -28,8 +28,17 @@ final class LocalStore private (
     private val channel: FileChannel,
     private val lock: FileLock,
     private val mmap: MMapDirectory,
-    private val names: ConcurrentHashMap[String, String]
+    private val names: ConcurrentHashMap[String, String],
+    initialBytes: Long
 ):
+  /** Bytes of complete files plus bytes written so far to temps in flight. A running total, never a listing */
+  private val bytes = new java.util.concurrent.atomic.AtomicLong(initialBytes)
+
+  /** The local size: complete files plus in-flight temps' bytes written so far. Cheap: no listing */
+  def localBytes: Long = bytes.get
+
+  private[impl] def addBytes(n: Long): Unit = bytes.addAndGet(n)
+
   /** Tests inject local failures here; read at every LocalTemp.write */
   @volatile private[lucene] var beforeTempWrite: () => Unit = () => ()
 
@@ -64,7 +73,12 @@ final class LocalStore private (
       }
 
   def remove(id: UUID): Unit =
-    io("remove") { Files.deleteIfExists(file(id).toNIO) }
+    io("remove") {
+      val size = length(id)
+      // Only the call that deletes the file subtracts it, so concurrent removes count once
+      if Files.deleteIfExists(file(id).toNIO) then
+        size.foreach(n => bytes.addAndGet(-n))
+    }
     names.remove(id.toString)
 
   /** Deletes ids present in `lengths` whose local size differs; returns them */
@@ -107,13 +121,27 @@ final class LocalStore private (
   private[impl] def syncDir(): Unit = LocalStore.syncDir(dir)
 
 final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path, ch: FileChannel):
+  /** Bytes this temp has added to the store's total, until they are settled (the temp becomes a complete file, which
+    * keeps them, or is deleted, which gives them back). Single writer, but abandon may come from another thread
+    */
+  private val written = new java.util.concurrent.atomic.AtomicLong(0)
+  private val settled = new java.util.concurrent.atomic.AtomicBoolean(false)
+
+  /** Takes this temp's bytes back out of the store's total, once */
+  private def release(): Unit =
+    if settled.compareAndSet(false, true) then
+      store.addBytes(-written.get)
+
   def write(b: Array[Byte], off: Int, len: Int): Unit =
     store.beforeTempWrite()
     if store.isClosed then
       throw new IOException("closed")
     try
       val buf = java.nio.ByteBuffer.wrap(b, off, len)
-      while buf.hasRemaining do ch.write(buf)
+      while buf.hasRemaining do
+        val n = ch.write(buf)
+        written.addAndGet(n)
+        store.addBytes(n)
     catch
       case e: IOException => throw e
       case NonFatal(e) => throw new IOException(s"Writing $path failed: $e", e)
@@ -143,8 +171,11 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
     store.commitLock.synchronized:
       if store.isClosed || Files.exists(target.toNIO) then
         Files.deleteIfExists(path.toNIO)
+        release()
       else
         Files.move(path.toNIO, target.toNIO, StandardCopyOption.ATOMIC_MOVE)
+        // The bytes are now a complete file's, which the total keeps
+        settled.set(true)
         store.syncDir()
 
   def abandon(): Unit =
@@ -152,6 +183,7 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
     catch case NonFatal(_) => ()
     try Files.deleteIfExists(path.toNIO)
     catch case NonFatal(_) => ()
+    release()
 
 object LocalStore:
   private val LockName = "mirror.lock"
@@ -237,7 +269,10 @@ object LocalStore:
       val names = new ConcurrentHashMap[String, String]()
       mmap = wrap("mmap") { new MMapDirectory(dir.toNIO) }
       mmap.setGroupingFunction(fileName => groupOf(names, fileName))
-      new LocalStore(dir, key, channel, lock, mmap, names)
+      val initial = wrap("size") {
+        os.list(dir).filter(p => parseId(p.last).isDefined).map(p => Files.size(p.toNIO)).sum
+      }
+      new LocalStore(dir, key, channel, lock, mmap, names, initial)
     catch
       case e: Throwable =>
         if mmap != null then Try(mmap.close())

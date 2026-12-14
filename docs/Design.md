@@ -471,6 +471,12 @@ mode per directory.
 `false`: show a commit before its files are local, reading the rest remotely until they are) and `minFreeBytes` (a
 function read at each download, default `MirrorOptions.NoFloor`, zero: a floor of free bytes the volume must keep).
 
+- **Local size (implemented).** `AspenDirectory.localBytes` is the bytes of the complete local files plus the bytes
+  written so far to downloads in flight; 0 in remote mode. `LocalStore` keeps it as a running total, initialised at open
+  from the folder's complete files (temps are deleted at open) and adjusted at each temp write, a temp's deletion
+  (abandon, a commit after close, a commit whose id already exists) and each `remove` (which the sweep and
+  `dropMismatched` use); a commit's move keeps the bytes, as they only change owner. Reading it never lists the folder,
+  so it is cheap to call often.
 - **Local layout.** Each index has its own subdirectory, `<path>/<index registry UUID>/` (the id `AspenIndex.create`
   registers), so one path serves several indexes and a deleted and re-created name gets a fresh one. It holds
   `mirror.lock`, whose OS lock (`FileChannel.tryLock`) the directory holds while open and the OS drops when the process

@@ -54,6 +54,11 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val d = downloaderRef
     if d == null then 0L else d.downloadsStarted
 
+  /** Bytes of complete local files plus bytes written so far to downloads in flight; 0 before start */
+  private[lucene] def localBytes: Long =
+    val s = storeRef
+    if s == null then 0L else s.localBytes
+
   def store: LocalStore =
     val s = storeRef
     if s == null then throw new IllegalStateException("The mirror is not started")
