@@ -8,6 +8,7 @@ import org.scalatest.time.{Millis, Seconds, Span}
 
 import java.io.IOException
 import java.util.UUID
+import scala.jdk.CollectionConverters.*
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future}
@@ -68,6 +69,28 @@ class NrtMirrorSuite extends LuceneAspenSuite:
           val root = os.temp.dir()
           val rd = AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(root, parallelism))))(using global)
           try body(dir, writer, publisher, rd)
+          finally rd.close()
+        finally publisher.close()
+      finally writer.close()
+    finally dir.close()
+
+  private def userData(manager: AspenNrtReaderManager): Map[String, String] =
+    val r = manager.acquire()
+    try AspenNrtReaderManager.segmentInfos(r).getUserData.asScala.toMap
+    finally manager.release(r)
+
+  /** As `withWriter`, its publisher adding `"k" -> value` to each point's user data; `setValue` changes the value */
+  private def withWriterUserData[T](index: AspenIndex)(
+      body: (IndexWriter, AspenNrtPublisher, AspenDirectory, String => Unit) => T): T =
+    @volatile var value = "v1"
+    val dir = AspenDirectory.open(index, opts)(using global)
+    try
+      val writer = new IndexWriter(dir, config())
+      try
+        val publisher = new AspenNrtPublisher(writer, dir, Some(_ => java.util.Map.of("k", value)))
+        try
+          val rd = AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(os.temp.dir(), 4))))(using global)
+          try body(writer, publisher, rd, v => value = v)
           finally rd.close()
         finally publisher.close()
       finally writer.close()
@@ -304,3 +327,27 @@ class NrtMirrorSuite extends LuceneAspenSuite:
       docs should be (10)
       r.files.nonEmpty should be (true)
       r.skippedRemote should be (0)
+
+  atest("publish with userData round-trips in mirror mode"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriterUserData(index): (writer, publisher, rd, setValue) =>
+          writer.setLiveCommitData(java.util.Map.of("a", "1").entrySet())
+          add(writer, "c", 5)
+          writer.commit()
+          add(writer, "u", 2)
+          publisher.publish()
+          withManager(rd): manager =>
+            val first = userData(manager)
+            add(writer, "v", 2)
+            setValue("v2")
+            publisher.publish()
+            manager.maybeRefreshBlocking()
+            val current = publisher.acquire()
+            val r = manager.acquire()
+            try (first, userData(manager), r.getVersion == current.getVersion, r.numDocs())
+            finally
+              manager.release(r)
+              publisher.release(current)
+    yield res should be ((Map("a" -> "1", "k" -> "v1"), Map("a" -> "1", "k" -> "v2"), true, 9))

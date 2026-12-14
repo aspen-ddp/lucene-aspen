@@ -63,6 +63,11 @@ class NrtPublisherSuite extends LuceneAspenSuite:
     yield state.revision
     impl.Blocking.await(revision, 10.seconds, "reading the checkpoint's revision")
 
+  private def numDocs(manager: AspenNrtReaderManager): Int =
+    val r = manager.acquire()
+    try r.numDocs()
+    finally manager.release(r)
+
   private def causes(e: Throwable): List[Throwable] =
     Iterator.iterate(e)(_.getCause).takeWhile(_ != null).take(20).toList
 
@@ -255,3 +260,115 @@ class NrtPublisherSuite extends LuceneAspenSuite:
           try (r.version == current.getVersion, infosOf(dir, r).totalMaxDoc(), current.numDocs())
           finally publisher.release(current)
     yield res should be ((true, 40, 40))
+
+  private def userDataOf(manager: AspenNrtReaderManager): Map[String, String] =
+    val r = manager.acquire()
+    try AspenNrtReaderManager.segmentInfos(r).getUserData.asScala.toMap
+    finally manager.release(r)
+
+  private def versionOf(manager: AspenNrtReaderManager): Long =
+    val r = manager.acquire()
+    try r.getVersion
+    finally manager.release(r)
+
+  private def entries(kv: (String, String)*): java.util.Map[String, String] = kv.toMap.asJava
+
+  atest("publish with userData: a reader manager on another instance shows the function's entries"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        val rd = open(index)
+        try
+          val writer = new IndexWriter(dir, config())
+          try
+            writer.setLiveCommitData(entries("a" -> "1").entrySet())
+            writer.addDocument(doc("c"))
+            writer.commit()
+            writer.addDocument(doc("d1"))
+            var value = "v1"
+            val publisher = new AspenNrtPublisher(writer, dir, Some(_ => entries("k" -> value)))
+            try
+              val manager = new AspenNrtReaderManager(rd)
+              try
+                val first = userDataOf(manager)
+                writer.addDocument(doc("d2"))
+                value = "v2"
+                publisher.publish()
+                manager.maybeRefreshBlocking()
+                val current = publisher.acquire()
+                try (first, userDataOf(manager), versionOf(manager) == current.getVersion)
+                finally publisher.release(current)
+              finally manager.close()
+            finally publisher.close()
+          finally writer.close()
+        finally
+          rd.close()
+          dir.close()
+    yield
+      val (first, second, sameVersion) = res
+      first should be (Map("a" -> "1", "k" -> "v1"))
+      second should be (Map("a" -> "1", "k" -> "v2"))
+      sameVersion should be (true)
+
+  atest("publish with a failing userData function fails that publish and keeps the previous checkpoint"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        val rd = open(index)
+        try
+          val writer = new IndexWriter(dir, config())
+          try
+            var calls = 0
+            val f: SegmentInfos => java.util.Map[String, String] = _ =>
+              calls += 1
+              if calls == 2 then throw new IllegalStateException("no user data")
+              entries("k" -> s"v$calls")
+            // The constructor's publish is the first call
+            val publisher = new AspenNrtPublisher(writer, dir, Some(f))
+            try
+              val manager = new AspenNrtReaderManager(rd)
+              try
+                writer.addDocument(doc("d1"))
+                val failure = intercept[IllegalStateException](publisher.publish())
+                manager.maybeRefreshBlocking()
+                val afterFailure = (userDataOf(manager), numDocs(manager))
+                writer.addDocument(doc("d2"))
+                publisher.publish()
+                manager.maybeRefreshBlocking()
+                (failure.getMessage, afterFailure, userDataOf(manager), numDocs(manager))
+              finally manager.close()
+            finally publisher.close()
+          finally writer.close()
+        finally
+          rd.close()
+          dir.close()
+    yield res should be (("no user data", (Map("k" -> "v1"), 0), Map("k" -> "v3"), 2))
+
+  atest("a commit after a checkpoint shows the commit's user data"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        val rd = open(index)
+        try
+          val writer = new IndexWriter(dir, config())
+          try
+            writer.addDocument(doc("d1"))
+            val publisher = new AspenNrtPublisher(writer, dir, Some(_ => entries("k" -> "v1")))
+            try
+              val manager = new AspenNrtReaderManager(rd)
+              try
+                val before = userDataOf(manager)
+                writer.setLiveCommitData(entries("k" -> "c").entrySet())
+                writer.commit()
+                manager.maybeRefreshBlocking()
+                (before, userDataOf(manager))
+              finally manager.close()
+            finally publisher.close()
+          finally writer.close()
+        finally
+          rd.close()
+          dir.close()
+    yield res should be ((Map("k" -> "v1"), Map("k" -> "c")))

@@ -23,8 +23,15 @@ import scala.jdk.CollectionConverters.*
   * at a time; one whose point is unchanged publishes nothing. A failure, `WriterFenced` included, is thrown to the
   * caller. `directory` is the one `writer` writes to, holding `write.lock`. Nothing depends on close: if the writer
   * crashes its holds vanish with it
+  *
+  * `userData`, if given, is called with each point's `SegmentInfos` as it is published, and its entries are added to
+  * the user data the point carries (those of the writer's last commit; a key of the function wins). They are recorded
+  * in the point's `SegmentInfos` bytes alone: readers get them from `AspenNrtReaderManager.segmentInfos`, the writer's
+  * own reader and the commits are unchanged. An exception from the function fails that publish, as a failure before
+  * the record is written: the previous checkpoint stays
   */
-final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
+final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory,
+                              userData: Option[SegmentInfos => java.util.Map[String, String]] = None)
   extends ReferenceManager[DirectoryReader] with Logging:
 
   /** The point of the last published record, held in the writer's deleter; `None` once closed */
@@ -120,7 +127,16 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory)
     val out = new ByteBuffersIndexOutput(buffer, "NRT checkpoint", "NRT checkpoint")
     // The generation the header carries, read with the write: readers pass it to SegmentInfos.readCommit
     val generation = infos.getGeneration
-    try infos.write(out)
+    // The reader's own infos are never changed: the user data goes on a clone, whose version stays the point's
+    val written = userData match
+      case None => infos
+      case Some(f) =>
+        val merged = new java.util.HashMap[String, String](infos.getUserData)
+        merged.putAll(f(infos))
+        val copy = infos.clone()
+        copy.setUserData(merged, false)
+        copy
+    try written.write(out)
     finally out.close()
     val names = infos.files(false).asScala.toVector.sorted
     val entries = directory.lookupEntries(names)

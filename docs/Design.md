@@ -569,6 +569,17 @@ small fenced transaction.
   write straight to the `AspenDirectory`: a wrapper that keeps files out of Aspen (`NRTCachingDirectory`, say) makes
   publishing fail loudly (`NoSuchFileException` or `IOException` when an entry is looked up), as readers elsewhere
   could not open those files.
+- **User data on a point.** `AspenNrtPublisher(writer, directory, userData = None)` takes an optional function
+  `SegmentInfos => java.util.Map[String, String]`. For each point published, the record's `SegmentInfos` bytes are those
+  of a clone of the point's infos whose user data is the point's own (the writer's last commit's) plus the function's
+  entries, which win on a key clash; the version is unchanged (`setUserData(data, false)`), and the reader's own infos,
+  the file list and the deleter hold use the original. There is no format change: user data travels in the
+  `SegmentInfos` bytes. An exception from the function fails that publish as a failure before the record is written
+  (the point is released, the previous checkpoint stays, the next publish retries). A commit's user data is the
+  writer's commit data, so a commit after a checkpoint shows the commit's, not the function's. A reader gets a shown
+  reader's infos from `AspenNrtReaderManager.segmentInfos(reader)`, which unwraps `FilterDirectoryReader`s to the
+  `StandardDirectoryReader` (`IllegalArgumentException` for any other reader); the infos belong to the reader and must
+  not be changed.
 - **The publisher's hold.** Before writing a point's record the publisher takes `IndexWriter.incRefDeleter` on it, and
   it releases the previously published point only once the newer record has committed. A publish that fails while
   writing the record may still have committed it (the outcome is unknown), so its point stays held too, until a later
@@ -601,6 +612,10 @@ small fenced transaction.
   other than gone files propagate as `IOException`, as `SearcherManager`'s do. `executor`, if given, opens segment
   readers in parallel. Every reader opened, the constructor's included, is warmed (Warming, below) before it is shown,
   so a refresh returns only once the new reader's new segments are warm or the warm's time limit has passed.
+- **One instance may serve readers and write.** A directory with a reader manager over it (or a plain
+  `DirectoryReader`) can still take `write.lock`: with `lockWait` covering a crashed holder's lease expiry, `new
+  IndexWriter(directory, ...)` succeeds once it has expired, the readers opened before stay readable, and the manager
+  refreshes to the new writer's commits (`NrtReaderManagerSuite`).
 - **Checkpoint views.** A `CheckpointView` is a read-only `Directory` that resolves each name to the entry a checkpoint
   recorded and opens it by that entry (`AspenDirectory.openEntry`: the mirror's local copy if it has the file, else a
   remote input registered as usual), so a file the writer has since deleted is still read until it is reclaimed, and a

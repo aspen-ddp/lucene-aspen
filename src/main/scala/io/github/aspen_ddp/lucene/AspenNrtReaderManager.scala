@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.lucene.impl.{CheckpointMeta, CheckpointView, FileEntry, NrtCheckpoint, NrtChoice, Shown}
-import org.apache.lucene.index.{CorruptSegmentInfoException, DirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
+import org.apache.lucene.index.{CorruptSegmentInfoException, DirectoryReader, FilterDirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
   SegmentReader, StandardDirectoryReader}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{AlreadyClosedException, BufferedChecksumIndexInput, ByteBuffersDataInput,
@@ -296,5 +296,16 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
       while skipped.size > AspenNrtReaderManager.MaxSkipped do skipped -= skipped.head
 
 object AspenNrtReaderManager:
+  /** The `SegmentInfos` that `reader` shows: of the `StandardDirectoryReader` under any `FilterDirectoryReader`s, so of
+    * a reader this manager acquired, its user data (a checkpoint's include what the publisher's function added) among
+    * them. `IllegalArgumentException` for any other reader. The infos belong to the reader: do not change them
+    */
+  def segmentInfos(reader: DirectoryReader): SegmentInfos =
+    var r = reader
+    while r.isInstanceOf[FilterDirectoryReader] do r = r.asInstanceOf[FilterDirectoryReader].getDelegate
+    r match
+      case s: StandardDirectoryReader => s.getSegmentInfos
+      case other => throw new IllegalArgumentException(s"No SegmentInfos in a ${other.getClass.getName}")
+
   /** How many skipped checkpoints a manager remembers */
   val MaxSkipped = 64

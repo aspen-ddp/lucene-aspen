@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene
 
 import org.apache.lucene.document.{Document, Field, StringField}
-import org.apache.lucene.index.{DirectoryReader, IndexNotFoundException, IndexWriter, IndexWriterConfig, NoMergePolicy,
+import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, IndexNotFoundException, IndexReader, LeafReader, NotStandardDirectoryReader, IndexWriter, IndexWriterConfig, NoMergePolicy,
   SegmentReader, SerialMergeScheduler, Term}
 import org.apache.lucene.search.{IndexSearcher, MatchAllDocsQuery}
 import org.apache.lucene.store.LockObtainFailedException
@@ -335,3 +335,66 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
       elapsed should be < 3.seconds
       docs should be (10)
       timedOut should be (true)
+
+  atest("segmentInfos unwraps a FilterDirectoryReader and refuses others"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, writer, _, rd) =>
+          add(writer, "c", 3)
+          writer.commit()
+          val plain = DirectoryReader.open(rd)
+          val wrapped = new FilterDirectoryReader(DirectoryReader.open(rd), new FilterDirectoryReader.SubReaderWrapper:
+            override def wrap(reader: LeafReader): LeafReader = reader):
+            override protected def doWrapDirectoryReader(in: DirectoryReader): DirectoryReader = in
+            override def getReaderCacheHelper: IndexReader.CacheHelper = in.getReaderCacheHelper
+          val twice = new FilterDirectoryReader(wrapped, new FilterDirectoryReader.SubReaderWrapper:
+            override def wrap(reader: LeafReader): LeafReader = reader):
+            override protected def doWrapDirectoryReader(in: DirectoryReader): DirectoryReader = in
+            override def getReaderCacheHelper: IndexReader.CacheHelper = in.getReaderCacheHelper
+          try
+            val other = new NotStandardDirectoryReader(rd)
+            val refused = intercept[IllegalArgumentException](AspenNrtReaderManager.segmentInfos(other))
+            (AspenNrtReaderManager.segmentInfos(plain).totalMaxDoc(),
+              AspenNrtReaderManager.segmentInfos(twice).totalMaxDoc(), refused.getMessage.nonEmpty)
+          finally
+            twice.close()
+            plain.close()
+    yield res should be ((3, 3, true))
+
+  atest("one instance serving readers takes write.lock after a crashed writer's lease expires, readers still readable"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index, fast)
+        val b = open(index, fast.copy(lockWait = 20.seconds))
+        try
+          val wa = new IndexWriter(a, config())
+          try
+            val publisher = new AspenNrtPublisher(wa, a)
+            add(wa, "c", 5)
+            wa.commit()
+            add(wa, "u", 3)
+            publisher.publish()
+            val manager = new AspenNrtReaderManager(b)
+            val plain = DirectoryReader.open(b)
+            try
+              val before = (numDocs(manager), plain.numDocs())
+              a.stopLeaseRenewal()
+              val wb = new IndexWriter(b, config())
+              try
+                val during = (numDocs(manager), plain.numDocs())
+                add(wb, "n", 2)
+                wb.commit()
+                manager.maybeRefreshBlocking()
+                (before, during, numDocs(manager))
+              finally wb.close()
+            finally
+              plain.close()
+              manager.close()
+              scala.util.Try(publisher.close())
+          finally scala.util.Try(wa.rollback())
+        finally
+          a.close()
+          b.close()
+    yield res should be (((8, 5), (8, 5), 7))
