@@ -13,8 +13,10 @@ import scala.util.Try
   *                   yet acted on
   * @param showBeforeLocal planned: whether a commit is shown before its files are local, reading the rest remotely
   *                        until they are. Declared here; not yet acted on
-  * @param minFreeBytes planned: a floor of free bytes on the mirror's volume that downloads must leave, read at each
-  *                     download. The default, `MirrorOptions.NoFloor`, is zero. Declared here; not yet acted on
+  * @param minFreeBytes a floor of usable bytes the mirror's file system must keep, read at each download and
+  *                     write-through: a download that would leave less (counting the downloads in flight in this JVM)
+  *                     is held back and retried, a write-through keeps no local copy. Best effort. The default,
+  *                     `MirrorOptions.NoFloor`, is zero: no floor
   */
 final case class MirrorOptions(path: os.Path,
                                downloadParallelism: Int = 4,

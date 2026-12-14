@@ -3,7 +3,7 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.{AppendNotSupported, AppendPosition, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, ObjectRevision}
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, UnsupportedContentIda}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, MirrorOptions, UnsupportedContentIda}
 import org.apache.lucene.store.{BufferedChecksum, IndexOutput}
 
 import java.io.IOException
@@ -19,11 +19,14 @@ import scribe.Logging
   * and only the entry of the file this output created. `fence` is the writer lock held when the output was created,
   * if any: the output works under it to the end, so once that lock is released or taken over it fails `WriterFenced`.
   * Flushes are sequential, and block the calling thread (bounded by `ioTimeout`); once one fails the output is broken
-  * and every further write, and `close`, throws `IOException`. See "Writing and committing" in docs/Design.md
+  * and every further write, and `close`, throws `IOException`. A local copy is written through to `local` unless its
+  * file system's usable space, less the downloads in flight's reservations, is below `minFreeBytes()` when the output
+  * is created (checked, not reserved). See "Writing and committing" in docs/Design.md
   */
 final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, index: AspenIndex,
                              fence: Option[FenceHolder], options: DirectoryOptions,
-                             local: Option[LocalStore] = None)
+                             local: Option[LocalStore] = None,
+                             minFreeBytes: () => Long = MirrorOptions.NoFloor)
                             (using ExecutionContext)
   extends IndexOutput(s"AspenIndexOutput(${index.name}/$name)", name) with Logging:
 
@@ -47,8 +50,13 @@ final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, i
   // The local mirror's temp, written ahead of Aspen on the caller's thread. A local failure only ends write-through
   private var temp: Option[LocalTemp] =
     local.flatMap: store =>
-      try Some(store.openTemp(entry.fileId))
+      try
+        DiskReservations.check(store.fileStore, 0L, minFreeBytes())
+        Some(store.openTemp(entry.fileId))
       catch
+        case f: FloorHeld =>
+          logger.debug(s"No local copy of $name: ${f.getMessage}")
+          None
         case NonFatal(e) =>
           logger.warn(s"No local copy of $name: ${e.getMessage}")
           None

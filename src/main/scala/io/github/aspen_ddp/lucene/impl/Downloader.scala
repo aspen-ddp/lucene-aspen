@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene.impl
 
 import io.github.aspen_ddp.aspen.client.{InvalidObject, ObjectReader}
 import io.github.aspen_ddp.aspen.common.objects.DataObjectPointer
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, MirrorOptions}
 import org.apache.lucene.codecs.CodecUtil
 import scribe.Logging
 
@@ -30,10 +30,13 @@ final class DownloadCall private[impl] (private[impl] val number: Long):
 /** Makes Aspen-stored files local. A file is registered in its readers object while it downloads, so the reclaimer
   * cannot free it mid-download; the registration is released once the bytes are read, verified and committed to the
   * `LocalStore`, or the download failed. Chunks are read whole and not through the block cache, written in order to a
-  * temp, checked against the Lucene footer when there is one, and then committed
+  * temp, checked against the Lucene footer when there is one, and then committed. A download starts only if the
+  * local file system keeps `minFreeBytes()` usable after the file and the downloads in flight (`DiskReservations`);
+  * otherwise it fails `FloorHeld`
   */
 final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager, store: LocalStore,
-                       options: DirectoryOptions, parallelism: Int)(using ExecutionContext) extends Logging:
+                       options: DirectoryOptions, parallelism: Int, minFreeBytes: () => Long = MirrorOptions.NoFloor)
+                      (using ExecutionContext) extends Logging:
   require(parallelism > 0, s"parallelism must be positive: $parallelism")
 
   private val reader: ObjectReader = index.client.withReadTimeout(options.ioTimeout)
@@ -55,8 +58,8 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
   private[lucene] def downloadsStarted: Long = started.get
 
   /** Completes once every file is local. Fails `NoSuchFileException(name)` for a file deleted (missing entry state,
-    * freed readers object), `IOException` for an entry not Complete, a bad checksum or any other failure. Every file
-    * is settled before it completes or fails
+    * freed readers object), `FloorHeld` for a file the free-space floor holds back, `IOException` for an entry not
+    * Complete, a bad checksum or any other failure. Every file is settled before it completes or fails
     */
   def ensureLocal(files: Seq[(String, FileEntry)]): Future[Unit] = ensureLocal(files, newCall())
 
@@ -122,17 +125,25 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     else if entry.state != FileState.Complete then
       Future.failed(new IOException(s"File $name is not complete: ${entry.state}"))
     else
-      started.incrementAndGet()
-      beforeFile(entry.fileId)
-      leases.register(entry).transform:
-        case Failure(_: NoSuchFileException) =>
-          Failure(new NoSuchFileException(name, null, "the file was deleted"))
-        case other => other
-      .flatMap: registration =>
-        // Delegated: a synchronous throw still reaches the unregistration below
-        val done = Future.delegate(readAll(name, entry))
-        done.transformWith: result =>
-          unregister(name, registration).transform(_ => result)
+      // Before the temp is opened. The remaining length is the whole file: a download always starts from scratch
+      Try(DiskReservations.reserveAbove(store.fileStore, entry.length, minFreeBytes())) match
+        case Failure(e) => Future.failed(e)
+        case Success(reservation) =>
+          // Delegated: a synchronous throw still drops the reservation
+          Future.delegate(registerAndRead(name, entry, reservation)).andThen(_ => reservation.close())
+
+  private def registerAndRead(name: String, entry: FileEntry, reservation: DiskReservations.Reservation): Future[Unit] =
+    started.incrementAndGet()
+    beforeFile(entry.fileId)
+    leases.register(entry).transform:
+      case Failure(_: NoSuchFileException) =>
+        Failure(new NoSuchFileException(name, null, "the file was deleted"))
+      case other => other
+    .flatMap: registration =>
+      // Delegated: a synchronous throw still reaches the unregistration below
+      val done = Future.delegate(readAll(name, entry, reservation))
+      done.transformWith: result =>
+        unregister(name, registration).transform(_ => result)
 
   private def unregister(name: String, registration: Registration): Future[Unit] =
     leases.unregister(registration).recover:
@@ -142,7 +153,7 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     case i: InvalidObject if i.provesDeletion => new NoSuchFileException(name, null, "the file was deleted")
     case other => other
 
-  private def readAll(name: String, entry: FileEntry): Future[Unit] =
+  private def readAll(name: String, entry: FileEntry, reservation: DiskReservations.Reservation): Future[Unit] =
     table.chunkPointers(entry, reader).transform(identity, gone(name)).flatMap: pointers =>
       val temp = blocking(store.openTemp(entry.fileId))
       val state = new DownloadState(entry.length)
@@ -157,6 +168,7 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
                 s"expected $len")
             blocking:
               temp.write(data, 0, data.length)
+            reservation.release(data.length)
             state.add(c.toLong * entry.chunkSize, data)
             next(c + 1)
       next(0).transform:

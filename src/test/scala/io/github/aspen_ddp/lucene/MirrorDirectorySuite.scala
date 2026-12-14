@@ -11,7 +11,7 @@ import org.scalatest.time.{Millis, Seconds, Span}
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
@@ -795,3 +795,143 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
                 count(reader, "b") should be (3)
               finally reader.close()
           finally w.close()
+
+  private def floored(index: AspenIndex, root: os.Path, floor: AtomicLong): AspenDirectory =
+    AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(root, minFreeBytes = () => floor.get))))(
+      using global)
+
+  private def usableSpace(root: os.Path): Long = java.nio.file.Files.getFileStore(root.toNIO).getUsableSpace
+
+  /** The bytes of `name` read through `d` */
+  private def bytesOf(d: AspenDirectory, name: String): Array[Byte] =
+    val in = d.openInput(name, IOContext.DEFAULT)
+    try
+      val b = new Array[Byte](in.length.toInt)
+      in.readBytes(b, 0, b.length)
+      b
+    finally in.close()
+
+  atest("below the floor a mirror downloads nothing and reads remotely, and resumes once space is free"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val floor = new AtomicLong(usableSpace(root) * 2 + (1L << 30))
+        val r = remote(index)
+        withDirs(r):
+          // waitOnOpen = false is not available yet: open on an empty index, so open waits for nothing
+          val d = floored(index, root, floor)
+          withDirs(d):
+            val m = mirrorOf(d)
+            val w = new IndexWriter(r, config())
+            try commit(w, "a", 5)
+            finally w.close()
+            d.listAll()
+            eventually:
+              m.heldByFloor should be (true)
+              m.downloading should be (false)
+            m.downloadsStarted should be (0L)
+            m.store.localIds() should be (empty)
+            d.localBytes should be (0L)
+            m.shown should be (None)
+            for name <- commitFiles(r) do
+              bytesOf(d, name) should be (bytesOf(r, name))
+            m.store.localIds() should be (empty)
+            floor.set(0L)
+            eventually:
+              d.listAll()
+              generation(d) should be (SegmentInfos.readLatestCommit(r).getGeneration)
+            m.heldByFloor should be (false)
+            m.shown.get.files.values.foreach(id => m.store.isLocal(id) should be (true))
+            val reader = DirectoryReader.open(d)
+            try count(reader, "a") should be (5)
+            finally reader.close()
+
+  atest("concurrent downloads reserve their remaining bytes"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val len = 4 << 20
+        val r = AspenDirectory.open(index, opts.copy(writeBufferSize = 1 << 20))(using global)
+        withDirs(r):
+          val random = new java.util.Random(42)
+          for name <- Seq("x1", "x2") do
+            val data = new Array[Byte](len)
+            random.nextBytes(data)
+            val out = r.createOutput(name, IOContext.DEFAULT)
+            out.writeBytes(data, 0, len)
+            out.close()
+          val floor = new AtomicLong(0L)
+          val d = floored(index, root, floor)
+          withDirs(d):
+            val m = mirrorOf(d)
+            val entries = d.lookupEntries(Seq("x1", "x2"))
+            val gate = new Gate
+            m.beforeFile = gate.hook
+            try
+              floor.set(usableSpace(root) - len * 3L / 2)
+              val downloads = Seq("x1", "x2").map(n => n -> m.downloader.ensureLocal(Seq(n -> entries(n))))
+              // The download that reserved first waits at the gate, holding its reservation; the other is held back
+              val held = eventually:
+                val h = downloads.filter(_._2.value.exists(_.failed.toOption.exists(_.isInstanceOf[impl.FloorHeld])))
+                h should have size (1)
+                h.head._1
+              gate.open()
+              val other = downloads.find(_._1 != held).get
+              Blocking.await(other._2, 30.seconds, "the download that reserved")
+              m.store.isLocal(entries(other._1).fileId) should be (true)
+              m.store.isLocal(entries(held).fileId) should be (false)
+              impl.DiskReservations.reserved(java.nio.file.Files.getFileStore(root.toNIO)) should be (0L)
+            finally gate.open()
+
+  atest("a disk failure mid-download leaves the file remote and the directory working"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            withDirs(d):
+              val m = mirrorOf(d)
+              val shownName = m.shown.get.segmentsName
+              val writes = new java.util.concurrent.atomic.AtomicInteger(0)
+              m.beforeTempWrite = () =>
+                if writes.incrementAndGet() > 1 then throw new IOException("No space left on device")
+              commit(w, "b", 300)
+              val files = commitFiles(r)
+              d.listAll()
+              eventually:
+                writes.get should be > 1
+                m.downloading should be (false)
+              m.heldByFloor should be (false)
+              segmentsIn(d.listAll()) should be (Set(shownName))
+              for name <- files do
+                bytesOf(d, name) should be (bytesOf(r, name))
+              val entries = d.lookupEntries(files)
+              entries.values.exists(e => !m.store.isLocal(e.fileId)) should be (true)
+              commit(w, "c", 2)
+              val reader = DirectoryReader.open(r)
+              try reader.numDocs should be (305)
+              finally reader.close()
+          finally w.close()
+
+  atest("below the floor a write-through keeps no local copy"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val floor = new AtomicLong(usableSpace(root) * 2 + (1L << 30))
+        val d = floored(index, root, floor)
+        withDirs(d):
+          val m = mirrorOf(d)
+          def write(name: String): UUID =
+            val out = d.createOutput(name, IOContext.DEFAULT)
+            out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+            out.close()
+            d.lookupEntries(Seq(name))(name).fileId
+          val held = write("held.bin")
+          m.store.isLocal(held) should be (false)
+          bytesOf(d, "held.bin") should be (Array[Byte](1, 2, 3))
+          floor.set(0L)
+          m.store.isLocal(write("kept.bin")) should be (true)

@@ -97,7 +97,8 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     val entry = await(table.create(name, held), s"creating $name", 2)
     // The output keeps the fence held now: after this lock is released or taken over it fails WriterFenced, and it
     // never completes unfenced
-    new AspenIndexOutput(name, entry, table, index, held, options, mirror.map(_.store))
+    new AspenIndexOutput(name, entry, table, index, held, options, mirror.map(_.store),
+      options.mirror.fold(MirrorOptions.NoFloor)(_.minFreeBytes))
 
   override def createTempOutput(prefix: String, suffix: String, context: IOContext): IndexOutput =
     ensureOpen()

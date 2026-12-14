@@ -99,6 +99,15 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   def shown: Option[ShownCommit] = shownCommit
 
+  @volatile private var held = false
+  /** Whether a hold has been logged at info since the last target that succeeded: later holds log at debug */
+  @volatile private var holdLogged = false
+
+  /** Whether the latest target's download was held back by the free-space floor (`MirrorOptions.minFreeBytes`). It is
+    * retried by the failure back-off, and clears once a target ends otherwise
+    */
+  def heldByFloor: Boolean = held
+
   /** Tests: whether a target is downloading */
   private[lucene] def downloading: Boolean = state.synchronized(running.isDefined)
 
@@ -159,7 +168,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val s = LocalStore.open(mirror.path, index.id)
     s.beforeTempWrite = () => beforeTempWrite()
     storeRef = s
-    val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism)
+    val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism, mirror.minFreeBytes)
     d.beforeFile = id => beforeFile(id)
     downloaderRef = d
     val seenBefore = s.localIds()
@@ -364,6 +373,11 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
           case Success(c) =>
             if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
             None
+        // Before the next target starts. A cancelled target says nothing of the floor
+        result match
+          case Failure(_: Cancelled) => ()
+          case Failure(_: FloorHeld) => held = true
+          case _ => held = false
         if failedTarget.exists(_.generation <= generationOf(shownCommit)) then failedTarget = None
         val n = wanted.filter(w => !closed.get() && w._2 > generationOf(shownCommit))
         wanted = None
@@ -374,11 +388,21 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       result match
         case Failure(_: Cancelled) =>
           logger.debug(s"Mirror of ${index.name}: the download of $name was cancelled for a newer commit")
+        case Failure(f: FloorHeld) =>
+          // Once per hold, not at every retry
+          val message = s"Mirror of ${index.name}: the free-space floor of ${f.floor} bytes holds the download of " +
+            s"$name back (${f.usable} bytes usable, ${f.reserved} reserved by downloads in flight); it stays " +
+            s"hidden and its files are read remotely" + retryIn.fold("")(d => s", retried in $d at the earliest")
+          if holdLogged then logger.debug(message)
+          else
+            holdLogged = true
+            logger.info(message)
         case Failure(e) =>
           retryIn.foreach: delay =>
             logger.warn(s"Mirror of ${index.name}: the download of $name failed, it stays hidden and is retried in " +
               s"$delay at the earliest: $e")
-        case Success(_) => ()
+        case Success(_) =>
+          holdLogged = false
       next.foreach((n, t, l) => runTarget(n, t, l))
 
   /** A local input for `name` (`Right`), or the entry to read it remotely by (`Left`). Not `locked`: a name of the

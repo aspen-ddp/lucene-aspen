@@ -42,6 +42,9 @@ final class LocalStore private (
   /** Tests inject local failures here; read at every LocalTemp.write */
   @volatile private[lucene] var beforeTempWrite: () => Unit = () => ()
 
+  /** The file system the mirror directory is on: free-space checks and reservations are per file system */
+  lazy val fileStore: java.nio.file.FileStore = Files.getFileStore(dir.toNIO)
+
   private def file(id: UUID): os.Path = dir / id.toString
 
   private def io[A](what: String)(f: => A): A =

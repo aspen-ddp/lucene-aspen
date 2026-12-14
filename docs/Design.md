@@ -466,10 +466,10 @@ Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full loc
 serves reads from it through Lucene's `MMapDirectory`; `None`, the default, is remote mode. The application picks the
 mode per directory.
 
-`MirrorOptions` also declares three options of the planned serve-first mode, none yet acted on (planned): `waitOnOpen`
-(default `true`: opening, and each new commit, waits for the commit's files to be local), `showBeforeLocal` (default
-`false`: show a commit before its files are local, reading the rest remotely until they are) and `minFreeBytes` (a
-function read at each download, default `MirrorOptions.NoFloor`, zero: a floor of free bytes the volume must keep).
+`MirrorOptions` also declares two options of the planned serve-first mode, not yet acted on (planned): `waitOnOpen`
+(default `true`: opening, and each new commit, waits for the commit's files to be local) and `showBeforeLocal` (default
+`false`: show a commit before its files are local, reading the rest remotely until they are). Its `minFreeBytes`, the
+free-space floor, is implemented (see *The free-space floor* below).
 
 - **Local size (implemented).** `AspenDirectory.localBytes` is the bytes of the complete local files plus the bytes
   written so far to downloads in flight; 0 in remote mode. `LocalStore` keeps it as a running total, initialised at open
@@ -499,6 +499,24 @@ function read at each download, default `MirrorOptions.NoFloor`, zero: a floor o
   (missing entry, freed readers object, chunk proved deleted) fails `NoSuchFileException`; an entry not `Complete`, a
   short chunk or a bad checksum fails `IOException`. Each Aspen step is bounded by `ioTimeout`, a download as a whole
   is not. Downloads run on the directory's `ExecutionContext`, with local writes in `blocking`.
+- **The free-space floor (implemented: `DiskReservations`).** `MirrorOptions.minFreeBytes` is a function, read at each
+  download (so it can follow a setting that changes), giving the bytes the mirror's file system must keep usable. Before
+  its temporary file is opened, a download reserves its remaining length (the entry's length: a download starts from
+  scratch) on that file system, provided its usable space (`FileStore.getUsableSpace`), less the bytes reserved by
+  the downloads in flight and that length, stays at or above the floor; otherwise it fails `FloorHeld`, an
+  `IOException`, and is not counted as started. The reservations are JVM-wide, keyed by `FileStore`, and shared by
+  every mirror directory in the JVM, so concurrent downloads do not each pass the check and overshoot together: the
+  check and the reservation are one step. A download releases its reservation as it writes and drops the rest when it
+  ends, whatever the outcome. A floor of zero or less (the default, `MirrorOptions.NoFloor`) checks nothing and reads
+  no usable space, but its downloads still reserve, for other mirrors' checks. A write-through checks the floor when
+  its output is created, with no reservation (a refresh's new files are small), and below it keeps no local copy
+  (logged at debug; the output stays remote-only). A target held back by the floor goes through the failure back-off
+  of *Refresh* below, so it resumes once space is free; meanwhile its commit stays hidden and its files are read
+  remotely. The first hold after a target succeeded is logged at info, naming the floor and the usable space, and
+  later ones at debug, not at warn as other failures are, so a long hold does not log at every retry.
+  `LocalMirror.heldByFloor` is true while the latest target ended held by the floor (a cancelled target leaves it as
+  it was). Best effort, not a guarantee: other writers to the file system, and write-throughs, are not reserved for.
+  `open`, which waits for the newest commit, fails if the floor holds a download back, as on any other failure.
 - **The shown commit.** A mirror directory shows one commit: a `segments_N` and the file id of every name it uses
   (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists at most one
   `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;
@@ -1017,7 +1035,9 @@ objects those name would not be freed.
   commits until a writer opens again (or the index is deleted).
 - **Local disk (mirror mode).** Each mirror directory needs local disk for about the live index, plus the files of
   older commits and NRT checkpoints that its open readers still hold, plus the next commit's or checkpoint's new files
-  while they download. There is no size limit (for a size-bounded local cache, use remote mode with a disk tier).
+  while they download. There is no size limit (for a size-bounded local cache, use remote mode with a disk tier), but
+  `MirrorOptions.minFreeBytes` sets a free-space floor that downloads and write-throughs do not start below (best
+  effort: downloads in flight in this JVM are reserved for, other writers are not; see *The free-space floor*).
   Linux is the supported OS (a local file is removed only when no input of the directory has it open, so it stays
   correct where an mmapped file cannot be unlinked). One directory per (path, index) at a time, even within
   one JVM: a writer and readers opened as separate `AspenDirectory` instances on one host each need their own path
