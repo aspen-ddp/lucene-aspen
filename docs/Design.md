@@ -559,18 +559,21 @@ newest commit at once. Its `minFreeBytes`, the free-space floor, is described in
   commit and complete locally (it and every file it names are local, as a commit of this directory's own writer is
   through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
   `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
-  downloads in the background; once done it is shown, from the next `listAll` on. With `showBeforeLocal` it is instead
-  shown by that `listAll` (parsed as *Parsing a commit* describes, reading what is not local from Aspen) and becomes the
-  target; if that parse fails it is only made the target (logged at warn, unless the commit was deleted meanwhile), and
-  shown once local. A shown commit that is not local yet and is not downloading (its target failed) is made the target
-  again by the next `listAll`, after the back-off below. There is one target at a time: a newer
-  commit cancels the running target's own download calls (their files not yet begun; files in flight
-  finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and becomes the target once that one
-  ends; files already local are kept. A failed target is logged and dropped, and a later `listAll` takes
-  the newest commit again: a commit whose target failed is not tried again for 1 s, doubling with each failure in a row
-  up to 60 s, so one that keeps failing (a full disk, say) is not retried and logged at every `listAll`, while a newer
-  commit is tried at once. The shown commit is served throughout. Downloads are started only by `open` and `listAll`,
-  and readers refresh by polling `openIfChanged`, so there is no poller.
+  downloads in the background; once done it is shown, from the next `listAll` on. With `showBeforeLocal`, or while the
+  shown commit is itself not local (`waitOnOpen = false` opened it before it was local), it is instead shown by that
+  `listAll`: a commit not local yet is no less local than the one shown, and its files are live, while the shown
+  commit's may be deleted and reclaimed meanwhile, which would leave `listAll` naming files no reader can open. So
+  "shown once local" applies only while the shown commit is local. Such a commit is parsed as *Parsing a commit*
+  describes, reading what is not local from Aspen, and becomes the target; if that parse fails it is only made the
+  target (logged at warn, unless the commit was deleted meanwhile), and shown once local. A shown commit that is not
+  local yet and is not downloading (its target failed) is made the target again by the next `listAll`, after the
+  back-off below. There is one target at a time: a newer commit cancels the running target's own download calls (their
+  files not yet begun; files in flight finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and
+  becomes the target once that one ends; files already local are kept. A failed target is logged and dropped, and a
+  later `listAll` takes the newest commit again: a commit whose target failed is not tried again for 1 s, doubling with
+  each failure in a row up to 60 s, so one that keeps failing (a full disk, say) is not retried and logged at every
+  `listAll`, while a newer commit is tried at once. The shown commit is served throughout. Downloads are started only by
+  `open` and `listAll`, and readers refresh by polling `openIfChanged`, so there is no poller.
 - **Inputs.** Any other name (and every name while `write.lock` is held) is looked up in the file table. If its file id
   is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
   if the local open fails (logged; at debug if the local file was removed meanwhile), it is read remotely through

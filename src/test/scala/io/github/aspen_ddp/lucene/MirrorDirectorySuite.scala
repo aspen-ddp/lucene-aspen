@@ -1154,3 +1154,38 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
           finally
             impl.LocalMirror.beforeAnyFile = _ => ()
             gate.open()
+
+  atest("with showBeforeLocal false and waitOnOpen false, a shown commit not local moves to a newer one at once"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          try
+            commit(w, "a", 3)
+            commit(w, "b", 3)
+            val gate = new Gate
+            val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false,
+              prepare = d => mirrorOf(d).beforeFile = gate.hook)
+            withDirs(d):
+              try
+                val g = generation(d)
+                allLocal(d) should be (false)
+                for i <- 0 until 3 do w.addDocument(doc(s"c-$i", "c"))
+                w.forceMerge(1) // the next commit deletes every file of commit g
+                w.commit()
+                r.reclaimNow()
+                segmentsIn(d.listAll()) should be (Set(SegmentInfos.readLatestCommit(r).getSegmentsFileName))
+                generation(d) should be > g
+                val reader = DirectoryReader.open(d)
+                try
+                  reader.numDocs should be (9)
+                  count(reader, "c") should be (3)
+                finally reader.close()
+                gate.open()
+                eventually:
+                  d.listAll()
+                  allLocal(d) should be (true)
+              finally gate.open()
+          finally w.close()

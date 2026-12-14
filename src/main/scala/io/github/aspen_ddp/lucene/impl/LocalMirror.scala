@@ -316,8 +316,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       true
 
   /** Looks at the newest commit of `listing`. A newer one than the shown commit is shown at once if it is complete
-    * locally; else, with `showBeforeLocal`, shown at once anyway, parsed as `start` parses without `waitOnOpen`, and
-    * made the download target; else made the target, shown once it is local. A shown commit that is not local yet (its
+    * locally; else, with `showBeforeLocal` or while the shown commit is itself not local, shown at once anyway, parsed
+    * as `start` parses without `waitOnOpen`, and made the download target; else made the target, shown once it is
+    * local. A shown commit that is not local yet (its
     * target failed, say) is made the target again, after the failure back-off
     */
   private def advance(listing: Map[String, FileEntry]): Unit =
@@ -325,7 +326,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       newest(listing.keys).foreach: (name, generation) =>
         val (shownGeneration, local) = state.synchronized((generationOf(shownCommit), localGeneration))
         if generation > shownGeneration then
-          if mirror.showBeforeLocal then
+          // A shown commit that is not local is no more local than a newer one, whose files are live: it moves on at
+          // once, so it never stays shown after its files are deleted and reclaimed
+          if mirror.showBeforeLocal || shownGeneration > local then
             parsedForShowing(name, generation, listing) match
               case Some(c) if isComplete(c) && showIfLocal(c) => ()
               case Some(c) =>
