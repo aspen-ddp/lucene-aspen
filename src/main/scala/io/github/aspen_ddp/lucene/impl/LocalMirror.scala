@@ -4,7 +4,7 @@ import com.github.blemale.scaffeine.{Cache, Scaffeine}
 import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, MirrorOptions}
 import org.apache.lucene.index.{IndexFileNames, SegmentInfos}
 import org.apache.lucene.store.{Directory, FilterIndexInput, IOContext, IndexInput, IndexOutput, Lock,
-  MemorySegmentAccessInput, RandomAccessInput}
+  MemorySegmentAccessInput, RandomAccessInput, ReadOnceHint}
 import scribe.Logging
 
 import java.io.IOException
@@ -76,6 +76,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   /** Open local inputs, by file id */
   private val opens = new ConcurrentHashMap[UUID, Integer]()
+
+  /** Switching inputs waiting for their file to become local, by file id: told, and dropped, when it does */
+  private val waiting = new ConcurrentHashMap[UUID, Set[SwitchState]]()
 
   /** Holds by file id (see `hold`), counted. Changed under `removal` */
   private val holds = new ConcurrentHashMap[UUID, Integer]()
@@ -168,7 +171,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val s = LocalStore.open(mirror.path, index.id)
     s.beforeTempWrite = () => beforeTempWrite()
     storeRef = s
-    val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism, mirror.minFreeBytes)
+    val d = new Downloader(index, table, leases, s, options, mirror.downloadParallelism, mirror.minFreeBytes,
+      onLocal = fileLocal)
     d.beforeFile = id => beforeFile(id)
     downloaderRef = d
     val seenBefore = s.localIds()
@@ -418,6 +422,40 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         options.ioTimeout, s"looking up ${index.name}/$name").getOrElse(throw new NoSuchFileException(name))
       val local = if store.isLocal(entry.fileId) then openLocal(name, entry.fileId, context) else None
       local.toRight(entry)
+
+  /** The input for a file read remotely through `remote` (opened from `entry`), which switches to the local copy once
+    * a download makes it local; `remote` itself for a file that is not `Complete` (its bytes may still grow) or a
+    * `READONCE` context (MMap confines such an input to the thread that opens it, and the switch opens it on whichever
+    * thread reads first)
+    */
+  def remoteInput(name: String, entry: FileEntry, context: IOContext, remote: IndexInput): IndexInput =
+    if entry.state != FileState.Complete || context.hints().contains(ReadOnceHint.INSTANCE) then remote
+    else
+      val id = entry.fileId
+      val state = new SwitchState(name, entry.length, remote, context, c => openSwitched(name, id, c),
+        s => await(id, s), s => stopWaiting(id, s))
+      await(id, state)
+      // Checked after the input waits: a download that completed before is seen here, one after tells it
+      if store.isLocal(id) then state.fileLocal()
+      SwitchingIndexInput.master(state)
+
+  private def await(id: UUID, state: SwitchState): Unit =
+    waiting.merge(id, Set(state), _ ++ _)
+
+  private def stopWaiting(id: UUID, state: SwitchState): Unit =
+    waiting.computeIfPresent(id, (_, states) =>
+      val rest = states - state
+      if rest.isEmpty then null else rest)
+
+  /** A download made `id` local: its waiting inputs switch at their next read */
+  private def fileLocal(id: UUID): Unit =
+    val states = waiting.remove(id)
+    if states != null then states.foreach(_.fileLocal())
+
+  /** The local copy a switching input switches to; quietly `None` once the mirror has closed */
+  private def openSwitched(name: String, id: UUID, context: IOContext): Option[IndexInput] =
+    if closed.get() then None
+    else openLocal(name, id, context)
 
   /** None if the local file is gone (removed meanwhile) or cannot be opened: the caller falls back, in the end to a
     * remote read. A local failure is logged, never thrown

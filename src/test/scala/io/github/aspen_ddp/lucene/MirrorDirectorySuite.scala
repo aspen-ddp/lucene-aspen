@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, Blocking, LeaseManager, LocalIndexInput}
+import io.github.aspen_ddp.lucene.impl.{Blocking, LeaseManager, LocalIndexInput, SwitchingIndexInput}
 import org.apache.lucene.document.{Document, Field, StringField}
 import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos, SerialMergeScheduler, Term}
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
@@ -247,7 +247,7 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             val before = d.lookups
             val in = d.openInput("remote.bin", IOContext.DEFAULT)
             try
-              in shouldBe an [AspenIndexInput]
+              in shouldBe a [SwitchingIndexInput]
               in.readByte() should be (1.toByte)
             finally in.close()
             // The mirror's lookup is the remote open's too

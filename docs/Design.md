@@ -563,6 +563,26 @@ free-space floor, is implemented (see *The free-space floor* below).
   segments and positional reads, so Lucene's vectorized postings decoding and off-heap vector scorers apply as on an
   `MMapDirectory`. They differ in one thing: they report `isLoaded` as unknown, which `BaseDirectoryTestCase` requires
   of a directory that is not an `MMapDirectory` (Lucene itself never uses the hint).
+- **Switching inputs (implemented: `impl.SwitchingIndexInput`).** An input read remotely because its file was not
+  local when it was opened (by `openInput`, or by an entry, as the NRT reader manager opens files) switches to the
+  local copy once a download makes the file local: the `Downloader` reports each file id it commits (after the move
+  into place, never for a failed download or a commit abandoned because the mirror closed), and the mirror tells the
+  inputs waiting on that id. Each of the master, its clones and its slices then opens, at its next read, a view of the
+  local copy at its own offset and position and reads it from then on; one that has not switched yet keeps reading
+  remotely, and both sources give the same bytes, as files are immutable. An input waits from its open, and checks
+  whether the file became local just before, so no download is missed; a file the free-space floor holds back stays
+  remote, its inputs reading it remotely, and they switch once a later download completes. The local copy is opened
+  once per master, at the first read after the report, with the `IOContext` the input was opened with (or the latest
+  `updateIOContext` on any of its views), and counted as an open local input until the master closes, so the sweep and
+  `deleteFile` keep it; the master's `close` closes the remote input and the local copy. A failed local open is logged
+  as any local open is (at debug if the copy was removed meanwhile) and leaves every view remote; the input waits for
+  the file's next download (a removed copy is downloaded again). After the mirror closes, no switch is tried. A
+  switching input is a plain `IndexInput` and `RandomAccessInput`, never a `MemorySegmentAccessInput`, even after it
+  switches: Lucene decides on the memory-segment paths (vectorized postings decoding, off-heap vector scoring) when an
+  input is opened, so only inputs opened once the file is local get them. Two kinds of remote input never switch:
+  those of a file that is not `Complete` (its length may still grow), and `READONCE` ones, which MMap confines to the
+  thread that opens them while a switch opens the local copy on whichever thread reads first (they are read once and
+  closed soon anyway). Files written through by this directory are local once written, and open as local inputs.
 - **Under `write.lock`** nothing is hidden and no names are added: `listAll`, `openInput` and `fileLength` use the file
   table as is, so an `IndexWriter`, which obtains the lock before it reads the commit, always sees the latest commit
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
@@ -733,12 +753,12 @@ Warming loads the parts of each new segment that searches touch first before the
 - **Remote and mirror inputs.** A remote input's prefetch completes once its blocks are in the block cache, and the
   warm waits for all of them together up to the time limit. A local (mirror) input is prefetched with `madvise`
   (`IndexInput.prefetch`), with nothing to wait for; so is an input of another `Directory`. In mirror mode a file that
-  is not local is skipped: the mirror is downloading it whole, and warming it remotely would double the transfer and
-  fill the block cache, which mirror mode avoids. So a mirror-mode constructor that opens a commit still downloading
-  warms only what is already local. Known costs: a file that is not local is opened remotely (a registration) only
-  to be skipped; a non-local `.cfs` has its header and footer read before its sub-files are skipped; and the compound
-  readers of all new segments are opened before warming starts, so a first open of an index with many compound
-  segments can spend much of the time limit on opens.
+  is not local (a remote or switching input that has not switched) is skipped: the mirror is downloading it whole,
+  and warming it remotely would double the transfer and fill the block cache, which mirror mode avoids. So a
+  mirror-mode constructor that opens a commit still downloading warms only what is already local. Known costs: a file
+  that is not local is opened remotely (a registration) only to be skipped; a non-local `.cfs` has its header and
+  footer read before its sub-files are skipped; and the compound readers of all new segments are opened before
+  warming starts, so a first open of an index with many compound segments can spend much of the time limit on opens.
 - **Failures.** Any failure while warming is logged (warn, with the stack trace; a per-file failure names the file and
   its segment, others the reader) and the reader is shown anyway; a gone
   file included, which never makes the manager skip a checkpoint: the reader is already open and holds its files.

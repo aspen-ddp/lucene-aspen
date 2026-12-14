@@ -10,6 +10,7 @@ import java.util.UUID
 import scala.concurrent.duration.*
 import scala.concurrent.{Await, Future}
 import scala.util.Random
+import scala.jdk.CollectionConverters.*
 
 class DownloaderSuite extends LuceneAspenSuite:
   private val opts = DirectoryOptions(leaseRenewInterval = 200.millis, leaseExpiry = 30.seconds,
@@ -265,3 +266,26 @@ class DownloaderSuite extends LuceneAspenSuite:
       r1.failed.get.getClass.getSimpleName should be ("Cancelled")
       r2.isSuccess should be (true)
       e.store.isLocal(fs(1)._2.fileId) should be (true)
+
+  atest("onLocal reports a file once its download committed it, never a failed or abandoned one"):
+    val reported = java.util.concurrent.ConcurrentHashMap.newKeySet[UUID]()
+    for
+      e <- env()
+      d = new Downloader(e.index, e.table, e.leases, e.store, opts, 4, onLocal = id => reported.add(id))(
+        using scala.concurrent.ExecutionContext.global)
+      _ <- writeFooted(e, "good", 5000)
+      _ <- writeFooted(e, "bad", 5000, badChecksum = true)
+      _ <- writeFooted(e, "late", 5000)
+      good <- e.entry("good")
+      bad <- e.entry("bad")
+      late <- e.entry("late")
+      _ <- d.ensureLocal(Seq(good))
+      failed <- d.ensureLocal(Seq(bad)).transform(scala.util.Success(_))
+      // The store closes before the download's first write: nothing is committed, so nothing is reported
+      _ = d.beforeFile = _ => e.store.close()
+      closed <- d.ensureLocal(Seq(late)).transform(scala.util.Success(_))
+      _ <- e.stop()
+    yield
+      failed.isFailure should be (true)
+      closed.isFailure should be (true)
+      reported.asScala.toSet should be (Set(good._2.fileId))

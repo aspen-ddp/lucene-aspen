@@ -32,10 +32,13 @@ final class DownloadCall private[impl] (private[impl] val number: Long):
   * `LocalStore`, or the download failed. Chunks are read whole and not through the block cache, written in order to a
   * temp, checked against the Lucene footer when there is one, and then committed. A download starts only if the
   * local file system keeps `minFreeBytes()` usable after the file and the downloads in flight (`DiskReservations`);
-  * otherwise it fails `FloorHeld`
+  * otherwise it fails `FloorHeld`. `onLocal` is called with a file's id once its download has made it local: after
+  * the commit's move, never for a download that failed or a commit the store abandoned (it had closed). It runs on the
+  * download's thread and must not block; a failure of it is logged
   */
 final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager, store: LocalStore,
-                       options: DirectoryOptions, parallelism: Int, minFreeBytes: () => Long = MirrorOptions.NoFloor)
+                       options: DirectoryOptions, parallelism: Int, minFreeBytes: () => Long = MirrorOptions.NoFloor,
+                       onLocal: UUID => Unit = _ => ())
                       (using ExecutionContext) extends Logging:
   require(parallelism > 0, s"parallelism must be positive: $parallelism")
 
@@ -185,6 +188,10 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
             case e =>
               temp.abandon()
               Failure(e)
+          .map: moved =>
+            if moved then
+              try onLocal(entry.fileId)
+              catch case NonFatal(e) => logger.warn(s"Reporting $name local after its download failed: $e")
         case Failure(e) =>
           temp.abandon()
           Failure(e)

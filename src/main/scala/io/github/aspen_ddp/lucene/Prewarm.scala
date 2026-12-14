@@ -1,6 +1,6 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, CheckpointView}
+import io.github.aspen_ddp.lucene.impl.{AspenIndexInput, CheckpointView, SwitchingIndexInput}
 import org.apache.lucene.index.{DirectoryReader, FilterLeafReader, IndexFileNames, SegmentCommitInfo, SegmentReader}
 import org.apache.lucene.store.{AlreadyClosedException, Directory, FilterDirectory, IOContext}
 import org.apache.lucene.util.StringHelper
@@ -176,7 +176,10 @@ object Prewarm extends Logging:
       try
         beforeOpen(c.name)
         val in = c.source.openInput(c.name, IOContext.DEFAULT)
-        val remote = c.mirrored && in.isInstanceOf[AspenIndexInput]
+        val remote = c.mirrored && (in match
+          case _: AspenIndexInput => true
+          case s: SwitchingIndexInput => !s.readsLocally
+          case _ => false)
         if stopped || remote then
           closeQuietly(in)
           if remote then synchronized(skipped += 1)

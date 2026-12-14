@@ -126,7 +126,7 @@ class LocalStoreSuite extends AnyFunSuite with Matchers:
     t.write(Array[Byte](1, 2, 3, 4), 0, 4)
     s.isLocal(f) shouldBe false
     s.length(f) shouldBe None
-    t.commit()
+    t.commit() shouldBe true
     s.isLocal(f) shouldBe true
     s.length(f) shouldBe Some(4L)
     s.localIds() shouldBe Set(f)
@@ -142,7 +142,7 @@ class LocalStoreSuite extends AnyFunSuite with Matchers:
     // committing over an existing id keeps the existing file and removes the temp
     val v = s.openTemp(f)
     v.write(Array[Byte](7), 0, 1)
-    v.commit()
+    v.commit() shouldBe false
     s.length(f) shouldBe Some(4L)
     os.list(s.dir).count(_.last.endsWith(".tmp")) shouldBe 0
 
@@ -222,4 +222,15 @@ class LocalStoreSuite extends AnyFunSuite with Matchers:
     an[IOException] should be thrownBy t.write(Array[Byte](1), 0, 1)
     t.abandon()
     s.close()
+  }
+
+  test("a commit after close abandons the temp and reports that it did not commit") {
+    val s = LocalStore.open(os.temp.dir(), UUID.randomUUID())
+    val f = UUID.randomUUID()
+    val t = s.openTemp(f)
+    t.write(Array[Byte](1, 2), 0, 2)
+    s.close()
+    t.commit() shouldBe false
+    s.isLocal(f) shouldBe false
+    os.list(s.dir).count(_.last.endsWith(".tmp")) shouldBe 0
   }

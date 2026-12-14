@@ -123,7 +123,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
       case None => AspenIndexInput.open(name, index, table, leases, options, context)
       case Some(m) => m.openInput(name, context, locked) match
         case Right(local) => local
-        case Left(entry) => AspenIndexInput.openEntry(name, entry, index, table, leases, options, context)
+        case Left(entry) =>
+          m.remoteInput(name, entry, context, AspenIndexInput.openEntry(name, entry, index, table, leases, options,
+            context))
 
   @volatile private var token = 0L
 
@@ -277,12 +279,15 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     await(table.list(), "listing files", 2).flatMap((n, _) => LocalMirror.segmentsGeneration(n)).maxOption.getOrElse(-1L)
 
   /** An input for the file `entry` names, by the entry rather than the name: it reads a file deleted since the entry
-    * was read, until it is reclaimed. Local if the mirror has the file, else remote
+    * was read, until it is reclaimed. Local if the mirror has the file, else remote, switching to the local copy once
+    * the mirror downloads it
     */
   private[lucene] def openEntry(name: String, entry: FileEntry, context: IOContext): IndexInput =
     ensureOpen()
-    mirror.flatMap(_.openLocalEntry(name, entry, context))
-      .getOrElse(AspenIndexInput.openEntry(name, entry, index, table, leases, options, context))
+    def remote = AspenIndexInput.openEntry(name, entry, index, table, leases, options, context)
+    mirror match
+      case None => remote
+      case Some(m) => m.openLocalEntry(name, entry, context).getOrElse(m.remoteInput(name, entry, context, remote))
 
   /** The generation of the commit the mirror shows; `None` before any, and in remote mode */
   private[lucene] def shownCommitGeneration: Option[Long] = mirror.flatMap(_.shown).map(_.generation)

@@ -156,13 +156,14 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
       case e: IOException => throw e
       case NonFatal(e) => throw new IOException(s"Writing $path failed: $e", e)
 
-  /** Makes the file visible under its id, durably. If the id already exists, or the store has closed, the temp is
-    * deleted instead.
+  /** Makes the file visible under its id, durably; true if it did. If the id already exists, or the store has closed,
+    * the temp is deleted instead and it returns false
     */
-  def commit(): Unit =
+  def commit(): Boolean =
     try
       if store.isClosed then
         abandon()
+        false
       else
         commitOpen()
     catch
@@ -173,7 +174,7 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
         abandon()
         throw new IOException(s"Committing $path failed: $e", e)
 
-  private def commitOpen(): Unit =
+  private def commitOpen(): Boolean =
     ch.force(true)
     ch.close()
     val target = store.dir / id.toString
@@ -182,11 +183,13 @@ final class LocalTemp private[impl] (store: LocalStore, id: UUID, path: os.Path,
       if store.isClosed || Files.exists(target.toNIO) then
         Files.deleteIfExists(path.toNIO)
         release()
+        false
       else
         Files.move(path.toNIO, target.toNIO, StandardCopyOption.ATOMIC_MOVE)
         // The bytes are now a complete file's, which the total keeps
         settled.set(true)
         store.syncDir()
+        true
 
   def abandon(): Unit =
     try ch.close()
