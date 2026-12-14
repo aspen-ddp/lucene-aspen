@@ -846,12 +846,28 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             try count(reader, "a") should be (5)
             finally reader.close()
 
+  /** A file system of this test's own, with the usable space it is given: no other test's reservations or writes
+    * touch it
+    */
+  private final class FakeFileStore(usable: Long) extends java.nio.file.FileStore:
+    override def name(): String = "fake"
+    override def `type`(): String = "fake"
+    override def isReadOnly(): Boolean = false
+    override def getTotalSpace(): Long = usable
+    override def getUsableSpace(): Long = usable
+    override def getUnallocatedSpace(): Long = usable
+    override def supportsFileAttributeView(t: Class[? <: java.nio.file.attribute.FileAttributeView]): Boolean = false
+    override def supportsFileAttributeView(name: String): Boolean = false
+    override def getFileStoreAttributeView[V <: java.nio.file.attribute.FileStoreAttributeView](t: Class[V]): V =
+      null.asInstanceOf[V]
+    override def getAttribute(attribute: String): AnyRef = throw new UnsupportedOperationException(attribute)
+
   atest("concurrent downloads reserve their remaining bytes"):
     newIndex().flatMap: index =>
       blockingly:
         val root = os.temp.dir()
-        val len = 4 << 20
-        val r = AspenDirectory.open(index, opts.copy(writeBufferSize = 1 << 20))(using global)
+        val len = 64 * 1024
+        val r = remote(index)
         withDirs(r):
           val random = new java.util.Random(42)
           for name <- Seq("x1", "x2") do
@@ -860,28 +876,48 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             val out = r.createOutput(name, IOContext.DEFAULT)
             out.writeBytes(data, 0, len)
             out.close()
-          val floor = new AtomicLong(0L)
+          val usable = 10L * len
+          // Room for one file's reservation, not two
+          val floor = new AtomicLong(usable - len * 3L / 2)
           val d = floored(index, root, floor)
           withDirs(d):
             val m = mirrorOf(d)
+            val fs = new FakeFileStore(usable)
+            m.store.fileStoreForTests = Some(() => fs)
             val entries = d.lookupEntries(Seq("x1", "x2"))
             val gate = new Gate
             m.beforeFile = gate.hook
             try
-              floor.set(usableSpace(root) - len * 3L / 2)
               val downloads = Seq("x1", "x2").map(n => n -> m.downloader.ensureLocal(Seq(n -> entries(n))))
               // The download that reserved first waits at the gate, holding its reservation; the other is held back
               val held = eventually:
                 val h = downloads.filter(_._2.value.exists(_.failed.toOption.exists(_.isInstanceOf[impl.FloorHeld])))
                 h should have size (1)
                 h.head._1
+              impl.DiskReservations.reserved(fs) should be (len.toLong)
               gate.open()
               val other = downloads.find(_._1 != held).get
               Blocking.await(other._2, 30.seconds, "the download that reserved")
               m.store.isLocal(entries(other._1).fileId) should be (true)
               m.store.isLocal(entries(held).fileId) should be (false)
-              impl.DiskReservations.reserved(java.nio.file.Files.getFileStore(root.toNIO)) should be (0L)
+              impl.DiskReservations.reserved(fs) should be (0L)
             finally gate.open()
+
+  atest("without a floor a mirror does not look up its file system"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val writer = mirrored(index, os.temp.dir())
+        val reader = mirrored(index, os.temp.dir())
+        withDirs(writer, reader):
+          Seq(writer, reader).foreach: d =>
+            mirrorOf(d).store.fileStoreForTests = Some(() => throw new IOException("file system lookup (injected)"))
+          val out = writer.createOutput("x", IOContext.DEFAULT)
+          out.writeBytes(Array[Byte](1, 2, 3), 0, 3)
+          out.close()
+          val entry = reader.lookupEntries(Seq("x"))("x")
+          mirrorOf(writer).store.isLocal(entry.fileId) should be (true)
+          reader.ensureLocal(Seq("x" -> entry))
+          mirrorOf(reader).store.isLocal(entry.fileId) should be (true)
 
   atest("a disk failure mid-download leaves the file remote and the directory working"):
     newIndex().flatMap: index =>

@@ -502,21 +502,22 @@ free-space floor, is implemented (see *The free-space floor* below).
 - **The free-space floor (implemented: `DiskReservations`).** `MirrorOptions.minFreeBytes` is a function, read at each
   download (so it can follow a setting that changes), giving the bytes the mirror's file system must keep usable. Before
   its temporary file is opened, a download reserves its remaining length (the entry's length: a download starts from
-  scratch) on that file system, provided its usable space (`FileStore.getUsableSpace`), less the bytes reserved by
-  the downloads in flight and that length, stays at or above the floor; otherwise it fails `FloorHeld`, an
-  `IOException`, and is not counted as started. The reservations are JVM-wide, keyed by `FileStore`, and shared by
-  every mirror directory in the JVM, so concurrent downloads do not each pass the check and overshoot together: the
-  check and the reservation are one step. A download releases its reservation as it writes and drops the rest when it
-  ends, whatever the outcome. A floor of zero or less (the default, `MirrorOptions.NoFloor`) checks nothing and reads
-  no usable space, but its downloads still reserve, for other mirrors' checks. A write-through checks the floor when
-  its output is created, with no reservation (a refresh's new files are small), and below it keeps no local copy
-  (logged at debug; the output stays remote-only). A target held back by the floor goes through the failure back-off
-  of *Refresh* below, so it resumes once space is free; meanwhile its commit stays hidden and its files are read
-  remotely. The first hold after a target succeeded is logged at info, naming the floor and the usable space, and
-  later ones at debug, not at warn as other failures are, so a long hold does not log at every retry.
-  `LocalMirror.heldByFloor` is true while the latest target ended held by the floor (a cancelled target leaves it as
-  it was). Best effort, not a guarantee: other writers to the file system, and write-throughs, are not reserved for.
-  `open`, which waits for the newest commit, fails if the floor holds a download back, as on any other failure.
+  scratch) on that file system, provided its usable space (`FileStore.getUsableSpace`), less the bytes reserved by the
+  downloads in flight and that length, stays at or above the floor; otherwise it fails `FloorHeld`, an `IOException`,
+  and is not counted as started. The reservations are JVM-wide, keyed by `FileStore`, and shared by every mirror
+  directory in the JVM, so concurrent downloads do not each pass the check and overshoot together: the check and the
+  reservation are one step. A download releases its reservation as it writes and drops the rest when it ends, whatever
+  the outcome. A floor of zero or less (the default, `MirrorOptions.NoFloor`) checks and reserves nothing and does not
+  look the file system up, so a mirror without a floor behaves as before; its downloads are not counted by other
+  mirrors' checks. A write-through checks the floor when its output is created, with no reservation (a refresh's new
+  files are small), and below it keeps no local copy (logged at debug; the output stays remote-only). A target held back
+  by the floor goes through the failure back-off of *Refresh* below, so it resumes once space is free; meanwhile its
+  commit stays hidden and its files are read remotely. The first hold after a target succeeded is logged at info, naming
+  the floor and the usable space, and later ones at debug, not at warn as other failures are, so a long hold does not
+  log at every retry. `LocalMirror.heldByFloor` is true while the latest target ended held by the floor (a cancelled
+  target leaves it as it was). Best effort, not a guarantee: other writers to the file system, write-throughs and the
+  downloads of mirrors without a floor are not reserved for. `open`, which waits for the newest commit, fails if the
+  floor holds a download back, as on any other failure.
 - **The shown commit.** A mirror directory shows one commit: a `segments_N` and the file id of every name it uses
   (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists at most one
   `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;

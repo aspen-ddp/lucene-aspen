@@ -51,7 +51,9 @@ final class AspenIndexOutput(name: String, entry: FileEntry, table: FileTable, i
   private var temp: Option[LocalTemp] =
     local.flatMap: store =>
       try
-        DiskReservations.check(store.fileStore, 0L, minFreeBytes())
+        val floor = minFreeBytes()
+        // Without a floor the file system is not looked up
+        if floor > 0 then DiskReservations.check(store.fileStore, 0L, floor)
         Some(store.openTemp(entry.fileId))
       catch
         case f: FloorHeld =>

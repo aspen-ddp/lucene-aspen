@@ -125,14 +125,19 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     else if entry.state != FileState.Complete then
       Future.failed(new IOException(s"File $name is not complete: ${entry.state}"))
     else
-      // Before the temp is opened. The remaining length is the whole file: a download always starts from scratch
-      Try(DiskReservations.reserveAbove(store.fileStore, entry.length, minFreeBytes())) match
+      // Before the temp is opened. The remaining length is the whole file: a download always starts from scratch.
+      // Without a floor nothing is checked or reserved, and the file system is not looked up
+      Try:
+        val floor = minFreeBytes()
+        Option.when(floor > 0)(DiskReservations.reserveAbove(store.fileStore, entry.length, floor))
+      match
         case Failure(e) => Future.failed(e)
         case Success(reservation) =>
           // Delegated: a synchronous throw still drops the reservation
-          Future.delegate(registerAndRead(name, entry, reservation)).andThen(_ => reservation.close())
+          Future.delegate(registerAndRead(name, entry, reservation)).andThen(_ => reservation.foreach(_.close()))
 
-  private def registerAndRead(name: String, entry: FileEntry, reservation: DiskReservations.Reservation): Future[Unit] =
+  private def registerAndRead(name: String, entry: FileEntry,
+                              reservation: Option[DiskReservations.Reservation]): Future[Unit] =
     started.incrementAndGet()
     beforeFile(entry.fileId)
     leases.register(entry).transform:
@@ -153,7 +158,7 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
     case i: InvalidObject if i.provesDeletion => new NoSuchFileException(name, null, "the file was deleted")
     case other => other
 
-  private def readAll(name: String, entry: FileEntry, reservation: DiskReservations.Reservation): Future[Unit] =
+  private def readAll(name: String, entry: FileEntry, reservation: Option[DiskReservations.Reservation]): Future[Unit] =
     table.chunkPointers(entry, reader).transform(identity, gone(name)).flatMap: pointers =>
       val temp = blocking(store.openTemp(entry.fileId))
       val state = new DownloadState(entry.length)
@@ -168,7 +173,7 @@ final class Downloader(index: AspenIndex, table: FileTable, leases: LeaseManager
                 s"expected $len")
             blocking:
               temp.write(data, 0, data.length)
-            reservation.release(data.length)
+            reservation.foreach(_.release(data.length))
             state.add(c.toLong * entry.chunkSize, data)
             next(c + 1)
       next(0).transform:
