@@ -3,7 +3,7 @@ package io.github.aspen_ddp.lucene.impl
 import io.github.aspen_ddp.aspen.client.{Transaction, TransactionAborted}
 import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.common.objects.Value
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LuceneAspenSuite, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LockHeldElsewhere, LockSuperseded, LuceneAspenSuite, WriterFenced}
 import org.apache.lucene.store.LockObtainFailedException
 
 import scala.concurrent.Future
@@ -204,3 +204,159 @@ class FenceSuite extends LuceneAspenSuite:
       e shouldBe a [LockObtainFailedException]
       locks should be (None)
 
+  /** The outcome of `f` and how long it took to complete */
+  private def timed[T](f: => Future[T]): Future[(scala.util.Try[T], Long)] =
+    val t0 = System.nanoTime()
+    f.transform(r => scala.util.Success((r, System.nanoTime() - t0)))
+
+  private def beforeExpiry(nanos: Long): Boolean = nanos < opts.leaseExpiry.toNanos
+
+  atest("a higher token takes a lock held under a live lease at once"):
+    def guarded(index: AspenIndex, h: FenceHolder, name: String): Future[Unit] =
+      client.transact: tx =>
+        given Transaction = tx
+        h.guard(tx)
+        index.files.prepareUpdates(List(TKVLInsert(io.github.aspen_ddp.aspen.common.objects.Key(name),
+          Value(Array[Byte](1)), requireDoesNotExist = true)), Nil)
+    for
+      index <- newIndex()
+      a <- started(index)
+      b <- started(index)
+      stale <- Fence.obtain(index, "write.lock", a, opts, token = 1)
+      (r, nanos) <- timed(Fence.obtain(index, "write.lock", b, opts, token = 2))
+      st <- fence(index, "write.lock")
+      e <- guarded(index, stale, "x").failed
+      _ <- guarded(index, r.get, "y")
+      _ <- a.stop()
+      _ <- b.stop()
+    yield
+      beforeExpiry(nanos) should be (true)
+      st should be (FenceState(2, b.instanceId, released = false, 2))
+      e.isInstanceOf[TransactionAborted] should be (true)
+
+  private def refusedAtOnce(index: AspenIndex, b: LeaseManager, expected: FenceState): Future[org.scalatest.Assertion] =
+    for
+      (r, nanos) <- timed(Fence.obtain(index, "write.lock", b, opts, token = 1))
+      st <- fence(index, "write.lock")
+    yield
+      r.failed.get shouldBe a [LockSuperseded]
+      r.failed.get shouldBe a [LockObtainFailedException]
+      beforeExpiry(nanos) should be (true)
+      st should be (expected)
+
+  atest("a lower token is refused at once with LockSuperseded: lock held under a live lease"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      b <- started(index)
+      _ <- Fence.obtain(index, "write.lock", a, opts, token = 2)
+      r <- refusedAtOnce(index, b, FenceState(1, a.instanceId, released = false, 2))
+      _ <- a.stop()
+      _ <- b.stop()
+    yield r
+
+  atest("a lower token is refused at once with LockSuperseded: lock released"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      b <- started(index)
+      h <- Fence.obtain(index, "write.lock", a, opts, token = 2)
+      _ <- blockingly(new AspenLock(h, index, a, opts).close())
+      r <- refusedAtOnce(index, b, FenceState(1, a.instanceId, released = true, 2))
+      _ <- a.stop()
+      _ <- b.stop()
+    yield r
+
+  atest("a lower token is refused at once with LockSuperseded: owner's lease expired"):
+    for
+      index <- newIndex()
+      a <- stalled(index)
+      b <- started(index)
+      _ <- Fence.obtain(index, "write.lock", a, opts, token = 2)
+      _ <- untilExpired(index, a)
+      r <- refusedAtOnce(index, b, FenceState(1, a.instanceId, released = false, 2))
+      _ <- a.stop()
+      _ <- b.stop()
+    yield r
+
+  atest("a lower token is refused even for the owner's reclaimOwn"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      _ <- Fence.obtain(index, "write.lock", a, opts, token = 2)
+      e <- Fence.obtain(index, "write.lock", a, opts, reclaimOwn = true, token = 1).failed
+      st <- fence(index, "write.lock")
+      _ <- a.stop()
+    yield
+      e.isInstanceOf[LockSuperseded] should be (true)
+      st should be (FenceState(1, a.instanceId, released = false, 2))
+
+  atest("an equal token follows the lease rules"):
+    for
+      index <- newIndex()
+      a <- stalled(index)
+      b <- started(index)
+      _ <- Fence.obtain(index, "write.lock", a, opts, token = 3)
+      held <- Fence.obtain(index, "write.lock", b, opts, token = 3).failed
+      _ <- untilExpired(index, a)
+      _ <- Fence.obtain(index, "write.lock", b, opts, token = 3)
+      st <- fence(index, "write.lock")
+      _ <- a.stop()
+      _ <- b.stop()
+    yield
+      held.isInstanceOf[LockHeldElsewhere] should be (true)
+      st should be (FenceState(2, b.instanceId, released = false, 3))
+
+  atest("release keeps the token"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      h <- Fence.obtain(index, "write.lock", a, opts, token = 5)
+      _ <- Fence.releaseIfAt(client, h.pointer, Set(h.revision), opts)
+      viaRelease <- fence(index, "write.lock")
+      h2 <- Fence.obtain(index, "write.lock", a, opts, token = 5)
+      _ <- blockingly(new AspenLock(h2, index, a, opts).close())
+      viaClose <- fence(index, "write.lock")
+      _ <- a.stop()
+    yield
+      viaRelease should be (FenceState(1, a.instanceId, released = true, 5))
+      viaClose should be (FenceState(2, a.instanceId, released = true, 5))
+
+  atest("racing takeovers with different tokens leave the higher one holding"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      b <- started(index)
+      c <- started(index)
+      _ <- Fence.obtain(index, "write.lock", a, opts, token = 1)
+      fb = Fence.obtain(index, "write.lock", b, opts, token = 2)
+      fc = Fence.obtain(index, "write.lock", c, opts, token = 3)
+      rb <- fb.transform(scala.util.Success(_))
+      rc <- fc.transform(scala.util.Success(_))
+      st <- fence(index, "write.lock")
+      _ <- a.stop()
+      _ <- b.stop()
+      _ <- c.stop()
+    yield
+      rc.isSuccess should be (true)
+      rb.isSuccess || rb.failed.get.isInstanceOf[LockSuperseded] should be (true)
+      st.token should be (3)
+      st.owner should be (c.instanceId)
+
+  atest("a release racing a higher-token takeover never drops the token"):
+    for
+      index <- newIndex()
+      a <- started(index)
+      b <- started(index)
+      h <- Fence.obtain(index, "write.lock", a, opts, token = 1)
+      release = blockingly(new AspenLock(h, index, a, opts).close())
+      take = Fence.obtain(index, "write.lock", b, opts, token = 2)
+      _ <- release
+      _ <- take
+      st <- fence(index, "write.lock")
+      _ <- a.stop()
+      _ <- b.stop()
+    yield
+      st.owner should be (b.instanceId)
+      st.token should be (2)
+      st.released should be (false)

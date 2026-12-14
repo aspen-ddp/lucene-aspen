@@ -27,3 +27,6 @@ class DiskCacheInUse(val path: String)
   * directory holds itself
   */
 private[lucene] final class LockHeldElsewhere(msg: String) extends LockObtainFailedException(msg)
+
+/** A lock whose fence a higher token has taken: never obtainable with this token */
+class LockSuperseded(msg: String) extends LockObtainFailedException(msg)

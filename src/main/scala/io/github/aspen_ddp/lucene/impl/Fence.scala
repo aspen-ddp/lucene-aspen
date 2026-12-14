@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.client.{AspenClient, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LockHeldElsewhere, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LockHeldElsewhere, LockSuperseded, WriterFenced}
 import org.apache.lucene.store.{AlreadyClosedException, Lock, LockObtainFailedException}
 
 import scribe.Logging
@@ -24,17 +24,21 @@ final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevisio
   * committing" in docs/Design.md
   */
 object Fence extends Logging:
-  /** Takes the lock `lockName` of `index`, creating its fence and locks-tree entry on first use. Allowed when the fence
-    * is `released`, the owner's lease is absent or expired (by its own stored expiry), or `reclaimOwn` is set and the
-    * owner is this instance; otherwise fails `LockObtainFailedException`. The caller sets `reclaimOwn` only when it
-    * holds no live lock of that name, so a fence this instance left unreleased (a failed release) is not wedged until
-    * the process stops. Every takeover bumps the epoch, so a stale holder of the old revision is fenced. Every read
+  /** Takes the lock `lockName` of `index`, creating its fence and locks-tree entry on first use. The fence's stored
+    * token orders takeovers three ways. A fence whose token is above `token` is never taken: the call fails
+    * `LockSuperseded`, whether the fence is released or not, whatever its owner's lease, and with `reclaimOwn`. A fence
+    * whose token is below `token` is taken at once, with no lease read. A fence at an equal token is allowed when it is
+    * `released`, the owner's lease is absent or expired (by its own stored expiry), or `reclaimOwn` is set and the
+    * owner is this instance; otherwise fails `LockObtainFailedException`. Token 0, the default, orders nothing: every
+    * takeover is then an equal-token one. The takeover stores `token`, and releasing keeps it. The caller sets
+    * `reclaimOwn` only when it holds no live lock of that name, so a fence this instance left unreleased (a failed
+    * release) is not wedged until the process stops. Every takeover bumps the epoch, so a stale holder of the old revision is fenced. Every read
     * is settled and the whole call is bounded by `options.ioTimeout`. An instance whose lease is lost (`isLost`: the
     * reclaimer may have removed it) fails `LockObtainFailedException` at once: a fence it owned would be free for anyone
     * to take
     */
   def obtain(index: AspenIndex, lockName: String, leases: LeaseManager, options: DirectoryOptions,
-             reclaimOwn: Boolean = false)(using ExecutionContext): Future[FenceHolder] =
+             reclaimOwn: Boolean = false, token: Long = 0)(using ExecutionContext): Future[FenceHolder] =
     val client = index.client
     val deadline = options.ioTimeout.fromNow
     val settled = client.settledReaderBy(deadline)
@@ -69,14 +73,17 @@ object Fence extends Logging:
           val current = FenceState.fromArray(state.data.getByteArray)
           if sent.contains(state.revision) then
             Future.successful(FenceHolder(ptr, state.revision, current.epoch))
+          else if current.token > token then
+            Future.failed(StopRetrying(new LockSuperseded(
+              s"Lock $lockName of index ${index.name} was taken with token ${current.token}, above $token")))
           else
-            canTake(current).flatMap: allowed =>
+            (if token > current.token then Future.successful(true) else canTake(current)).flatMap: allowed =>
               if !allowed then
                 Future.failed(StopRetrying(new LockHeldElsewhere(
                   s"Lock $lockName of index ${index.name} is held by ${current.owner} (epoch ${current.epoch})")))
               else
                 client.transact: tx =>
-                  val next = FenceState(current.epoch + 1, leases.instanceId, released = false)
+                  val next = FenceState(current.epoch + 1, leases.instanceId, released = false, token)
                   tx.overwrite(ptr, state.revision, DataBuffer(next.toArray))
                   sent.add(tx.revision)
                   Future.successful(FenceHolder(ptr, tx.revision, next.epoch))

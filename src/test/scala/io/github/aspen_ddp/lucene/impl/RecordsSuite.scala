@@ -40,6 +40,7 @@ class RecordsSuite extends AnyFunSuite with Matchers:
     val f = FenceState(42, UUID.randomUUID(), false)
     FenceState.fromArray(f.toArray) shouldBe f
     FenceState.fromArray(FenceState.Initial.toArray) shouldBe FenceState.Initial
+    FenceState.fromArray(FenceState(4, f.owner, false, 7).toArray).token shouldBe 7
     val l = LeaseState(UUID.randomUUID(), "host-1", HLCTimestamp(123456789L), 77L, scala.concurrent.duration.Duration(30, "s"))
     LeaseState.fromArray(l.toArray) shouldBe l
     // A lease without its holder's expiry cannot be judged
@@ -108,6 +109,11 @@ class RecordsSuite extends AnyFunSuite with Matchers:
   test("a record with a different format_version is rejected"):
     val bad = codec.FenceState(2, 1, ByteString.copyFrom(new Array[Byte](16)), false).toByteArray
     an [IOException] should be thrownBy FenceState.fromArray(bad)
+
+  test("a FenceState written without a token reads token 0"):
+    val u = UUID.randomUUID()
+    val old = codec.FenceState(FormatVersion, 4, uuidBytes(u), false).toByteArray
+    FenceState.fromArray(old) shouldBe FenceState(4, u, false, 0)
 
   test("an unknown enum value is rejected"):
     val bad = FileEntry(UUID.randomUUID(), FileState.Complete, 1, 1, 1, kvp).toMessage

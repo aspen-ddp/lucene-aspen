@@ -107,8 +107,11 @@ object PendingEntry:
     checkVersion(m.formatVersion, "PendingEntry")
     PendingEntry(FileEntry.fromMessage(m.getEntry), ReclaimPhase.fromProto(m.phase))
 
-case class FenceState(epoch: Long, owner: UUID, released: Boolean):
-  def toArray: Array[Byte] = codec.FenceState(FormatVersion, epoch, uuidBytes(owner), released).toByteArray
+/** A writer lock's fence. `token` is the fencing token of the last takeover: a takeover with a lower token is refused,
+  * one with a higher token needs no lease to expire. 0 when never set
+  */
+case class FenceState(epoch: Long, owner: UUID, released: Boolean, token: Long = 0):
+  def toArray: Array[Byte] = codec.FenceState(FormatVersion, epoch, uuidBytes(owner), released, token).toByteArray
 
 object FenceState:
   val Initial: FenceState = FenceState(0, new UUID(0, 0), true)
@@ -116,7 +119,7 @@ object FenceState:
   def fromArray(arr: Array[Byte]): FenceState =
     val m = codec.FenceState.parseFrom(arr)
     checkVersion(m.formatVersion, "FenceState")
-    FenceState(m.epoch, uuidFrom(m.owner), m.released)
+    FenceState(m.epoch, uuidFrom(m.owner), m.released, m.token)
 
 /** One instance's lease. `leaseExpiry` is the holder's own: every judge of the lease uses it, never its own options */
 case class LeaseState(instanceId: UUID, holder: String, renewedAt: HLCTimestamp, openFloor: Long,

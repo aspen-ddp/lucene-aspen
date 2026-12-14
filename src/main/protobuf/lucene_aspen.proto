@@ -53,6 +53,7 @@ message FenceState {
   uint64 epoch = 2;
   bytes owner = 3;                // 16 bytes, big-endian UUID
   bool released = 4;
+  uint64 token = 5;               // fencing token: orders takeovers, 0 if never set
 }
 
 message LeaseState {
