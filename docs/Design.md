@@ -148,13 +148,15 @@ anew may give them again.
   An equal token follows the lease rules above. A takeover stores the caller's token, and a release keeps the stored
   one, so a released lock still refuses a lower token. Racing takeovers at different tokens leave the highest holding.
   Token 0 everywhere, the default, makes every takeover an equal-token one: exactly the behaviour without tokens. A
-  fence written before tokens existed reads as token 0.
+  fence written before tokens existed reads as token 0. Instances running a version without tokens rewrite a fence's
+  token to 0 when they take or release it, so the ordering holds only once every instance that takes the lock runs a
+  version that knows tokens.
 - `DirectoryOptions.lockWait` (default zero: fail at once) makes `obtainLock` wait for a lock another instance holds
-  under a live lease, which a crashed holder's lease releases on expiring. `Fence.obtain` fails such a lock with
-  `LockHeldElsewhere`, a `LockObtainFailedException`; `obtainLock` retries only that, sleeping on the calling thread
-  (100 ms, doubling, up to 1 s) until `lockWait` has passed since the call began, then throws the last failure. Not
-  retried: a lock this directory holds, `LockSuperseded`, an instance whose own lease is lost, `AlreadyClosedException`
-  and other `IOException`s. The lock name stays reserved in the directory across retries.
+  at the same token under a live lease, which a crashed holder's lease releases on expiring. `Fence.obtain` fails such
+  a lock with `LockHeldElsewhere`, a `LockObtainFailedException`; `obtainLock` retries only that, sleeping on the
+  calling thread (100 ms, doubling, up to 1 s) until `lockWait` has passed since the call began, then throws the last
+  failure. Not retried: a lock this directory holds, `LockSuperseded`, an instance whose own lease is lost,
+  `AlreadyClosedException` and other `IOException`s. The lock name stays reserved in the directory across retries.
 - `AspenDirectory` tracks the lock names it holds. Obtaining one it holds fails `LockObtainFailedException` at once.
   For a name it does not hold, a fence still owned by this instance (a release that failed, or a failed takeover whose
   release failed) may be taken over too: no live lock of the directory holds it, and the takeover bumps the epoch, so
