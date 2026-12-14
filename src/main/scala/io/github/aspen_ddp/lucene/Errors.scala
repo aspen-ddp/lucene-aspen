@@ -1,6 +1,7 @@
 package io.github.aspen_ddp.lucene
 
 import java.io.IOException
+import org.apache.lucene.store.LockObtainFailedException
 
 class IndexNameInUse(val name: String) extends IOException(s"Index name already in use: $name")
 
@@ -21,3 +22,8 @@ class MirrorInUse(val path: String)
 
 class DiskCacheInUse(val path: String)
   extends IOException(s"Disk cache directory $path is in use by another BlockCache")
+
+/** A lock that another instance holds under a live lease: it may be free once that lease expires, unlike a lock this
+  * directory holds itself
+  */
+private[lucene] final class LockHeldElsewhere(msg: String) extends LockObtainFailedException(msg)

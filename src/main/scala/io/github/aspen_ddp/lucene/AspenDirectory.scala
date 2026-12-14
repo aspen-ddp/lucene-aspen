@@ -10,6 +10,7 @@ import java.nio.file.{FileAlreadyExistsException, NoSuchFileException}
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import java.util.{Collections, Set as JSet, UUID}
+import scala.concurrent.duration.*
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.control.NonFatal
 
@@ -123,6 +124,22 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         case Right(local) => local
         case Left(entry) => AspenIndexInput.openEntry(name, entry, index, table, leases, options, context)
 
+  /** Takes the fence of `name`. A lock held by another instance under a live lease is retried with a backoff (100 ms,
+    * doubling, up to 1 s) until `options.lockWait` has passed since the call began, then the last failure is thrown.
+    * Sleeps on the calling thread: `obtainLock` is a blocking call
+    */
+  private def obtainFence(name: String): FenceHolder =
+    val deadline = options.lockWait.fromNow
+    var backoff = 100.millis
+    var result: FenceHolder = null
+    while result == null do
+      try result = await(Fence.obtain(index, name, leases, options, reclaimOwn = true), s"obtaining lock $name", 3)
+      catch
+        case e: LockHeldElsewhere if deadline.timeLeft > Duration.Zero =>
+          Thread.sleep(backoff.min(deadline.timeLeft).toMillis.max(1))
+          backoff = (backoff * 2).min(1.second)
+    result
+
   /** Fails `LockObtainFailedException` at once if this directory holds the lock already. Otherwise it may take over a
     * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`)
     */
@@ -131,7 +148,7 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     if !heldNames.add(name) then
       throw new LockObtainFailedException(s"Lock $name of ${index.name} is already held by this directory")
     val holder =
-      try await(Fence.obtain(index, name, leases, options, reclaimOwn = true), s"obtaining lock $name", 3)
+      try obtainFence(name)
       catch
         case e: Throwable =>
           heldNames.remove(name)

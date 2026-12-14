@@ -165,6 +165,73 @@ class AspenDirectorySuite extends LuceneAspenSuite:
           d1.close(); d2.close()
     yield succeed
 
+  private val lockOpts = opts.copy(leaseRenewInterval = 50.millis, leaseExpiry = 500.millis)
+
+  atest("obtainLock with lockWait takes write.lock once a crashed holder's lease expires"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts)(using executionContext)
+        val b = AspenDirectory.open(index, lockOpts.copy(lockWait = 2.seconds))(using executionContext)
+        try
+          a.obtainLock("write.lock")
+          a.stopLeaseRenewal()
+          val start = System.nanoTime()
+          b.obtainLock("write.lock").close()
+          val elapsed = (System.nanoTime() - start).nanos
+          elapsed should be >= 400.millis
+        finally
+          a.close(); b.close()
+    yield succeed
+
+  atest("obtainLock with lockWait fails after lockWait while the holder renews"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts)(using executionContext)
+        val b = AspenDirectory.open(index, lockOpts.copy(lockWait = 300.millis))(using executionContext)
+        try
+          val l = a.obtainLock("write.lock")
+          val start = System.nanoTime()
+          intercept[LockObtainFailedException](b.obtainLock("write.lock"))
+          val elapsed = (System.nanoTime() - start).nanos
+          elapsed should be >= 300.millis
+          elapsed should be < 3.seconds
+          l.close()
+        finally
+          a.close(); b.close()
+    yield succeed
+
+  atest("obtainLock with zero lockWait still fails at once"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts)(using executionContext)
+        val b = AspenDirectory.open(index, lockOpts)(using executionContext)
+        try
+          val l = a.obtainLock("write.lock")
+          val start = System.nanoTime()
+          intercept[LockObtainFailedException](b.obtainLock("write.lock"))
+          ((System.nanoTime() - start).nanos) should be < lockOpts.leaseExpiry
+          l.close()
+        finally
+          a.close(); b.close()
+    yield succeed
+
+  atest("obtainLock with lockWait does not wait on a lock this directory holds"):
+    for
+      index <- newIndex()
+      _ <- blockingly:
+        val a = AspenDirectory.open(index, lockOpts.copy(lockWait = 5.seconds))(using executionContext)
+        try
+          val l = a.obtainLock("write.lock")
+          val start = System.nanoTime()
+          intercept[LockObtainFailedException](a.obtainLock("write.lock"))
+          ((System.nanoTime() - start).nanos) should be < 2.seconds
+          l.close()
+        finally a.close()
+    yield succeed
+
   atest("a second obtainLock(write.lock) on the same instance fails LockObtainFailedException"):
     for
       index <- newIndex()

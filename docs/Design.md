@@ -135,6 +135,12 @@ anew may give them again.
   otherwise it fails `LockObtainFailedException`, as it does at once for an instance whose own lease is lost (a fence it
   owned would be free for anyone to take). The holder keeps the revision its takeover committed at. An unknown outcome
   is recognised by the fence being owned by this instance at the epoch written.
+- `DirectoryOptions.lockWait` (default zero: fail at once) makes `obtainLock` wait for a lock another instance holds
+  under a live lease, which a crashed holder's lease releases on expiring. `Fence.obtain` fails such a lock with
+  `LockHeldElsewhere`, a `LockObtainFailedException`; `obtainLock` retries only that, sleeping on the calling thread
+  (100 ms, doubling, up to 1 s) until `lockWait` has passed since the call began, then throws the last failure. Not
+  retried: a lock this directory holds, an instance whose own lease is lost, `AlreadyClosedException` and other
+  `IOException`s. The lock name stays reserved in the directory across retries.
 - `AspenDirectory` tracks the lock names it holds. Obtaining one it holds fails `LockObtainFailedException` at once.
   For a name it does not hold, a fence still owned by this instance (a release that failed, or a failed takeover whose
   release failed) may be taken over too: no live lock of the directory holds it, and the takeover bumps the epoch, so

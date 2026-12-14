@@ -4,7 +4,7 @@ import io.github.aspen_ddp.aspen.client.tkvl.TKVLInsert
 import io.github.aspen_ddp.aspen.client.{AspenClient, StopRetrying, Transaction}
 import io.github.aspen_ddp.aspen.common.DataBuffer
 import io.github.aspen_ddp.aspen.common.objects.{DataObjectPointer, KeyAlreadyExists, ObjectRevision, Value}
-import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, WriterFenced}
+import io.github.aspen_ddp.lucene.{AspenIndex, DirectoryOptions, LockHeldElsewhere, WriterFenced}
 import org.apache.lucene.store.{AlreadyClosedException, Lock, LockObtainFailedException}
 
 import scribe.Logging
@@ -72,7 +72,7 @@ object Fence extends Logging:
           else
             canTake(current).flatMap: allowed =>
               if !allowed then
-                Future.failed(StopRetrying(new LockObtainFailedException(
+                Future.failed(StopRetrying(new LockHeldElsewhere(
                   s"Lock $lockName of index ${index.name} is held by ${current.owner} (epoch ${current.epoch})")))
               else
                 client.transact: tx =>

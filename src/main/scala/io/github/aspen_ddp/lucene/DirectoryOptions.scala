@@ -39,7 +39,8 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
                                   ioTimeout: FiniteDuration = 60.seconds,
                                   holder: String = DirectoryOptions.localHostName,
                                   mirror: Option[MirrorOptions] = None,
-                                  prewarm: PrewarmOptions = PrewarmOptions()):
+                                  prewarm: PrewarmOptions = PrewarmOptions(),
+                                  lockWait: FiniteDuration = Duration.Zero):
   // Leases store their expiry in whole milliseconds, and the renewal is scheduled in them
   require(leaseRenewInterval >= 1.milli, s"leaseRenewInterval ($leaseRenewInterval) must be at least 1 millisecond")
   require(leaseRenewInterval < leaseExpiry,
@@ -51,6 +52,7 @@ final case class DirectoryOptions(leaseRenewInterval: FiniteDuration = 5.seconds
   require(reclaimBatch > 0, s"reclaimBatch ($reclaimBatch) must be positive")
   require(writeBufferSize > 0, s"writeBufferSize ($writeBufferSize) must be positive")
   require(blockSize > 0, s"blockSize ($blockSize) must be positive")
+  require(lockWait >= Duration.Zero, s"lockWait ($lockWait) must not be negative")
   require(readAheadBlocks >= 0, s"readAheadBlocks ($readAheadBlocks) must not be negative")
 
 object DirectoryOptions:
