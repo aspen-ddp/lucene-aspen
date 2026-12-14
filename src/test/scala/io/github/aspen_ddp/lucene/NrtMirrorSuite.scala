@@ -58,7 +58,8 @@ class NrtMirrorSuite extends LuceneAspenSuite:
     def open(): Unit = latch.countDown()
 
   /** Runs `body` with a remote writer directory, its writer and publisher, and a mirror reader directory */
-  private def withWriter[T](index: AspenIndex, parallelism: Int = 4)(
+  private def withWriter[T](index: AspenIndex, parallelism: Int = 4, showBeforeLocal: Boolean = false,
+                            minFreeBytes: () => Long = MirrorOptions.NoFloor)(
       body: (AspenDirectory, IndexWriter, AspenNrtPublisher, AspenDirectory) => T): T =
     val dir = AspenDirectory.open(index, opts)(using global)
     try
@@ -67,7 +68,8 @@ class NrtMirrorSuite extends LuceneAspenSuite:
         val publisher = new AspenNrtPublisher(writer, dir)
         try
           val root = os.temp.dir()
-          val rd = AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(root, parallelism))))(using global)
+          val mirror = MirrorOptions(root, parallelism, showBeforeLocal = showBeforeLocal, minFreeBytes = minFreeBytes)
+          val rd = AspenDirectory.open(index, opts.copy(mirror = Some(mirror)))(using global)
           try body(dir, writer, publisher, rd)
           finally rd.close()
         finally publisher.close()
@@ -351,3 +353,114 @@ class NrtMirrorSuite extends LuceneAspenSuite:
               manager.release(r)
               publisher.release(current)
     yield res should be ((Map("a" -> "1", "k" -> "v1"), Map("a" -> "1", "k" -> "v2"), true, 9))
+
+  atest("with showBeforeLocal, an NRT replica shows a checkpoint before its files are local"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index, showBeforeLocal = true): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            val gate = new Gate
+            try
+              rd.localMirror.get.beforeFile = gate.hook
+              add(writer, "u", 5)
+              publisher.publish()
+              manager.maybeRefresh()
+              val record = rd.readCheckpoint().get
+              val ids = record.files.map(_._2.fileId)
+              val shownBeforeLocal = (numDocs(manager), ids.forall(isLocal(rd, _)))
+              // Held for the download and the reader: a sweep keeps what has arrived
+              val heldWhileDownloading = manager.heldLocal
+              gate.open()
+              val waited = manager.waitUntilLocal(10.seconds)
+              (shownBeforeLocal, heldWhileDownloading, waited, ids.forall(isLocal(rd, _)), numDocs(manager))
+            finally gate.open()
+    yield res should be (((10, false), 1, true, true, 10))
+
+  atest("with showBeforeLocal, an NRT replica shows a newer commit before its files are local"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index, showBeforeLocal = true): (_, writer, _, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            val gate = new Gate
+            try
+              rd.localMirror.get.beforeFile = gate.hook
+              add(writer, "d", 3)
+              writer.commit()
+              manager.maybeRefresh()
+              val shown = numDocs(manager)
+              val early = manager.waitUntilLocal(200.millis)
+              gate.open()
+              (shown, early, manager.waitUntilLocal(10.seconds))
+            finally gate.open()
+    yield res should be ((8, false, true))
+
+  atest("waitUntilLocal of an NRT manager is false at its time limit"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index, showBeforeLocal = true): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            val gate = new Gate
+            try
+              rd.localMirror.get.beforeFile = gate.hook
+              add(writer, "u", 5)
+              publisher.publish()
+              manager.maybeRefresh()
+              val started = System.nanoTime()
+              val waited = manager.waitUntilLocal(200.millis)
+              val took = (System.nanoTime() - started).nanos
+              (waited, took >= 200.millis, took < 5.seconds)
+            finally gate.open()
+    yield res should be ((false, true, true))
+
+  atest("waitUntilLocal of an NRT manager is true at once once the shown point is local, and over a remote directory"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (dir, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          add(writer, "u", 5)
+          publisher.publish()
+          val mirrored = withManager(rd): manager =>
+            manager.maybeRefresh()
+            manager.waitUntilLocal(Duration.Zero)
+          val remote = withManager(dir)(_.waitUntilLocal(Duration.Zero))
+          (mirrored, remote)
+    yield res should be ((true, true))
+
+  atest("waitUntilLocal of an NRT manager is false at once while the floor holds the download back"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val floor = new java.util.concurrent.atomic.AtomicLong(Long.MaxValue / 2)
+        withWriter(index, showBeforeLocal = true, minFreeBytes = () => floor.get): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          withManager(rd): manager =>
+            add(writer, "u", 5)
+            publisher.publish()
+            manager.maybeRefresh()
+            val started = System.nanoTime()
+            val waited = manager.waitUntilLocal(30.seconds)
+            val took = (System.nanoTime() - started).nanos
+            // The mirror's target is retried after its back-off (by a refresh), the failed checkpoint download by the
+            // wait itself
+            floor.set(0L)
+            val after = eventually:
+              rd.listAll()
+              manager.waitUntilLocal(10.seconds) should be (true)
+              true
+            (numDocs(manager), waited, took < 1.second, after)
+    yield res should be ((10, false, true, true))

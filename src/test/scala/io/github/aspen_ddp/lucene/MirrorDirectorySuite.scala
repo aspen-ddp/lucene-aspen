@@ -1189,3 +1189,95 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
                   allLocal(d) should be (true)
               finally gate.open()
           finally w.close()
+
+  /** A directory with three commits, opened with `waitOnOpen = false` and its downloads held by `gate` */
+  private def heldOpen(index: AspenIndex, r: AspenDirectory, gate: Gate,
+                       minFreeBytes: () => Long = MirrorOptions.NoFloor): AspenDirectory =
+    val w = new IndexWriter(r, config())
+    try
+      commit(w, "a", 5)
+      commit(w, "b", 5)
+    finally w.close()
+    serveFirst(index, os.temp.dir(), waitOnOpen = false, showBeforeLocal = false, minFreeBytes = minFreeBytes,
+      prepare = d => mirrorOf(d).beforeFile = gate.hook)
+
+  atest("waitUntilLocal is true once the shown commit is local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val r = remote(index)
+        withDirs(r):
+          val gate = new Gate
+          try
+            val d = heldOpen(index, r, gate)
+            withDirs(d):
+              allLocal(d) should be (false)
+              gate.open()
+              d.waitUntilLocal(10.seconds) should be (true)
+              allLocal(d) should be (true)
+          finally gate.open()
+
+  atest("waitUntilLocal is false at its time limit"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val r = remote(index)
+        withDirs(r):
+          val gate = new Gate
+          try
+            val d = heldOpen(index, r, gate)
+            withDirs(d):
+              val started = System.nanoTime()
+              d.waitUntilLocal(200.millis) should be (false)
+              val took = (System.nanoTime() - started).nanos
+              took should be >= 200.millis
+              took should be < 5.seconds
+          finally gate.open()
+
+  atest("waitUntilLocal is false at once while the floor holds the download back"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val r = remote(index)
+        withDirs(r):
+          val gate = new Gate
+          gate.open()
+          val floor = new AtomicLong(Long.MaxValue / 2)
+          val d = heldOpen(index, r, gate, minFreeBytes = () => floor.get)
+          withDirs(d):
+            val started = System.nanoTime()
+            d.waitUntilLocal(30.seconds) should be (false)
+            (System.nanoTime() - started).nanos should be < 1.second
+            mirrorOf(d).heldByFloor should be (true)
+            // The floor is read again when the target is retried, after its back-off
+            floor.set(0L)
+            eventually:
+              d.listAll()
+              allLocal(d) should be (true)
+            d.waitUntilLocal(Duration.Zero) should be (true)
+
+  atest("waitUntilLocal is true at once in remote mode"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try commit(w, "a", 3)
+          finally w.close()
+          val started = System.nanoTime()
+          r.waitUntilLocal(30.seconds) should be (true)
+          (System.nanoTime() - started).nanos should be < 1.second
+
+  atest("waitUntilLocal is false promptly once the directory closes"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val r = remote(index)
+        withDirs(r):
+          val gate = new Gate
+          try
+            val d = heldOpen(index, r, gate)
+            val waiting = Future(d.waitUntilLocal(30.seconds))(using global)
+            Thread.sleep(100)
+            val started = System.nanoTime()
+            d.close()
+            Blocking.await(waiting, 5.seconds, "the wait") should be (false)
+            (System.nanoTime() - started).nanos should be < 2.seconds
+            d.waitUntilLocal(30.seconds) should be (false)
+          finally gate.open()

@@ -309,6 +309,41 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     */
   def localBytes: Long = mirror.fold(0L)(_.localBytes)
 
+  /** Waits, up to `timeout`, until the files of the commit the mirror shows are all local; whether they are. If a
+    * newer commit is shown while it waits, it waits for that one. True at once in remote mode and when no commit is
+    * shown. False when `timeout` passes, at once while the mirror's latest download is held back by the free-space
+    * floor (`MirrorOptions.minFreeBytes`), and once the directory closes: it never throws for these. Polls on the
+    * calling thread, and refreshes the mirror while it waits, so a failed download is retried after its back-off
+    */
+  def waitUntilLocal(timeout: FiniteDuration): Boolean =
+    mirror match
+      case None => true
+      case Some(m) =>
+        !closed.get() && m.waitUntilLocal(timeout, () => Some(m.shown.fold(Set.empty[UUID])(_.files.values.toSet)))
+
+  /** Mirror mode: as `waitUntilLocal(timeout)`, for the file ids `point` gives at each poll, false also while
+    * `heldBack()`; `nudge` runs every second while it waits. True at once in remote mode
+    */
+  private[lucene] def waitUntilLocal(timeout: FiniteDuration, point: () => Option[Set[UUID]], heldBack: () => Boolean,
+                                     nudge: () => Unit): Boolean =
+    mirror match
+      case None => true
+      case Some(m) =>
+        !closed.get() && m.waitUntilLocal(timeout, point, heldBack, () =>
+          m.refresh()
+          nudge())
+
+  /** Mirror mode: starts making `files` local in the background, holding their local copies from removal until the
+    * download ends; its outcome
+    */
+  private[lucene] def downloadLocal(files: Seq[(String, FileEntry)]): Future[Unit] =
+    ensureOpen()
+    mirror.getOrElse(throw new IllegalStateException(s"${index.name} is not in mirror mode")).download(files)
+
+  /** The generation and file ids of the commit the mirror shows; `None` before any, and in remote mode */
+  private[lucene] def shownCommitFiles: Option[(Long, Set[UUID])] =
+    mirror.flatMap(_.shown).map(c => c.generation -> c.files.values.toSet)
+
   /** Tests: the local mirror, in mirror mode */
   private[lucene] def localMirror: Option[LocalMirror] = mirror
 

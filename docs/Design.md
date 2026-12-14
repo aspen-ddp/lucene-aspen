@@ -466,14 +466,15 @@ Some(MirrorOptions(path, downloadParallelism = 4))` a directory keeps a full loc
 serves reads from it through Lucene's `MMapDirectory`; `None`, the default, is remote mode. The application picks the
 mode per directory.
 
-Two options of `MirrorOptions` make a *serve-first* mirror, one that serves a commit before it is local (implemented
-for commits; the NRT reader manager's side is planned). They are separate, and each default keeps the behaviour
+Two options of `MirrorOptions` make a *serve-first* mirror, one that serves a commit before it is local (implemented,
+for commits and, in the NRT reader manager, checkpoints). They are separate, and each default keeps the behaviour
 described below without them. `waitOnOpen` (default `true`) makes `open` wait for the newest commit to be local;
 `false` makes `open` show it at once and download it in the background (see *`open`*). `showBeforeLocal` (default
 `false`) makes a refresh show a newer commit only once it is local; `true` shows it at once and downloads it in the
 background (see *Refresh*). `waitOnOpen = false` with `showBeforeLocal = false` is a mirror that never blocks its
 opener yet moves to a new commit only once it is local; with `showBeforeLocal = true` as well it always serves the
-newest commit at once. Its `minFreeBytes`, the free-space floor, is described in *The free-space floor* below.
+newest commit at once. Its `minFreeBytes`, the free-space floor, is described in *The free-space floor* below. A user
+that prefers a local copy at a point of its choosing, rather than in `open`, waits for it with `waitUntilLocal` (below).
 
 - **Local size (implemented).** `AspenDirectory.localBytes` is the bytes of the complete local files plus the bytes
   written so far to downloads in flight; 0 in remote mode. `LocalStore` keeps it as a running total, initialised at open
@@ -574,6 +575,21 @@ newest commit at once. Its `minFreeBytes`, the free-space floor, is described in
   each failure in a row up to 60 s, so one that keeps failing (a full disk, say) is not retried and logged at every
   `listAll`, while a newer commit is tried at once. The shown commit is served throughout. Downloads are started only by
   `open` and `listAll`, and readers refresh by polling `openIfChanged`, so there is no poller.
+- **Waiting until local (implemented: `AspenDirectory.waitUntilLocal`, `AspenNrtReaderManager.waitUntilLocal`).**
+  `waitUntilLocal(timeout)` blocks the caller until every file of the shown commit is local and returns `true`, or
+  returns `false`: when `timeout` passes, at once while the mirror's latest target is held back by the free-space floor
+  (`heldByFloor`, checked at entry and at every poll), and once the directory closes. It never throws for these: the
+  caller decides whether to serve remotely anyway. If a newer commit is shown while it waits (the serve-first options
+  show one at a refresh), it waits for that one, so it ends on the newest shown commit or the time limit. It is true at
+  once in remote mode and when no commit is shown. It polls every 50 ms on the caller's thread, and every second it
+  refreshes the mirror as `listAll` does (without the sweep), so a target that failed is retried after its back-off
+  even if nothing else lists the directory. The floor's hold, like any target failure, clears only when a later target
+  succeeds, which a refresh after the back-off starts: a wait that returned `false` for the floor returns `false` again
+  until then. The NRT reader manager's `waitUntilLocal` does the same for the point it shows: a checkpoint's files (as
+  the record names them), or a commit's (the mirror's shown commit if the manager shows that one, else looked up by the
+  reader's names; a name gone makes it `false`); it is also `false` while the shown checkpoint's background download is
+  held by the floor, and once the manager closes, and it starts again a failed checkpoint download first and at every
+  refresh while it waits.
 - **Inputs.** Any other name (and every name while `write.lock` is held) is looked up in the file table. If its file id
   is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
   if the local open fails (logged; at debug if the local file was removed meanwhile), it is read remotely through
@@ -745,6 +761,16 @@ small fenced transaction.
   skips the checkpoint; any other failure (`Cancelled`, say) keeps the current reader and the next refresh tries
   again; the constructor then starts on the newest commit, failing only if there is none. A newer checkpoint arriving
   mid-download does not cancel it.
+- **Mirror mode with `showBeforeLocal` (implemented).** The manager shows a winner at once, as the mirror shows a newer
+  commit at once. A commit the mirror does not show yet is shown by the refresh's own `listAll`, and the manager opens
+  it in the same refresh, reading what is not local remotely through switching inputs. For a checkpoint the manager
+  takes the same hold on its files' local copies, starts their download in the background (`LocalMirror.download`,
+  which holds them too until the download ends, so neither the sweep nor `deleteFile` removes a file that arrives
+  before the reader closes; the downloader's registration and the reader's own keep the reclaimer off them in Aspen),
+  and opens the checkpoint through its view without waiting; its inputs read remotely and switch as files arrive. A
+  failed background download is logged at info, and the reader keeps reading remotely; `waitUntilLocal` starts it
+  again. A gone file still skips the checkpoint, when opening the reader reads it. Warming skips the files not local,
+  as for any mirror reader.
 - **Crash-only.** Nothing depends on closing the publisher or the manager: the publisher's hold is in the writer's
   memory, the manager's holds and views in its own, and every file a reader uses is registered under its directory's
   lease, which expires on its own.

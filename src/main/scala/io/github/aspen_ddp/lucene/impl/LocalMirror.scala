@@ -12,7 +12,7 @@ import java.nio.file.NoSuchFileException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.{Optional, UUID}
-import scala.concurrent.duration.Duration
+import scala.concurrent.duration.{Duration, FiniteDuration}
 import scala.concurrent.{Await, ExecutionContext, Future, blocking}
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
@@ -303,6 +303,61 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     val release = hold(files.map(_._2.fileId).toSet)
     try waitFor(downloader.ensureLocal(files), s"downloading files of ${index.name}")
     finally release()
+
+  /** Starts making `files` local in the background, holding their local copies from removal until the download ends
+    * (the caller holds them on for as long as it reads them); the download's outcome
+    */
+  def download(files: Seq[(String, FileEntry)]): Future[Unit] =
+    val release = hold(files.map(_._2.fileId).toSet)
+    val f =
+      try downloader.ensureLocal(files)
+      catch case NonFatal(e) => Future.failed(e)
+    f.onComplete(_ => release())
+    f
+
+  /** Looks at the newest commit as `listAll` does (showing it, or making it the target, or retrying a failed target
+    * after its back-off), without listing names or sweeping
+    */
+  def refresh(): Unit =
+    if !closed.get() then advance(list().toMap)
+
+  /** Waits until every file id of `point()` is local, polling every `PollInterval` and calling `nudge` every
+    * `NudgeInterval` while it waits; whether they are. `point` is asked at each poll, so the wait follows a point shown
+    * meanwhile; `None` from it ends the wait with false. False once `timeout` has passed, at once while the latest
+    * target is held back by the free-space floor or `heldBack()` holds, and once the mirror closes. Never throws: a
+    * failure of `point` or `nudge` is logged, a failed `point` ends the wait with false
+    */
+  def waitUntilLocal(timeout: FiniteDuration, point: () => Option[Set[UUID]], heldBack: () => Boolean = () => false,
+                     nudge: () => Unit = () => refresh()): Boolean =
+    val deadline = timeout.fromNow
+    var nextNudge = LocalMirror.NudgeInterval.fromNow
+    var result: Option[Boolean] = None
+    def ids(): Option[Set[UUID]] =
+      try point()
+      catch
+        case NonFatal(e) =>
+          logger.debug(s"Mirror of ${index.name}: the wait until local could not tell what is shown: $e")
+          None
+    while result.isEmpty do
+      result =
+        if closed.get() then Some(false)
+        else ids() match
+          case None => Some(false)
+          case Some(wanted) if wanted.forall(store.isLocal) => Some(true)
+          case _ if held || heldBack() || deadline.isOverdue() => Some(false)
+          case _ =>
+            if nextNudge.isOverdue() then
+              try nudge()
+              catch case NonFatal(e) => logger.debug(s"Mirror of ${index.name}: a refresh while waiting failed: $e")
+              nextNudge = LocalMirror.NudgeInterval.fromNow
+            try
+              Thread.sleep(LocalMirror.PollInterval.min(deadline.timeLeft).toMillis.max(1))
+              None
+            catch
+              case _: InterruptedException =>
+                Thread.currentThread().interrupt()
+                Some(false)
+    result.get
 
   /** A local input for the file `entry` names if it is local, else `None`: the caller reads it remotely */
   def openLocalEntry(name: String, entry: FileEntry, context: IOContext): Option[IndexInput] =
@@ -616,6 +671,12 @@ object LocalMirror:
     if name.startsWith(IndexFileNames.SEGMENTS + "_") then
       scala.util.Try(SegmentInfos.generationFromSegmentsFileName(name)).toOption
     else None
+
+  /** How often `waitUntilLocal` checks whether the point it waits for is local */
+  private val PollInterval = FiniteDuration(50, java.util.concurrent.TimeUnit.MILLISECONDS)
+
+  /** How often `waitUntilLocal` refreshes the mirror while it waits, so a failed target is retried after its back-off */
+  private val NudgeInterval = FiniteDuration(1, java.util.concurrent.TimeUnit.SECONDS)
 
   /** A target of `generation` that failed `failures` times in a row; not started again before `retryAt` */
   private final case class Failed(generation: Long, failures: Int, retryAt: Long)
