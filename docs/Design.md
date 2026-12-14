@@ -6,7 +6,8 @@ date with the code (see `CLAUDE.md`). The dated specs in `docs/superpowers/specs
 where they and this document differ, this document and the code are current.
 
 **Status:** implemented, both reader modes (remote and local mirror), remote mode's off-heap block cache and its
-optional on-disk tier, near-real-time visibility in both modes, and a durable operation log (`AspenLog`).
+optional on-disk tier, near-real-time visibility in both modes, serve-first mirrors (`waitOnOpen`, `showBeforeLocal`,
+the free-space floor, `localBytes`, `waitUntilLocal`), and a durable operation log (`AspenLog`).
 `AspenDirectory` passes Lucene's `BaseDirectoryTestCase` in both modes and with the disk tier (Operational
 requirements).
 
