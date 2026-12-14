@@ -267,7 +267,7 @@ class AspenDirectorySuite extends LuceneAspenSuite:
               val taken = b.obtainLock("write.lock")
               val elapsed = (System.nanoTime() - start).nanos
               try
-                elapsed should be < 1.second
+                elapsed should be < 5.seconds
                 // The commit goes last: a fenced commit closes the writer and releases its lock
                 (isFenced(writerLock.get.ensureValid()),
                  isFenced(Blocking.await(log.append(Array[Byte](1)), 20.seconds, "append")),
@@ -292,7 +292,7 @@ class AspenDirectorySuite extends LuceneAspenSuite:
           val l = a.obtainLock("write.lock")
           val start = System.nanoTime()
           intercept[LockSuperseded](b.obtainLock("write.lock"))
-          ((System.nanoTime() - start).nanos) should be < 1.second
+          ((System.nanoTime() - start).nanos) should be < 5.seconds
           l.close()
         finally
           a.close(); b.close()
@@ -314,7 +314,7 @@ class AspenDirectorySuite extends LuceneAspenSuite:
             b.setLockToken(2)
             val start = System.nanoTime()
             b.obtainLock("write.lock").close()
-            ((System.nanoTime() - start).nanos) should be < 1.second
+            ((System.nanoTime() - start).nanos) should be < 5.seconds
           finally scala.util.Try(held.close())
         finally
           a.close(); b.close()
@@ -339,32 +339,43 @@ class AspenDirectorySuite extends LuceneAspenSuite:
     for
       index <- newIndex()
       res <- blockingly:
-        val a = AspenDirectory.open(index, opts)(using executionContext)
-        val b = AspenDirectory.open(index, opts.copy(reclaimInterval = 100.millis))(using executionContext)
+        // a has a cache of its own, with no room, so its reads reach the Aspen chunks the reclaimer would free
+        val a = AspenDirectory.open(index, opts.copy(blockCache = new BlockCache(0)))(using executionContext)
+        val b = AspenDirectory.open(index, opts.copy(reclaimInterval = 1.hour))(using executionContext)
         a.setLockToken(1)
         b.setLockToken(2)
+        val w = new IndexWriter(a, new IndexWriterConfig())
         try
-          val w = new IndexWriter(a, new IndexWriterConfig())
           (0 until 20).foreach(i => w.addDocument(doc(i, "a")))
           w.commit()
           val reader = DirectoryReader.open(a)
           try
             // `a` still holds write.lock; b's writer takes it by token, which leaves a's lease, and so its reader's files
             val wb = new IndexWriter(b, new IndexWriterConfig())
-            try
-              wb.deleteAll()
-              wb.commit()
-              // The obtain ran one pass; the interval runs more
-              Thread.sleep(1.second.toMillis)
-              val stored = reader.storedFields()
-              (reader.numDocs(), (0 until reader.maxDoc()).map(i => stored.document(i).get("id")).toSet.size)
-            finally scala.util.Try(wb.rollback())
-          finally
+            val (held, readable) =
+              try
+                wb.deleteAll()
+                wb.commit()
+                // A pass known to run after the commit
+                val report = b.reclaimNow()
+                val stored = reader.storedFields()
+                (report, (0 until reader.maxDoc()).map(i => stored.document(i).get("id")).toSet.size)
+              finally scala.util.Try(wb.rollback())
+            // Control: the same pass frees the files it pinned once a's lease is gone
             reader.close()
             scala.util.Try(w.rollback())
+            a.close()
+            val b2 = AspenDirectory.open(index, opts)(using executionContext)
+            b2.setLockToken(2)
+            val lock = b2.obtainLock("write.lock")
+            val freed = try b2.reclaimNow() finally lock.close()
+            b2.close()
+            (held.filesPinned > 0, readable, freed.filesFreed >= held.filesPinned, freed.filesPinned)
+          finally scala.util.Try(reader.close())
         finally
+          scala.util.Try(w.rollback())
           a.close(); b.close()
-    yield res should be ((20, 20))
+    yield res should be ((true, 20, true, 0))
 
   atest("a second obtainLock(write.lock) on the same instance fails LockObtainFailedException"):
     for

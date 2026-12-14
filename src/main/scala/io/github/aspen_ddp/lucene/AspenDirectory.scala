@@ -152,7 +152,9 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
     var backoff = 100.millis
     var result: FenceHolder = null
     while result == null do
-      try result = await(Fence.obtain(index, name, leases, options, reclaimOwn = true, token = token), s"obtaining lock $name", 3)
+      try
+        result = await(Fence.obtain(index, name, leases, options, reclaimOwn = true, token = token),
+          s"obtaining lock $name", 3)
       catch
         case e: LockHeldElsewhere if deadline.timeLeft > Duration.Zero =>
           Thread.sleep(backoff.min(deadline.timeLeft).toMillis.max(1))
