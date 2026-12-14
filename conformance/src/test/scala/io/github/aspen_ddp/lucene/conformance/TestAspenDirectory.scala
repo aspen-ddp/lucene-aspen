@@ -8,7 +8,7 @@ import io.github.aspen_ddp.aspen.client.PoolObjectAllocatorId
 import io.github.aspen_ddp.aspen.common.ida.RandomAccessReedSolomon
 import io.github.aspen_ddp.aspen.server.host.StoreThreadPool
 import io.github.aspen_ddp.lucene.{AspenDirectory, AspenIndex, DirectoryOptions, IndexConfig, NoSuchIndex}
-import io.github.aspen_ddp.lucene.impl.Reclaimer
+import io.github.aspen_ddp.lucene.impl.{LeaseManager, Reclaimer}
 import org.apache.lucene.store.Directory
 import org.apache.lucene.tests.store.BaseDirectoryTestCase
 import org.apache.lucene.tests.util.QuickPatchThreadsFilter
@@ -30,7 +30,8 @@ import scala.jdk.CollectionConverters.*
   * threads to end, then stops the network's host and device threads, its client's timer and the `ExecutionContext`;
   * each directory's lease thread stops when the test closes the directory. What may be left is covered by filters:
   * `AspenThreadsFilter` for the reclaimer's timer thread, which is shared by every directory of the JVM, started by the
-  * first `write.lock` and never stopped (crash-only), and Lucene's own filter for the idle common-pool workers
+  * first `write.lock` and never stopped (crash-only), likewise the lease-renewal timer thread, started by the first
+  * lease, and Lucene's own filter for the idle common-pool workers
   * Caffeine uses.
   *
   * `TestAspenMirrorDirectory` runs the same tests in mirror mode, and `TestAspenDiskCacheDirectory` in remote mode with a
@@ -105,9 +106,10 @@ object TestAspenDirectory:
     Thread.getAllStackTraces.keySet.asScala.filter(_.getName == "waitForReadCompleteThread").foreach: t =>
       t.join(math.max(1L, (deadline - System.nanoTime()) / 1000000L))
 
-/** Threads that outlive the suite by design: the reclaimer's timer, and a disk tier's pool threads, which its `close`
-  * shuts down without waiting for
+/** Threads that outlive the suite by design: the reclaimer's and the lease renewal's timers, shared by every directory
+  * of the JVM and never stopped, and a disk tier's pool threads, which its `close` shuts down without waiting for
   */
 class AspenThreadsFilter extends ThreadFilter:
   override def reject(t: Thread): Boolean =
-    t.getName == Reclaimer.ThreadName || t.getName.startsWith("lucene-aspen-disk-cache-")
+    t.getName == Reclaimer.ThreadName || t.getName == LeaseManager.ThreadName ||
+      t.getName.startsWith("lucene-aspen-disk-cache-")
