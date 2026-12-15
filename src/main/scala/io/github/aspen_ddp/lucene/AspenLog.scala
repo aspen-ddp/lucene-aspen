@@ -32,10 +32,9 @@ final case class LogOptions(maxBatchBytes: Int = 4 * 1024 * 1024, linger: Finite
     s"maxRecordBytes ($maxRecordBytes) must be at most ${LogOptions.MaxBytesLimit}")
 
 object LogOptions:
-  /** The bound on `maxBatchBytes` and `maxRecordBytes`. A batch is one Aspen transaction, and an Aspen store silently
-    * drops a prepare whose crash-recovery-log bytes exceed what one CRL stream admits per transaction (about 32 MiB at
-    * the smallest stream), leaving the batch unknown until `ioTimeout`; this leaves room under that for segment headers
-    * and the transaction's own overhead
+  /** The bound on `maxBatchBytes` and `maxRecordBytes`. A batch is one Aspen transaction, and Aspen rejects, at build
+    * time, one that would send a store more than `SizeLimits.MaxStoreTransactionBytes` (32 MiB); this leaves room under
+    * that for segment headers and the transaction's own overhead, so a valid batch never fails that way
     */
   val MaxBytesLimit: Int = 24 * 1024 * 1024
 

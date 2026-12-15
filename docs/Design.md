@@ -49,8 +49,8 @@ root's key revision (`TransactionAborted`). Every retried step treats both as co
 the winner's node.
 
 The configuration, fixed at creation, names a metadata allocator and a content allocator and a chunk size. The default
-chunk size is 8 MiB; the stored chunk size is the requested one capped at the content allocator's `maxObjectSize` (about
-10 MiB in Aspen by default, less when the pool's slice size is limited). The content allocator must be able to append
+chunk size is 8 MiB; the stored chunk size is the requested one capped at the content allocator's `maxObjectSize` (Aspen's
+8 MiB object cap, less when the pool's slice size is limited). The content allocator must be able to append
 and read byte ranges: its IDA must be Replication or RandomAccessReedSolomon, else creation fails
 `UnsupportedContentIda` (as it does when no positive chunk size fits). For a pool, or an allocation group with an
 exact-match IDA, this is checked at creation; for a group without a fixed IDA it is only discovered by the first append.
@@ -214,10 +214,10 @@ and the position after the last durable record, and `trimBefore(position)` frees
   call's records always go into one batch. A batch closes once its frames reach `LogOptions.maxBatchBytes` (4 MiB); a
   call larger than that is a batch of its own. A record, and the records of one call together, are at most
   `LogOptions.maxRecordBytes` (16 MiB by default, at most 24 MiB); a call above it fails `IllegalArgumentException`
-  before joining a batch, and the log stays usable. A batch is one Aspen transaction, and an Aspen store drops, without
-  a reply, a prepare whose crash-recovery-log bytes exceed what one CRL stream admits per transaction (about 32 MiB at
-  the smallest stream): an oversized batch would stay unknown until `ioTimeout` and break the log, so the limit refuses
-  it up front (`maxBatchBytes` has the same 24 MiB bound). With `linger` 0 (the default) the open batch is sent as soon
+  before joining a batch, and the log stays usable. A batch is one Aspen transaction, and Aspen rejects at build time
+  (`TransactionSizeLimitExceeded`) one that would send a store more than `SizeLimits.MaxStoreTransactionBytes` (32 MiB);
+  the 24 MiB limit leaves room under that for segment headers and the transaction's overhead, so a valid batch never
+  fails that way (`maxBatchBytes` has the same 24 MiB bound). With `linger` 0 (the default) the open batch is sent as soon
   as the one before it is done; with a positive `linger` it stays open that long for more appends. Positions are given
   when an append joins and increase in the order batches commit. A batch is exactly one Aspen transaction guarded by the
   fence (`FenceHolder.guard`): a `tx.append` of what fits to the last segment at the `AppendPosition` held (its pin),
@@ -1099,8 +1099,8 @@ objects those name would not be freed.
   or `IOException`) and must reopen.
 - **Content IDA.** Files are built by appends and read by byte ranges, so the content allocator must be Replication or
   RandomAccessReedSolomon; classic ReedSolomon cannot be used for content.
-- **Object size and chunk count.** A chunk is one Aspen object, at most the content allocator's `maxObjectSize` (about
-  10 MiB by default), so the chunk size defaults to 8 MiB. A file has one chunk-map entry per chunk, and opening an
+- **Object size and chunk count.** A chunk is one Aspen object, at most the content allocator's `maxObjectSize` (Aspen's
+  8 MiB object cap), so the default chunk size of 8 MiB equals the cap. A file has one chunk-map entry per chunk, and opening an
   input reads every chunk pointer of the file: a 10 GiB segment file is 1,280 entries read at open. Each file also costs
   a readers object and a few metadata transactions, so many tiny files cost more than few large ones.
 - **Deferred space reclamation.** A deleted file's storage is freed only once no live reader has it open, it was deleted
