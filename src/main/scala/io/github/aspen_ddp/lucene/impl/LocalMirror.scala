@@ -112,8 +112,13 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   /** Whether a hold has been logged at info since the last target that succeeded: later holds log at debug */
   @volatile private var holdLogged = false
 
+  /** The newest generation whose show-before-local parse failure was logged at warn: later failures of it log at debug
+    */
+  @volatile private var parseWarned = -1L
+
   /** Whether the latest target's download was held back by the free-space floor (`MirrorOptions.minFreeBytes`). It is
-    * retried by the failure back-off, and clears once a target ends otherwise
+    * retried by the failure back-off, and clears once a target ends otherwise. While it holds, a refresh shows a newer
+    * commit at once, reading remotely, whatever `showBeforeLocal` says: the floor makes reads remote, never stale
     */
   def heldByFloor: Boolean = held
 
@@ -388,10 +393,10 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
       true
 
   /** Looks at the newest commit of `listing`. A newer one than the shown commit is shown at once if it is complete
-    * locally; else, with `showBeforeLocal` or while the shown commit is itself not local, shown at once anyway, parsed
-    * as `start` parses without `waitOnOpen`, and made the download target; else made the target, shown once it is
-    * local. A shown commit that is not local yet (its
-    * target failed, say) is made the target again, after the failure back-off
+    * locally; else, with `showBeforeLocal`, while the shown commit is itself not local, or while the free-space floor
+    * holds the latest target back (`heldByFloor`), shown at once anyway, parsed as `start` parses without
+    * `waitOnOpen`, and made the download target; else made the target, shown once it is local. A shown commit that is
+    * not local yet (its target failed, say) is made the target again, after the failure back-off
     */
   private def advance(listing: Map[String, FileEntry]): Unit =
     if !closed.get() then
@@ -399,8 +404,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         val (shownGeneration, local) = state.synchronized((generationOf(shownCommit), localGeneration))
         if generation > shownGeneration then
           // A shown commit that is not local is no more local than a newer one, whose files are live: it moves on at
-          // once, so it never stays shown after its files are deleted and reclaimed
-          if mirror.showBeforeLocal || shownGeneration > local then
+          // once, so it never stays shown after its files are deleted and reclaimed. Under the floor a newer commit
+          // would never become local, so it is shown at once too: disk pressure overrides the preference
+          if mirror.showBeforeLocal || shownGeneration > local || held then
             parsedForShowing(name, generation, listing) match
               case Some(c) if isComplete(c) && showIfLocal(c) => ()
               case Some(c) =>
@@ -414,15 +420,19 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         else if generation == shownGeneration && generation > local then
           want(name, generation, listing)
 
-  /** Commit `name` parsed with remote reads of what is not local; `None` if that fails (logged unless the writer moved
-    * on): the target parses it again
+  /** Commit `name` parsed with remote reads of what is not local; `None` if that fails (unless the writer moved on,
+    * logged at warn once per generation, at debug after, as every `listAll` tries again): the target parses it again
     */
   private def parsedForShowing(name: String, generation: Long, listing: Map[String, FileEntry]): Option[ShownCommit] =
     try Some(parse(name, generation, listing, remote = true))
     catch
       case _: NoSuchFileException => None
       case NonFatal(e) =>
-        logger.warn(s"Mirror of ${index.name}: could not parse $name to show it before it is local: $e")
+        val message = s"Mirror of ${index.name}: could not parse $name to show it before it is local: $e"
+        if parseWarned == generation then logger.debug(message)
+        else
+          parseWarned = generation
+          logger.warn(message)
         None
 
   /** Makes `c` shown if it is newer, whether or not its files are local; a running target older than it is cancelled
@@ -539,8 +549,9 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         case Failure(f: FloorHeld) =>
           // Once per hold, not at every retry
           val message = s"Mirror of ${index.name}: the free-space floor of ${f.floor} bytes holds the download of " +
-            s"$name back (${f.usable} bytes usable, ${f.reserved} reserved by downloads in flight); it stays " +
-            s"hidden and its files are read remotely" + retryIn.fold("")(d => s", retried in $d at the earliest")
+            s"$name back (${f.usable} bytes usable, ${f.reserved} reserved by downloads in flight); until it is " +
+            s"local, a refresh shows it and newer commits at once, reading remotely" +
+            retryIn.fold("")(d => s", retried in $d at the earliest")
           if holdLogged then logger.debug(message)
           else
             holdLogged = true

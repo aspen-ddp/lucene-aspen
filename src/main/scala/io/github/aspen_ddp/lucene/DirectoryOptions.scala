@@ -12,7 +12,9 @@ import scala.util.Try
   *                   shows that commit once it is parsed, reads what is not local from Aspen, and downloads it in the
   *                   background
   * @param showBeforeLocal whether a refresh (`listAll`) shows a newer commit at once, reading what is not local from
-  *                        Aspen until its download completes, or (the default) only once its files are local
+  *                        Aspen until its download completes, or (the default) only once its files are local. While
+  *                        the free-space floor holds a download back, and when the directory takes `write.lock`, the
+  *                        newest commit is shown at once either way
   * @param minFreeBytes a floor of usable bytes the mirror's file system must keep, read at each download and
   *                     write-through: a download that would leave less (counting the downloads in flight in this JVM)
   *                     is held back and retried, a write-through keeps no local copy. Best effort. The default,

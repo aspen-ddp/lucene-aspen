@@ -20,6 +20,7 @@ import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
+import scala.util.{Failure, Success}
 
 /** The reader side of near-real-time visibility: a `ReferenceManager` whose reader shows the newer of the index's
   * newest commit and its NRT checkpoint (published by an `AspenNrtPublisher`), so it sees uncommitted documents.
@@ -32,14 +33,15 @@ import scala.util.control.NonFatal
   * next refresh retries. The constructor fails if nothing can be opened: `IndexNotFoundException` with neither a commit
   * nor a usable checkpoint. Other failures propagate.
   *
-  * Over a mirror-mode directory the newest commit is the file table's, and a winner is shown only once it is local: a
-  * commit once the mirror shows it (the refresh starts its download), a checkpoint once the manager has downloaded its
-  * files. Until then the current reader stays; a download that fails but for a gone file (cancelled, say) is tried
-  * again at the next refresh; the constructor then starts on the newest commit, failing only if there is none. With
-  * `MirrorOptions.showBeforeLocal` a winner is shown at once instead, reading remotely what is not local: a commit once
-  * the refresh's `listAll` has made the mirror show it, a checkpoint with its download started in the background. A
-  * checkpoint's local copies are held from the sweep while it downloads and while a reader on it is open.
-  * `waitUntilLocal` waits until the point shown is local.
+  * Over a mirror-mode directory the newest commit is the file table's, and a refresh shows a winner only once it is
+  * local: a commit once the mirror shows it (the refresh starts its download), a checkpoint once the refresh has
+  * downloaded its files. Until then the current reader stays; a download that fails but for a gone file (cancelled,
+  * say) is tried again at the next refresh. A winner is shown at once instead, reading remotely what is not local, with
+  * its download started in the background: with `MirrorOptions.showBeforeLocal`; while the free-space floor holds the
+  * download back (a commit once the mirror, held, shows it; a checkpoint whose download fails `FloorHeld`), as the
+  * floor makes reads remote, never stale; and by the constructor, which never waits for a download. A commit is shown
+  * once the refresh's `listAll` has made the mirror show it. A checkpoint's local copies are held from the sweep while
+  * it downloads and while a reader on it is open. `waitUntilLocal` waits until the point shown is local.
   *
   * `executor`, if given, opens segment readers in parallel. Nothing depends on close: a reader's open files are
   * registered under `directory`'s lease, which expires on its own. See docs/Design.md
@@ -81,8 +83,13 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
   /** A checkpoint's download started in the background (with `showFirst`) */
   private final case class Download(key: (Long, Long), files: Seq[(String, FileEntry)], result: Future[Unit])
 
-  /** With `showFirst`: the download of the newest checkpoint opened, which `waitUntilLocal` restarts if it failed */
+  /** The download of the newest checkpoint shown before it was local, which `waitUntilLocal` restarts if it failed */
   @volatile private var checkpointDownload: Option[Download] = None
+
+  /** Whether a checkpoint download held back by the free-space floor has been logged at info since the last checkpoint
+    * download that succeeded: later holds log at debug, so a hold is not logged at every refresh
+    */
+  @volatile private var floorHoldLogged = false
 
   /** Tests: how many holds on local copies are taken */
   private[lucene] def heldLocal: Int = localHolds.size
@@ -144,17 +151,11 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
               case checkpoint @ Shown.Checkpoint(epoch, version, _) =>
                 openCheckpoint(record.get, old) match
                   case Right(reader) => Some(reader -> checkpoint)
-                  case Left(failure) if old.isDefined =>
+                  case Left(failure) =>
+                    // Only a refresh waits for a download: the constructor shows the checkpoint at once
                     logger.info(s"Keeping the current reader of $directory: NRT checkpoint ($epoch, $version) is " +
                       s"not local, the next refresh tries again ($failure)")
                     None
-                  case Left(failure) =>
-                    // The constructor has no reader to keep: it starts on the newest commit, if any, and the
-                    // checkpoint is tried again at the next refresh
-                    if newestCommit < 0 then throw failure
-                    logger.info(s"Starting the reader of $directory on commit $newestCommit: NRT checkpoint " +
-                      s"($epoch, $version) is not local ($failure)")
-                    openCommitOf(newestCommit)
             opened.foreach((reader, _) => warm(reader, old))
             opened.foreach((reader, shown) =>
               val ids = shown match
@@ -190,16 +191,16 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
         throw e
 
   /** The commit to open when `generation` is the newest: itself, unless the mirror does not show it yet. Then the
-    * mirror is told to download it (by `listAll`), which with `showFirst` shows it at once, so it is opened; otherwise
-    * the current reader stays (`None`), and the constructor, which has none to keep, opens it at once, reading remotely
-    * what is not yet local
+    * mirror is told to download it (by `listAll`), which shows it at once with `showFirst` or while the floor holds the
+    * mirror's downloads back, so it is opened; otherwise the current reader stays (`None`), and the constructor, which
+    * has none to keep, opens it at once, reading remotely what is not yet local
     */
   private def commitToOpen(generation: Long, constructing: Boolean): Option[Long] =
     def shown = directory.shownCommitGeneration.exists(_ >= generation)
     if !mirrored || shown then Some(generation)
     else
       directory.listAll() // starts or advances the download of the newest commit
-      Option.when(constructing || (showFirst && shown))(generation)
+      Option.when(constructing || shown)(generation)
 
   /** Opens commit `generation` in the directory itself */
   private def openCommit(generation: Long, old: Option[DirectoryReader]): DirectoryReader =
@@ -207,10 +208,10 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
       IndexFileNames.fileNameFromGeneration(IndexFileNames.SEGMENTS, "", generation))
     StandardDirectoryReader.open(directory, infos, reusable(old, infos), null, executor.orNull)
 
-  /** Opens `record`'s point; in mirror mode only once its files are local, else the download's failure (`Left`); with
-    * `showFirst` at once, its download started in the background (which holds the files until it ends). Its local
-    * copies are held from before the download until the reader opened is closed, or at once if none is. A gone file is
-    * thrown
+  /** Opens `record`'s point; in mirror mode only once its files are local, else the download's failure (`Left`). At
+    * once with `showFirst` and in the constructor (no `old`), its download started in the background (which holds the
+    * files until it ends), and at once too if the download fails `FloorHeld`. Its local copies are held from before the
+    * download until the reader opened is closed, or at once if none is. A gone file is thrown
     */
   private def openCheckpoint(record: NrtCheckpoint, old: Option[DirectoryReader]): Either[Throwable, DirectoryReader] =
     if !mirrored then Right(openView(record, old))
@@ -222,10 +223,19 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
         held()
       try
         val failure =
-          if showFirst then
+          if showFirst || old.isEmpty then
             startDownload(record)
             None
-          else downloadFailure(record)
+          else
+            downloadFailure(record) match
+              case Some(f: FloorHeld) =>
+                // Shown at once, read remotely: the floor makes reads remote, never stale. `waitUntilLocal` restarts
+                // the download, as it would a background one that failed
+                val key = (record.epoch, record.version)
+                checkpointDownload = Some(Download(key, record.files, Future.failed(f)))
+                logFloorHold(key, f)
+                None
+              case other => other
         failure match
           case None =>
             val reader = openView(record, old)
@@ -248,9 +258,21 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
   private def startDownload(key: (Long, Long), files: Seq[(String, FileEntry)]): Unit =
     val result = directory.downloadLocal(files)
     checkpointDownload = Some(Download(key, files, result))
-    result.failed.foreach(e =>
-      logger.info(s"The download of NRT checkpoint $key of $directory failed; it is read remotely: $e"))(
-      using ExecutionContext.parasitic)
+    result.onComplete {
+      case Success(_) => floorHoldLogged = false
+      case Failure(f: FloorHeld) => logFloorHold(key, f)
+      case Failure(e) => logger.info(s"The download of NRT checkpoint $key of $directory failed; it is read remotely: $e")
+    }(using ExecutionContext.parasitic)
+
+  /** Logs a checkpoint download held back by the floor: at info once per hold, at debug until a download succeeds */
+  private def logFloorHold(key: (Long, Long), f: FloorHeld): Unit =
+    val message = s"The free-space floor of ${f.floor} bytes holds the download of NRT checkpoint $key of $directory " +
+      s"back (${f.usable} bytes usable, ${f.reserved} reserved by downloads in flight); points are shown at once " +
+      s"until downloads resume, their files read remotely"
+    if floorHoldLogged then logger.debug(message)
+    else
+      floorHoldLogged = true
+      logger.info(message)
 
   /** Waits, up to `timeout`, until the files of the point this manager shows (a commit or checkpoint) are all local;
     * whether they are. If a newer point is shown while it waits, it waits for that one. True at once over a directory
@@ -310,6 +332,7 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
   private def downloadFailure(record: NrtCheckpoint): Option[Throwable] =
     try
       directory.ensureLocal(record.files)
+      floorHoldLogged = false
       None
     catch
       case e: IOException if isGone(e) => throw e

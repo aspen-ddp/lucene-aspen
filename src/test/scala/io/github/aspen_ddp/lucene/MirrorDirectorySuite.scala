@@ -839,11 +839,12 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               bytesOf(d, name) should be (bytesOf(r, name))
             m.store.localIds() should be (empty)
             floor.set(0L)
+            // Shown at the first refresh, while still held; local once the retried download succeeds
             eventually:
               d.listAll()
               generation(d) should be (SegmentInfos.readLatestCommit(r).getGeneration)
+              allLocal(d) should be (true)
             m.heldByFloor should be (false)
-            m.shown.get.files.values.foreach(id => m.store.isLocal(id) should be (true))
             val reader = DirectoryReader.open(d)
             try count(reader, "a") should be (5)
             finally reader.close()
@@ -1055,6 +1056,48 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               d.listAll()
               allLocal(d) should be (true)
             m.heldByFloor should be (false)
+
+  atest("while the free-space floor holds a download, a refresh shows a newer commit at once, even without " +
+    "showBeforeLocal"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val floor = new AtomicLong(0L)
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          try
+            commit(w, "a", 5)
+            // Opened with no floor: the shown commit is local
+            val d = serveFirst(index, root, waitOnOpen = true, showBeforeLocal = false,
+              minFreeBytes = () => floor.get)
+            withDirs(d):
+              val m = mirrorOf(d)
+              allLocal(d) should be (true)
+              floor.set(usableSpace(root) * 2 + (1L << 30))
+              commit(w, "b", 5)
+              d.listAll()
+              eventually:
+                m.heldByFloor should be (true)
+                m.downloading should be (false)
+              commit(w, "c", 5)
+              val newest = SegmentInfos.readLatestCommit(r).getGeneration
+              d.listAll()
+              generation(d) should be (newest)
+              // Shown, not local: its new files are read remotely
+              allLocal(d) should be (false)
+              val reader = DirectoryReader.open(d)
+              try
+                reader.numDocs should be (15)
+                count(reader, "c") should be (5)
+              finally reader.close()
+              floor.set(0L)
+              eventually:
+                d.listAll()
+                allLocal(d) should be (true)
+              m.heldByFloor should be (false)
+              generation(d) should be (newest)
+          finally w.close()
 
   atest("with showBeforeLocal, a refresh shows a newer commit before it is local"):
     newIndex().flatMap: index =>

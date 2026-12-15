@@ -215,12 +215,12 @@ class NrtMirrorSuite extends LuceneAspenSuite:
             finally gate.open()
     yield res should be ((true, 0, 10))
 
-  atest("a cancelled checkpoint download during construction starts the reader on the newest commit, and the next refresh shows the checkpoint"):
+  atest("constructing a manager never waits for a download: it shows the newest checkpoint at once, reading " +
+    "remotely"):
     for
       index <- newIndex()
       res <- blockingly:
-        // One file at a time, so files not yet begun are left when the download is cancelled
-        withWriter(index, parallelism = 1): (_, writer, publisher, rd) =>
+        withWriter(index): (_, writer, publisher, rd) =>
           add(writer, "c", 5)
           writer.commit()
           awaitShown(rd)
@@ -229,19 +229,58 @@ class NrtMirrorSuite extends LuceneAspenSuite:
           val gate = new Gate
           try
             rd.localMirror.get.beforeFile = gate.hook
+            val started = System.nanoTime()
             val constructing = Future(new AspenNrtReaderManager(rd))(using global)
-            gate.entered.await(30, TimeUnit.SECONDS) should be (true)
-            rd.localMirror.get.downloader.cancelPending()
-            gate.open()
-            val manager = scala.concurrent.Await.result(constructing, 30.seconds)
+            val manager = scala.concurrent.Await.result(constructing, 10.seconds)
             try
-              val first = numDocs(manager)
+              val took = (System.nanoTime() - started).nanos
+              val ids = rd.readCheckpoint().get.files.map(_._2.fileId)
+              val first = (numDocs(manager), ids.forall(isLocal(rd, _)))
+              // The download runs in the background, held while the reader is open
               val heldFirst = manager.heldLocal
-              manager.maybeRefresh()
-              (first, heldFirst, manager.skippedCount, numDocs(manager), manager.heldLocal)
+              gate.open()
+              val waited = manager.waitUntilLocal(10.seconds)
+              (took < 5.seconds, first, heldFirst, waited, ids.forall(isLocal(rd, _)), manager.skippedCount)
             finally manager.close()
           finally gate.open()
-    yield res should be ((5, 0, 0, 10, 1))
+    yield res should be ((true, (10, false), 1, true, true, 0))
+
+  atest("while the free-space floor holds downloads, a refresh shows a newer checkpoint and commit at once, even " +
+    "without showBeforeLocal"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val floor = new java.util.concurrent.atomic.AtomicLong(0L)
+        withWriter(index, minFreeBytes = () => floor.get): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            floor.set(Long.MaxValue / 2)
+            add(writer, "u", 5)
+            publisher.publish()
+            manager.maybeRefreshBlocking()
+            val checkpoint = numDocs(manager)
+            val ids = rd.readCheckpoint().get.files.map(_._2.fileId)
+            val checkpointLocal = ids.forall(isLocal(rd, _))
+            add(writer, "v", 5)
+            publisher.publish()
+            manager.maybeRefreshBlocking()
+            val second = numDocs(manager)
+            // A commit: the mirror's target for it is held, and the next refresh shows it
+            add(writer, "d", 3)
+            writer.commit()
+            val commit = eventually:
+              manager.maybeRefreshBlocking()
+              numDocs(manager) should be (18)
+              18
+            floor.set(0L)
+            val local = eventually:
+              rd.listAll()
+              manager.waitUntilLocal(10.seconds) should be (true)
+              true
+            (checkpoint, checkpointLocal, second, commit, local, numDocs(manager))
+    yield res should be ((10, false, 15, 18, true, 18))
 
   atest("closing a checkpoint reader releases its held files"):
     for

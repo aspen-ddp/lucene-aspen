@@ -474,7 +474,9 @@ described below without them. `waitOnOpen` (default `true`) makes `open` wait fo
 `false`) makes a refresh show a newer commit only once it is local; `true` shows it at once and downloads it in the
 background (see *Refresh*). `waitOnOpen = false` with `showBeforeLocal = false` is a mirror that never blocks its
 opener yet moves to a new commit only once it is local; with `showBeforeLocal = true` as well it always serves the
-newest commit at once. Its `minFreeBytes`, the free-space floor, is described in *The free-space floor* below. A user
+newest commit at once. Two rules override `showBeforeLocal = false`: while the free-space floor holds a download back,
+and when the directory takes `write.lock`, the newest commit is shown at once (see *The free-space floor* and *A writer
+sees the newest commit*). Its `minFreeBytes`, the free-space floor, is described in *The free-space floor* below. A user
 that prefers a local copy at a point of its choosing, rather than in `open`, waits for it with `waitUntilLocal` (below).
 
 - **Local size (implemented).** `AspenDirectory.localBytes` is the bytes of the complete local files plus the bytes
@@ -517,14 +519,18 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   look the file system up, so a mirror without a floor behaves as before; its downloads are not counted by other
   mirrors' checks. A write-through checks the floor when its output is created, with no reservation (a refresh's new
   files are small), and below it keeps no local copy (logged at debug; the output stays remote-only). A target held back
-  by the floor goes through the failure back-off of *Refresh* below, so it resumes once space is free; meanwhile its
-  commit stays hidden and its files are read remotely. The first hold after a target succeeded is logged at info, naming
-  the floor and the usable space, and later ones at debug, not at warn as other failures are, so a long hold does not
-  log at every retry. `LocalMirror.heldByFloor` is true while the latest target ended held by the floor (a cancelled
-  target leaves it as it was). Best effort, not a guarantee: other writers to the file system, write-throughs and the
-  downloads of mirrors without a floor are not reserved for. With `waitOnOpen` (the default), `open`, which waits for
-  the newest commit, fails if the floor holds a download back, as on any other failure; without it, `open` downloads
-  nothing before it returns (see *`open`*), so the floor never fails it, nor a refresh with `showBeforeLocal`.
+  by the floor goes through the failure back-off of *Refresh* below, so it resumes once space is free. Meanwhile the
+  floor makes reads remote, never stale: while `heldByFloor`, a refresh shows the newest commit at once, reading what
+  is not local remotely, whatever `showBeforeLocal` says, because a mirror that kept a newer commit hidden until it is
+  local would serve an old commit for as long as the disk stays near the floor (disk pressure overrides the
+  preference; see *Refresh*). The NRT reader manager does the same for a checkpoint (see *Near-real-time*). The first
+  hold after a target succeeded is logged at info, naming the floor and the usable space, and later ones at debug, not
+  at warn as other failures are, so a long hold does not log at every retry or refresh. `LocalMirror.heldByFloor` is
+  true while the latest target ended held by the floor (a cancelled target leaves it as it was). Best effort, not a
+  guarantee: other writers to the file system, write-throughs and the downloads of mirrors without a floor are not
+  reserved for. With `waitOnOpen` (the default), `open`, which waits for the newest commit, fails if the floor holds a
+  download back, as on any other failure; without it, `open` downloads nothing before it returns (see *`open`*), so
+  the floor never fails it, nor any refresh.
 - **The shown commit.** A mirror directory shows one commit: a `segments_N` and the file id of every name it uses
   (`SegmentInfos.files(true)`). While the directory does not hold `write.lock`, `listAll` lists at most one
   `segments_N`, the shown one (older and newer ones are hidden, so `DirectoryReader.listCommits` sees one commit;
@@ -561,14 +567,16 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   commit and complete locally (it and every file it names are local, as a commit of this directory's own writer is
   through write-through), it is shown at once: read-your-writes, so a `DirectoryReader.open` right after
   `writer.close()` sees it, even on an index that was empty at `open`. Otherwise it becomes the download target and
-  downloads in the background; once done it is shown, from the next `listAll` on. With `showBeforeLocal`, or while the
-  shown commit is itself not local (`waitOnOpen = false` opened it before it was local), it is instead shown by that
-  `listAll`: a commit not local yet is no less local than the one shown, and its files are live, while the shown
-  commit's may be deleted and reclaimed meanwhile, which would leave `listAll` naming files no reader can open. So
-  "shown once local" applies only while the shown commit is local, and until the directory takes `write.lock` (see *A
-  writer sees the newest commit*). Such a commit is parsed as *Parsing a commit*
-  describes, reading what is not local from Aspen, and becomes the target; if that parse fails it is only made the
-  target (logged at warn, unless the commit was deleted meanwhile), and shown once local. A shown commit that is not
+  downloads in the background; once done it is shown, from the next `listAll` on. With `showBeforeLocal`, while the
+  shown commit is itself not local (`waitOnOpen = false` opened it before it was local), or while the free-space floor
+  holds the latest target back (`heldByFloor`), it is instead shown by that `listAll`: a commit not local yet is no less
+  local than the one shown, and its files are live, while the shown commit's may be deleted and reclaimed meanwhile,
+  which would leave `listAll` naming files no reader can open; and under the floor a newer commit would not become
+  local at all, so hiding it would serve a stale commit. So "shown once local" applies only while the shown commit is
+  local and the floor does not hold, and until the directory takes `write.lock` (see *A writer sees the newest
+  commit*). Such a commit is parsed as *Parsing a commit* describes, reading what is not local from Aspen, and becomes
+  the target; if that parse fails it is only made the target (logged at warn once per commit, at debug at later
+  `listAll`s, unless the commit was deleted meanwhile), and shown once local. A shown commit that is not
   local yet and is not downloading (its target failed) is made the target again by the next `listAll`, after the
   back-off below. There is one target at a time: a newer commit cancels the running target's own download calls (their
   files not yet begun; files in flight finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and
@@ -645,7 +653,12 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   The shown generation only grows. Readers already open on the older commit keep it (their inputs stay open, and its
   files are swept only once no input has them open, as for any superseded commit). The cost: serve-first-off's
   "nothing shown that is not local" yields, for this one commit, to the writer, which reads it from Aspen anyway until
-  it is local. Remote mode, and a mirror already showing the newest commit, are unchanged.
+  it is local. Remote mode, and a mirror already showing the newest commit, are unchanged. This is a deliberate change
+  to the default `MirrorOptions(path)` (serve-first off), whose refreshes otherwise show a commit only once it is local:
+  after the lock is taken while the newest commit is not local, the mirror shows that commit, and then (its shown commit
+  not local, as *Refresh* describes) shows newer commits at once until one is local. It was made because the default's
+  alternative is the split above, a writer and the directory's readers on two different commits, which is a
+  correctness fault, whereas the change costs only remote reads.
 - **Write-through.** In mirror mode `AspenIndexOutput` writes each flush to a local temporary file before sending it
   to Aspen, and once `close` has completed the entry in Aspen it fsyncs and renames that file, so a local copy is named
   only after the file is complete in Aspen. A local failure (disk full, I/O error) is logged and the temporary file
@@ -768,16 +781,23 @@ small fenced transaction.
   the current reader (the next refresh tries again); in the constructor it is thrown.
 - **Mirror mode.** Over a mirror directory the newest commit in the choice is the file table's newest `segments_N`, not
   the commit the mirror shows, so a checkpoint built on commit N does not beat commit N+1 just because N+1 is still
-  downloading; and a winner is shown only once it is local. A commit the mirror does not show yet starts its download
-  (`listAll`) and the current reader stays until a later refresh finds it shown; the constructor, with no reader to
-  keep, opens it at once through the directory, reading the files not yet local remotely. For a checkpoint the manager
+  downloading; and a refresh shows a winner only once it is local, but for the two exceptions below (the constructor,
+  and the floor). A commit the mirror does not show yet starts its download (`listAll`) and the current reader stays
+  until a refresh finds it shown (at once while the mirror's target is held by the floor, as *Refresh* describes); the
+  constructor, with no reader to keep, opens it at once through the directory, reading the files not yet local
+  remotely. For a checkpoint the manager
   holds its files' local copies (`LocalMirror.hold`) before downloading them with the mirror's `Downloader`
   (`ensureLocal`, which registers each file while it downloads, as a commit's download does; only the directory's
   close cancels it), and keeps the hold while a reader on that checkpoint is open, releasing it when that reader
   closes, at once if no reader opens, and all of them when the manager closes. A download that fails for a gone file
-  skips the checkpoint; any other failure (`Cancelled`, say) keeps the current reader and the next refresh tries
-  again; the constructor then starts on the newest commit, failing only if there is none. A newer checkpoint arriving
-  mid-download does not cancel it.
+  skips the checkpoint; `FloorHeld` shows the checkpoint at once, reading remotely, as the floor makes reads remote,
+  never stale (the hold is logged at info once, at debug after, until a checkpoint download succeeds; `waitUntilLocal`
+  starts the download again, and a newer checkpoint's download fetches its files with the rest); any other failure
+  (`Cancelled`, say) keeps the current reader and the next refresh tries again. A newer checkpoint arriving
+  mid-download does not cancel it. The constructor never waits for a download: it shows the newest point at once, a
+  checkpoint with its download started in the background, as with `showBeforeLocal` below, so constructing a manager
+  over a directory whose downloads are slow or held returns promptly; a user that wants the first point local waits for
+  it with `waitUntilLocal`.
 - **Mirror mode with `showBeforeLocal` (implemented).** The manager shows a winner at once, as the mirror shows a newer
   commit at once. A commit the mirror does not show yet is shown by the refresh's own `listAll`, and the manager opens
   it in the same refresh, reading what is not local remotely through switching inputs. For a checkpoint the manager
@@ -785,9 +805,9 @@ small fenced transaction.
   which holds them too until the download ends, so neither the sweep nor `deleteFile` removes a file that arrives
   before the reader closes; the downloader's registration and the reader's own keep the reclaimer off them in Aspen),
   and opens the checkpoint through its view without waiting; its inputs read remotely and switch as files arrive. A
-  failed background download is logged at info, and the reader keeps reading remotely; `waitUntilLocal` starts it
-  again. A gone file still skips the checkpoint, when opening the reader reads it. Warming skips the files not local,
-  as for any mirror reader.
+  failed background download is logged at info (a floor hold once, at debug after, until a download succeeds), and
+  the reader keeps reading remotely; `waitUntilLocal` starts it again. A gone file still skips the checkpoint, when
+  opening the reader reads it. Warming skips the files not local, as for any mirror reader.
 - **Crash-only.** Nothing depends on closing the publisher or the manager: the publisher's hold is in the writer's
   memory, the manager's holds and views in its own, and every file a reader uses is registered under its directory's
   lease, which expires on its own.
