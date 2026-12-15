@@ -519,7 +519,8 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   look the file system up, so a mirror without a floor behaves as before; its downloads are not counted by other
   mirrors' checks. A write-through checks the floor when its output is created, with no reservation (a refresh's new
   files are small), and below it keeps no local copy (logged at debug; the output stays remote-only). A target held back
-  by the floor goes through the failure back-off of *Refresh* below, so it resumes once space is free. Meanwhile the
+  by the floor goes through the failure back-off of *Refresh* below, and the mirror retries it itself when the back-off
+  ends, so it resumes once space is free even if nothing lists the directory. Meanwhile the
   floor makes reads remote, never stale: while `heldByFloor`, a refresh shows the newest commit at once, reading what
   is not local remotely, whatever `showBeforeLocal` says, because a mirror that kept a newer commit hidden until it is
   local would serve an old commit for as long as the disk stays near the floor (disk pressure overrides the
@@ -577,14 +578,24 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   commit*). Such a commit is parsed as *Parsing a commit* describes, reading what is not local from Aspen, and becomes
   the target; if that parse fails it is only made the target (logged at warn once per commit, at debug at later
   `listAll`s, unless the commit was deleted meanwhile), and shown once local. A shown commit that is not
-  local yet and is not downloading (its target failed) is made the target again by the next `listAll`, after the
-  back-off below. There is one target at a time: a newer commit cancels the running target's own download calls (their
-  files not yet begun; files in flight finish; other downloads, such as an NRT reader's checkpoint, are unaffected) and
-  becomes the target once that one ends; files already local are kept. A failed target is logged and dropped, and a
-  later `listAll` takes the newest commit again: a commit whose target failed is not tried again for 1 s, doubling with
-  each failure in a row up to 60 s, so one that keeps failing (a full disk, say) is not retried and logged at every
-  `listAll`, while a newer commit is tried at once. The shown commit is served throughout. Downloads are started only by
-  `open` and `listAll`, and readers refresh by polling `openIfChanged`, so there is no poller.
+  local yet and is not downloading (its target failed) is made the target again after the back-off below, by the
+  mirror's own retry or an earlier `listAll`. There is one target at a time: a newer commit cancels the running
+  target's own download calls (their files not yet begun; files in flight finish; other downloads, such as an NRT
+  reader's checkpoint, are unaffected) and becomes the target once that one ends; files already local are kept. A failed
+  target is logged and dropped, and a later `listAll` takes the newest commit again: a commit whose target failed is not
+  tried again for 1 s, doubling with each failure in a row up to 60 s, so one that keeps failing (a full disk, say) is
+  not retried and logged at every `listAll`, while a newer commit is tried at once. Nor does a failed target wait for a
+  listing: any failure but a cancel (the floor's hold included) schedules the mirror's own retry when its back-off ends,
+  on the process's shared daemon timer (the leases' timer, below; one thread for every mirror, which nothing stops). The
+  timer only fires it: the retry is a refresh (as below), which blocks on Aspen, so it runs on a small process-wide
+  pool of daemon threads (`lucene-aspen-mirror-retry`, four at most, ending when idle), never on the timer's thread nor
+  the directory's `ExecutionContext`, which may be the one Aspen itself runs on. So a mirror with no new writes and
+  nothing listing it still becomes local once the cause clears. It does nothing if the mirror has closed
+  (`close` cancels it), a target is running, or that failure is no longer the last (a target of its commit or a newer
+  one succeeded, or failed since and scheduled its own retry): a mirror has at most one retry pending. A retry whose
+  refresh fails (the listing, say) is scheduled again after the same delay. The shown commit is served throughout.
+  Downloads are started only by `open`, `listAll` (and refreshes) and these retries; readers refresh by polling
+  `openIfChanged`, so there is no poller of new commits.
 - **Waiting until local (implemented: `AspenDirectory.waitUntilLocal`, `AspenNrtReaderManager.waitUntilLocal`).**
   `waitUntilLocal(timeout)` blocks the caller until every file of the shown commit is local and returns `true`, or
   returns `false`: when `timeout` passes, at once while the mirror's latest target is held back by the free-space floor
@@ -592,13 +603,13 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   caller decides whether to serve remotely anyway. If a newer commit is shown while it waits (the serve-first options
   show one at a refresh), it waits for that one, so it ends on the newest shown commit or the time limit. It is true at
   once in remote mode and when no commit is shown. It polls every 50 ms on the caller's thread, and every second it
-  refreshes the mirror as `listAll` does (without the sweep), so a target that failed is retried after its back-off
-  even if nothing else lists the directory. The floor's hold, like any target failure, clears only when a later target
-  succeeds, which a refresh after the back-off starts: a wait that returned `false` for the floor returns `false` again
-  until then. The NRT reader manager's `waitUntilLocal` does the same for the point it shows: a checkpoint's files (as
-  the record names them), or a commit's (the mirror's shown commit if the manager shows that one, else looked up by the
-  reader's names; a name gone makes it `false`); it is also `false` while the shown checkpoint's background download is
-  held by the floor, and once the manager closes, and it starts again a failed checkpoint download first and at every
+  refreshes the mirror as `listAll` does (without the sweep), which also retries a failed target once its back-off
+  has passed (as the mirror's own retry does). The floor's hold, like any target failure, clears only when a later
+  target succeeds, which a refresh after the back-off starts: a wait that returned `false` for the floor returns `false`
+  again until then. The NRT reader manager's `waitUntilLocal` does the same for the point it shows: a checkpoint's files
+  (as the record names them), or a commit's (the mirror's shown commit if the manager shows that one, else looked up by
+  the reader's names; a name gone makes it `false`); it is also `false` while the shown checkpoint's background download
+  is held by the floor, and once the manager closes, and it starts again a failed checkpoint download first and at every
   refresh while it waits.
 - **Inputs.** Any other name (and every name while `write.lock` is held) is looked up in the file table. If its file id
   is local, the local file is opened through an internal `MMapDirectory`, with the caller's `IOContext`; otherwise, or
@@ -675,13 +686,13 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   holds live in memory only and die with the process. A mirror reader holds no registration
   on a file it reads locally, so readers of old commits do not keep the reclaimer from freeing those files in Aspen.
 - **Failures and crashes.** A local failure never fails a write to Aspen and never yields wrong bytes: a failed
-  download keeps the commit hidden (later `listAll` calls retry it, backed off), and a failed local open or
-  write-through falls back to remote reads. Each failure is logged; only a failing target is rate-limited, by its
-  back-off. A crash leaves complete files, which the next
-  `open` checks and reuses, temporary files, which it deletes, and `mirror.lock` free. `close` stops starting
-  downloads (the running target's later download calls included) and releases the lock; files in flight stop at their
-  next chunk and are deleted, so nothing is written to the mirror folder once `close` has begun (a commit racing the
-  close is serialised with it and deletes its temp instead of renaming).
+  download keeps the commit hidden (the mirror retries it after its back-off, as do later `listAll` calls), and a
+  failed local open or write-through falls back to remote reads. Each failure is logged; only a failing target is
+  rate-limited, by its back-off. A crash leaves complete files, which the next `open` checks and reuses, temporary
+  files, which it deletes, and `mirror.lock` free. `close` stops starting downloads (the running target's later download
+  calls included) and releases the lock; files in flight stop at their next chunk and are deleted, so nothing is written
+  to the mirror folder once `close` has begun (a commit racing the close is serialised with it and deletes its temp
+  instead of renaming).
 
 Readers refresh with Lucene's normal `DirectoryReader.openIfChanged`, seeing each commit; near-real-time readers use
 `AspenNrtReaderManager` instead (below).
@@ -791,8 +802,9 @@ small fenced transaction.
   close cancels it), and keeps the hold while a reader on that checkpoint is open, releasing it when that reader
   closes, at once if no reader opens, and all of them when the manager closes. A download that fails for a gone file
   skips the checkpoint; `FloorHeld` shows the checkpoint at once, reading remotely, as the floor makes reads remote,
-  never stale (the hold is logged at info once, at debug after, until a checkpoint download succeeds; `waitUntilLocal`
-  starts the download again, and a newer checkpoint's download fetches its files with the rest); any other failure
+  never stale (the hold is logged at info once, at debug after, until a checkpoint download succeeds; the manager
+  restarts the download itself after the mirror's back-off, `waitUntilLocal` at once, and a newer checkpoint's download
+  fetches its files with the rest); any other failure
   (`Cancelled`, say) keeps the current reader and the next refresh tries again. A newer checkpoint arriving
   mid-download does not cancel it. The constructor never waits for a download: it shows the newest point at once, a
   checkpoint with its download started in the background, as with `showBeforeLocal` below, so constructing a manager
@@ -806,7 +818,12 @@ small fenced transaction.
   before the reader closes; the downloader's registration and the reader's own keep the reclaimer off them in Aspen),
   and opens the checkpoint through its view without waiting; its inputs read remotely and switch as files arrive. A
   failed background download is logged at info (a floor hold once, at debug after, until a download succeeds), and
-  the reader keeps reading remotely; `waitUntilLocal` starts it again. A gone file still skips the checkpoint, when
+  the reader keeps reading remotely. Any failure but a cancel (the directory's close), the floor's included, schedules a
+  restart on the shared timer after the mirror's back-off (1 s, doubling with each failure of that checkpoint in a row,
+  up to 60 s), run on the mirrors' retry pool, so a checkpoint shown remotely becomes local once the cause
+  clears even with no refresh. The restart does nothing if the manager has closed (its close cancels it), a later
+  download replaced that one, the checkpoint is no longer shown, or its files are local; at most one is pending per
+  manager. `waitUntilLocal` starts a failed download again at once. A gone file still skips the checkpoint, when
   opening the reader reads it. Warming skips the files not local, as for any mirror reader.
 - **Crash-only.** Nothing depends on closing the publisher or the manager: the publisher's hold is in the writer's
   memory, the manager's holds and views in its own, and every file a reader uses is registered under its directory's
@@ -880,16 +897,17 @@ leaves the files that instance's readers hold until that lease expires or is sto
 
 **Leases.** Each instance has one lease key in the `leases` tree: `LeaseState(instanceId, holder, renewedAt, openFloor,
 leaseExpiry)`. `start` inserts it and one daemon timer thread shared by every manager of the process
-(`lucene-aspen-lease-renewal`, as for the reclaimer) renews it every `leaseRenewInterval` (default 5 s); renewal failures are logged and retried at the next interval. A renewal writes the key under its read revision
-(the pin), so it never collides with `files` writes. If the key is gone (the reclaimer removed it as expired) it is
-re-inserted and `generation` is incremented; registrations of an earlier generation are tainted. An instance is *lost*
-when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock (a manager not yet started is not
-lost). `stop` stops the renewals and deletes the key once any renewal already begun has finished, best effort; a renewal
-begun after `stop` does nothing, so none re-inserts the key after the delete. A lease insert (at `start`, or a
-renewal's re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is `Deleting` or freed; otherwise it
-guards the `state` key at the revision it read (`Transaction.guardKeys`, a shared guard that folds into the root update
-the first insert into the empty `leases` tree makes). So no directory starts on an index being deleted (see "Closing and
-deleting an index").
+(`lucene-aspen-lease-renewal`, as for the reclaimer; it also fires the mirrors' download retries) renews it every
+`leaseRenewInterval` (default 5 s); renewal failures are logged and retried at the next interval. A renewal writes the
+key under its read revision (the pin), so it never collides with `files` writes. If the key is gone (the reclaimer
+removed it as expired) it is re-inserted and `generation` is incremented; registrations of an earlier generation are
+tainted. An instance is *lost* when no renewal began within `leaseExpiry` (default 30 s) on the monotonic clock (a
+manager not yet started is not lost). `stop` stops the renewals and deletes the key once any renewal already begun has
+finished, best effort; a renewal begun after `stop` does nothing, so none re-inserts the key after the delete. A lease
+insert (at `start`, or a renewal's re-insert) reads the root's `state` and fails `NoSuchIndex` if the index is
+`Deleting` or freed; otherwise it guards the `state` key at the revision it read (`Transaction.guardKeys`, a shared
+guard that folds into the root update the first insert into the empty `leases` tree makes). So no directory starts on an
+index being deleted (see "Closing and deleting an index").
 
 `AspenDirectory.stopLeaseRenewal()` is public, for tests and fault injection: the instance stops renewing its leases but
 removes nothing, so it behaves as a crashed process would once they expire.

@@ -282,6 +282,31 @@ class NrtMirrorSuite extends LuceneAspenSuite:
             (checkpoint, checkpointLocal, second, commit, local, numDocs(manager))
     yield res should be ((10, false, 15, 18, true, 18))
 
+  atest("a checkpoint shown while the floor holds its download becomes local once space is free, with no refresh"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val floor = new java.util.concurrent.atomic.AtomicLong(0L)
+        withWriter(index, minFreeBytes = () => floor.get): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          awaitShown(rd)
+          withManager(rd): manager =>
+            floor.set(Long.MaxValue / 2)
+            add(writer, "u", 5)
+            publisher.publish()
+            manager.maybeRefreshBlocking()
+            val shown = numDocs(manager)
+            val ids = rd.readCheckpoint().get.files.map(_._2.fileId)
+            val heldLocal = ids.forall(isLocal(rd, _))
+            floor.set(0L)
+            // No refresh, listAll or waitUntilLocal from here: the manager restarts the download on its own
+            val local = eventually:
+              ids.forall(isLocal(rd, _)) should be (true)
+              true
+            (shown, heldLocal, local, numDocs(manager))
+    yield res should be ((10, false, true, 10))
+
   atest("closing a checkpoint reader releases its held files"):
     for
       index <- newIndex()

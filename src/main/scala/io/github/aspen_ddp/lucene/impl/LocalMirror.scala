@@ -9,7 +9,7 @@ import scribe.Logging
 
 import java.io.IOException
 import java.nio.file.NoSuchFileException
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.{Optional, UUID}
 import scala.concurrent.duration.{Duration, FiniteDuration}
@@ -50,6 +50,13 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
 
   /** Tests: the clock that times the back-off of a failed target */
   @volatile private[lucene] var nanoTime: () => Long = () => System.nanoTime()
+
+  /** Tests: runs `retry` once `delay` has passed; the cancel of it. By default on the process's shared timer (a daemon
+    * thread nothing needs to stop), whose thread `retry` never blocks
+    */
+  @volatile private[lucene] var scheduleRetry: (FiniteDuration, () => Unit) => (() => Unit) = (delay, retry) =>
+    val f = LeaseManager.timer.schedule((() => retry()): Runnable, delay.toNanos, TimeUnit.NANOSECONDS)
+    () => f.cancel(false)
 
   /** Tests: files whose download began; 0 before start */
   private[lucene] def downloadsStarted: Long =
@@ -105,6 +112,8 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     * `retryAt` (by `nanoTime`)
     */
   private var failedTarget: Option[LocalMirror.Failed] = None
+  /** The retry scheduled for `failedTarget`, with its cancel: at most one per mirror */
+  private var pendingRetry: Option[(LocalMirror.Failed, () => Unit)] = None
 
   def shown: Option[ShownCommit] = shownCommit
 
@@ -116,9 +125,10 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     */
   @volatile private var parseWarned = -1L
 
-  /** Whether the latest target's download was held back by the free-space floor (`MirrorOptions.minFreeBytes`). It is
-    * retried by the failure back-off, and clears once a target ends otherwise. While it holds, a refresh shows a newer
-    * commit at once, reading remotely, whatever `showBeforeLocal` says: the floor makes reads remote, never stale
+  /** Whether the latest target's download was held back by the free-space floor (`MirrorOptions.minFreeBytes`). The
+    * mirror retries it itself after the failure back-off, and it clears once a target ends otherwise. While it holds, a
+    * refresh shows a newer commit at once, reading remotely, whatever `showBeforeLocal` says: the floor makes reads
+    * remote, never stale
     */
   def heldByFloor: Boolean = held
 
@@ -524,7 +534,10 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
             // Backed off, so a target that keeps failing (a full disk, say) is not retried at every listAll
             val failures = failedTarget.filter(_.generation == generation).fold(1)(_.failures + 1)
             val delay = LocalMirror.retryDelay(failures)
-            failedTarget = Some(LocalMirror.Failed(generation, failures, nanoTime() + delay.toNanos))
+            val failed = LocalMirror.Failed(generation, failures, nanoTime() + delay.toNanos)
+            failedTarget = Some(failed)
+            // Retried by the mirror itself, so a target that failed is not left until something lists the directory
+            if !closed.get() then scheduleRetryLocked(failed, delay)
             Some(delay)
           case Success(c) =>
             if c.generation > generationOf(shownCommit) then shownCommit = Some(c)
@@ -551,7 +564,7 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
           val message = s"Mirror of ${index.name}: the free-space floor of ${f.floor} bytes holds the download of " +
             s"$name back (${f.usable} bytes usable, ${f.reserved} reserved by downloads in flight); until it is " +
             s"local, a refresh shows it and newer commits at once, reading remotely" +
-            retryIn.fold("")(d => s", retried in $d at the earliest")
+            retryIn.fold("")(d => s", retried in $d")
           if holdLogged then logger.debug(message)
           else
             holdLogged = true
@@ -559,10 +572,33 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
         case Failure(e) =>
           retryIn.foreach: delay =>
             logger.warn(s"Mirror of ${index.name}: the download of $name failed, it stays hidden and is retried in " +
-              s"$delay at the earliest: $e")
+              s"$delay: $e")
         case Success(_) =>
           holdLogged = false
       next.foreach((n, t, l) => runTarget(n, t, l))
+
+  /** Schedules the retry of `failed` in `delay`, replacing any retry pending. Under `state`: it only enqueues */
+  private def scheduleRetryLocked(failed: LocalMirror.Failed, delay: FiniteDuration): Unit =
+    pendingRetry.foreach(_._2())
+    pendingRetry = Some(failed -> scheduleRetry(delay, () => retryDue(failed)))
+
+  /** The retry of `failed` is due (on the timer's thread): a refresh, as `listAll` would retry it, on the retry pool
+    * (`LocalMirror.retryContext`): it blocks on Aspen, so it runs on neither the timer nor the mirror's execution
+    * context, which may be the one Aspen itself runs on. Nothing if the mirror closed, a target runs, or `failed` is no
+    * longer the last failure (a target of its generation or a newer one succeeded, or failed since and scheduled its
+    * own retry). A refresh that fails (the listing, say) is tried again after the same delay
+    */
+  private def retryDue(failed: LocalMirror.Failed): Unit =
+    def due = state.synchronized:
+      if pendingRetry.exists(_._1 eq failed) then pendingRetry = None
+      !closed.get() && running.isEmpty && failedTarget.exists(_ eq failed)
+    if due then
+      given ExecutionContext = LocalMirror.retryContext
+      Future(refresh()).failed.foreach: e =>
+        logger.debug(s"Mirror of ${index.name}: the refresh retrying a failed download failed: $e")
+        state.synchronized:
+          if !closed.get() && running.isEmpty && failedTarget.exists(_ eq failed) && pendingRetry.isEmpty then
+            scheduleRetryLocked(failed, LocalMirror.retryDelay(failed.failures))
 
   /** A local input for `name` (`Right`), or the entry to read it remotely by (`Left`). Not `locked`: a name of the
     * shown commit opens its local file with no Aspen access, or, if it is not local (a commit shown before it is),
@@ -650,12 +686,16 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
     try removeIfUnused(id)
     catch case NonFatal(e) => logger.warn(s"Mirror of ${index.name}: could not remove the local copy of $id: $e")
 
-  /** Idempotent. Stops starting downloads, the running target's later calls included; files in flight stop at their
-    * next chunk and are deleted: nothing is written to the mirror folder once this has begun
+  /** Idempotent. Stops starting downloads, the running target's later calls and a pending retry included; files in
+    * flight stop at their next chunk and are deleted: nothing is written to the mirror folder once this has begun
     */
   def close(): Unit =
     if closed.compareAndSet(false, true) then
-      state.synchronized(running).foreach(_.cancel())
+      val target = state.synchronized:
+        pendingRetry.foreach(_._2())
+        pendingRetry = None
+        running
+      target.foreach(_.cancel())
       val d = downloaderRef
       if d != null then d.cancelPending()
       val s = storeRef
@@ -699,6 +739,23 @@ object LocalMirror:
     if name.startsWith(IndexFileNames.SEGMENTS + "_") then
       scala.util.Try(SegmentInfos.generationFromSegmentsFileName(name)).toOption
     else None
+
+  /** The name of the retry pool's threads */
+  val RetryThreadName = "lucene-aspen-mirror-retry"
+
+  /** Runs the blocking work of the retries the shared timer fires (a mirror's refresh, an NRT reader manager's restart
+    * of a checkpoint download): never on the timer's thread, nor on a directory's execution context, which may be the
+    * one Aspen runs on and must not block. Process-wide, four daemon threads at most, which end when idle (crash-only:
+    * nothing stops it). At most one retry is pending per mirror or manager, so its queue stays bounded
+    */
+  private[lucene] lazy val retryContext: ExecutionContext =
+    val pool = new java.util.concurrent.ThreadPoolExecutor(4, 4, 10L, TimeUnit.SECONDS,
+      new java.util.concurrent.LinkedBlockingQueue[Runnable](), r =>
+        val t = new Thread(r, RetryThreadName)
+        t.setDaemon(true)
+        t)
+    pool.allowCoreThreadTimeOut(true)
+    ExecutionContext.fromExecutor(pool)
 
   /** How often `waitUntilLocal` checks whether the point it waits for is local */
   private val PollInterval = FiniteDuration(50, java.util.concurrent.TimeUnit.MILLISECONDS)

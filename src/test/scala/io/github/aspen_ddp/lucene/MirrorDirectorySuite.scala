@@ -490,6 +490,8 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               val n = generation(d)
               @volatile var now = 0L
               m.nanoTime = () => now
+              // Only the listings below retry: the mirror's own retries, on the real clock, are off
+              m.scheduleRetry = (_, _) => () => ()
               m.beforeTempWrite = () => throw new IOException("disk full (injected)")
               commit(w, "b", 4)
               // Whether a listAll started a download; waits for it to fail
@@ -848,6 +850,90 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
             val reader = DirectoryReader.open(d)
             try count(reader, "a") should be (5)
             finally reader.close()
+
+  atest("a target held by the floor becomes local once space is free, with nothing listing the directory"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val floor = new AtomicLong(usableSpace(root) * 2 + (1L << 30))
+        val r = remote(index)
+        withDirs(r):
+          val d = floored(index, root, floor)
+          withDirs(d):
+            val m = mirrorOf(d)
+            val w = new IndexWriter(r, config())
+            try commit(w, "a", 5)
+            finally w.close()
+            // The only listing: it makes the newest commit the target, which the floor holds back
+            d.listAll()
+            eventually:
+              m.heldByFloor should be (true)
+              m.downloading should be (false)
+            floor.set(0L)
+            // No listAll, refresh or waitUntilLocal from here: the mirror retries on its own, after its back-off
+            eventually:
+              generation(d) should be (SegmentInfos.readLatestCommit(r).getGeneration)
+              allLocal(d) should be (true)
+            m.heldByFloor should be (false)
+            val reader = DirectoryReader.open(d)
+            try count(reader, "a") should be (5)
+            finally reader.close()
+
+  atest("a mirror on the Aspen system's own serial context retries a held target without blocking that context"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val floor = new AtomicLong(usableSpace(root) * 2 + (1L << 30))
+        val r = remote(index)
+        withDirs(r):
+          // The suite's serial context, the in-memory Aspen system's: a retry that blocked it would stall Aspen
+          val d = AspenDirectory.open(index, opts.copy(mirror = Some(MirrorOptions(root,
+            minFreeBytes = () => floor.get))))(using executionContext)
+          withDirs(d):
+            val m = mirrorOf(d)
+            val w = new IndexWriter(r, config())
+            try commit(w, "a", 5)
+            finally w.close()
+            d.listAll()
+            eventually:
+              m.heldByFloor should be (true)
+              m.downloading should be (false)
+            floor.set(0L)
+            eventually:
+              allLocal(d) should be (true)
+            val reader = DirectoryReader.open(d)
+            try count(reader, "a") should be (5)
+            finally reader.close()
+
+  atest("a mirror closed while a retry is pending downloads nothing afterwards"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try
+            commit(w, "a", 3)
+            val d = mirrored(index, root)
+            val m = mirrorOf(d)
+            try
+              m.beforeTempWrite = () => throw new IOException("disk full (injected)")
+              commit(w, "b", 4)
+              d.listAll()
+              eventually:
+                m.downloadsStarted should be > (0L)
+                m.downloading should be (false)
+              // A retry is pending (1 s); one that ran now would succeed and write files
+              m.beforeTempWrite = () => ()
+            finally d.close()
+            val started = m.downloadsStarted
+            val sub = os.list(root).head
+            val names = os.list(sub).map(_.last).toSet
+            Thread.sleep(3000)
+            m.downloadsStarted should be (started)
+            m.downloading should be (false)
+            os.list(sub).map(_.last).toSet should be (names)
+          finally w.close()
 
   /** A file system of this test's own, with the usable space it is given: no other test's reservations or writes
     * touch it

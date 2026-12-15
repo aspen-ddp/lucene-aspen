@@ -308,8 +308,10 @@ object LeaseManager:
   /** The name of the timer thread below, which outlives every directory (crash-only: nothing stops it) */
   val ThreadName = "lucene-aspen-lease-renewal"
 
-  /** Fires the renewals of every lease of the process; a renewal itself runs on the manager's execution context */
-  private lazy val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor: r =>
+  /** The process's shared timer: fires the renewals of every lease, and the retries of mirrors' failed downloads. What
+    * it fires runs on its owner's execution context, never on the timer's thread
+    */
+  private[lucene] lazy val timer: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor: r =>
     val t = new Thread(r, ThreadName)
     t.setDaemon(true)
     t

@@ -1,7 +1,7 @@
 package io.github.aspen_ddp.lucene
 
-import io.github.aspen_ddp.lucene.impl.{CheckpointMeta, CheckpointView, FileEntry, FloorHeld, NrtCheckpoint, NrtChoice,
-  Shown}
+import io.github.aspen_ddp.lucene.impl.{Cancelled, CheckpointMeta, CheckpointView, FileEntry, FloorHeld, LeaseManager,
+  LocalMirror, NrtCheckpoint, NrtChoice, Shown}
 import org.apache.lucene.index.{CorruptSegmentInfoException, DirectoryReader, FilterDirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
   SegmentReader, StandardDirectoryReader}
 import org.apache.lucene.search.ReferenceManager
@@ -14,7 +14,7 @@ import java.io.{FileNotFoundException, IOException}
 import java.nio.ByteBuffer
 import java.nio.file.NoSuchFileException
 import java.util.UUID
-import java.util.concurrent.{ConcurrentHashMap, ExecutorService}
+import java.util.concurrent.{ConcurrentHashMap, ExecutorService, ScheduledFuture, TimeUnit}
 import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ExecutionContext, Future}
@@ -39,9 +39,11 @@ import scala.util.{Failure, Success}
   * say) is tried again at the next refresh. A winner is shown at once instead, reading remotely what is not local, with
   * its download started in the background: with `MirrorOptions.showBeforeLocal`; while the free-space floor holds the
   * download back (a commit once the mirror, held, shows it; a checkpoint whose download fails `FloorHeld`), as the
-  * floor makes reads remote, never stale; and by the constructor, which never waits for a download. A commit is shown
-  * once the refresh's `listAll` has made the mirror show it. A checkpoint's local copies are held from the sweep while
-  * it downloads and while a reader on it is open. `waitUntilLocal` waits until the point shown is local.
+  * floor makes reads remote, never stale; and by the constructor, which never waits for a download. A background or
+  * held checkpoint download that fails is restarted on its own after the mirror's back-off while the checkpoint is
+  * shown and not local. A commit is shown once the refresh's `listAll` has made the mirror show it. A checkpoint's
+  * local copies are held from the sweep while it downloads and while a reader on it is open. `waitUntilLocal` waits
+  * until the point shown is local.
   *
   * `executor`, if given, opens segment readers in parallel. Nothing depends on close: a reader's open files are
   * registered under `directory`'s lease, which expires on its own. See docs/Design.md
@@ -80,11 +82,22 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
     */
   private val pointIds = new ConcurrentHashMap[DirectoryReader, Set[UUID]]()
 
-  /** A checkpoint's download started in the background (with `showFirst`) */
-  private final case class Download(key: (Long, Long), files: Seq[(String, FileEntry)], result: Future[Unit])
+  /** A checkpoint's download started in the background (with `showFirst`), or held by the floor; `failures`: how many
+    * downloads of the same checkpoint failed in a row just before it
+    */
+  private final case class Download(key: (Long, Long), files: Seq[(String, FileEntry)], result: Future[Unit],
+                                    failures: Int)
 
-  /** The download of the newest checkpoint shown before it was local, which `waitUntilLocal` restarts if it failed */
+  /** The download of the newest checkpoint shown before it was local, which `waitUntilLocal` restarts if it failed, and
+    * which is restarted on its own after the mirror's back-off
+    */
   @volatile private var checkpointDownload: Option[Download] = None
+
+  /** The restart scheduled for a failed `checkpointDownload`, at most one. Guarded by `restartLock` */
+  private var pendingRestart: Option[ScheduledFuture[?]] = None
+  private val restartLock = new Object
+
+  @volatile private var managerClosed = false
 
   /** Whether a checkpoint download held back by the free-space floor has been logged at info since the last checkpoint
     * download that succeeded: later holds log at debug, so a hold is not logged at every refresh
@@ -120,6 +133,10 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
 
   /** Releases every hold on local copies: a reader still acquired reads its files on, remotely once they are gone */
   override protected def afterClose(): Unit =
+    managerClosed = true
+    restartLock.synchronized:
+      pendingRestart.foreach(_.cancel(false))
+      pendingRestart = None
     localHolds.asScala.toVector.foreach: release =>
       localHolds.remove(release)
       release()
@@ -229,11 +246,13 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
           else
             downloadFailure(record) match
               case Some(f: FloorHeld) =>
-                // Shown at once, read remotely: the floor makes reads remote, never stale. `waitUntilLocal` restarts
-                // the download, as it would a background one that failed
+                // Shown at once, read remotely: the floor makes reads remote, never stale. The download is restarted
+                // after a back-off, or by `waitUntilLocal`, as a background one that failed is
                 val key = (record.epoch, record.version)
-                checkpointDownload = Some(Download(key, record.files, Future.failed(f)))
+                val held = Download(key, record.files, Future.failed(f), failuresBefore(key))
+                checkpointDownload = Some(held)
                 logFloorHold(key, f)
+                scheduleRestart(held)
                 None
               case other => other
         failure match
@@ -249,20 +268,63 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
           release()
           throw e
 
-  /** Starts the download of `record`'s files in the background; its failure is logged, and `waitUntilLocal` restarts
-    * it. `AlreadyClosedException` if the directory is closed
+  /** Starts the download of `record`'s files in the background; its failure is logged, and it is restarted after a
+    * back-off (`scheduleRestart`) or by `waitUntilLocal`. `AlreadyClosedException` if the directory is closed
     */
   private def startDownload(record: NrtCheckpoint): Unit =
     startDownload((record.epoch, record.version), record.files)
 
   private def startDownload(key: (Long, Long), files: Seq[(String, FileEntry)]): Unit =
+    val failures = failuresBefore(key)
     val result = directory.downloadLocal(files)
-    checkpointDownload = Some(Download(key, files, result))
+    val download = Download(key, files, result, failures)
+    checkpointDownload = Some(download)
     result.onComplete {
       case Success(_) => floorHoldLogged = false
-      case Failure(f: FloorHeld) => logFloorHold(key, f)
-      case Failure(e) => logger.info(s"The download of NRT checkpoint $key of $directory failed; it is read remotely: $e")
+      case Failure(e: Cancelled) =>
+        logger.info(s"The download of NRT checkpoint $key of $directory was cancelled; it is read remotely: $e")
+      case Failure(f: FloorHeld) =>
+        logFloorHold(key, f)
+        scheduleRestart(download)
+      case Failure(e) =>
+        logger.info(s"The download of NRT checkpoint $key of $directory failed; it is read remotely: $e")
+        scheduleRestart(download)
     }(using ExecutionContext.parasitic)
+
+  /** How many downloads of checkpoint `key` failed in a row, as `checkpointDownload` says */
+  private def failuresBefore(key: (Long, Long)): Int =
+    checkpointDownload.filter(d => d.key == key && d.result.value.exists(_.isFailure)).fold(0)(_.failures + 1)
+
+  /** Schedules a restart of the failed `download` after the mirror's back-off for its failures in a row, on the
+    * process's shared timer, replacing any restart pending. Nothing if the manager closed or `download` is no longer
+    * the newest
+    */
+  private def scheduleRestart(download: Download): Unit =
+    val delay = LocalMirror.retryDelay(download.failures + 1)
+    restartLock.synchronized:
+      if !managerClosed && checkpointDownload.exists(_ eq download) then
+        pendingRestart.foreach(_.cancel(false))
+        // Off the timer's thread and the directory's context, as the mirror's retries run
+        val restart: Runnable = () => LocalMirror.retryContext.execute(() => restartIfStillShown(download))
+        pendingRestart = Some(LeaseManager.timer.schedule(restart, delay.toNanos, TimeUnit.NANOSECONDS))
+
+  /** Restarts the failed `download`, unless the manager closed, another download replaced it, the checkpoint is no
+    * longer shown, or its files are local
+    */
+  private def restartIfStillShown(download: Download): Unit =
+    def shown: Boolean =
+      try
+        val reader = acquire()
+        try Option(sources.get(reader)).exists:
+          case Shown.Checkpoint(epoch, version, _) => (epoch, version) == download.key
+          case _ => false
+        finally release(reader)
+      catch case _: AlreadyClosedException => false
+    try
+      if !managerClosed && checkpointDownload.exists(_ eq download) && shown &&
+        !directory.isLocal(download.files.map(_._2.fileId).toSet)
+      then startDownload(download.key, download.files)
+    catch case NonFatal(e) => logger.debug(s"Could not restart the download of NRT checkpoint ${download.key}: $e")
 
   /** Logs a checkpoint download held back by the floor: at info once per hold, at debug until a download succeeds */
   private def logFloorHold(key: (Long, Long), f: FloorHeld): Unit =
