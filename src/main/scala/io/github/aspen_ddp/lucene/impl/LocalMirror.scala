@@ -321,6 +321,23 @@ final class LocalMirror(index: AspenIndex, table: FileTable, leases: LeaseManage
   def refresh(): Unit =
     if !closed.get() then advance(list().toMap)
 
+  /** Shows the newest commit of the table at once, local or not, if it is newer than the shown one: parsed as `start`
+    * parses without `waitOnOpen` (local copies of the files parsing needs, Aspen for the rest) and made the download
+    * target if it is not local, whatever `showBeforeLocal` is. For a directory that has just taken `write.lock`: no
+    * other writer can commit while it holds the lock, so the newest commit is the one a writer here appends to, and
+    * every reader of "the latest commit" through this directory sees it. Readers already open keep their commit. Throws
+    * if the newest commit cannot be parsed, so that the caller never proceeds with an older commit shown
+    */
+  def showNewest(): Unit =
+    if !closed.get() then
+      val listing = list().toMap
+      newest(listing.keys).foreach: (name, generation) =>
+        if generation > state.synchronized(generationOf(shownCommit)) then
+          val c = parse(name, generation, listing, remote = true)
+          if !(isComplete(c) && showIfLocal(c)) then
+            showBeforeLocal(c)
+            want(name, generation, listing)
+
   /** Waits until every file id of `point()` is local, polling every `PollInterval` and calling `nudge` every
     * `NudgeInterval` while it waits; whether they are. `point` is asked at each poll, so the wait follows a point shown
     * meanwhile; `None` from it ends the wait with false. False once `timeout` has passed, at once while the latest

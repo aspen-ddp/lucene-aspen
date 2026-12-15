@@ -565,7 +565,8 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   shown commit is itself not local (`waitOnOpen = false` opened it before it was local), it is instead shown by that
   `listAll`: a commit not local yet is no less local than the one shown, and its files are live, while the shown
   commit's may be deleted and reclaimed meanwhile, which would leave `listAll` naming files no reader can open. So
-  "shown once local" applies only while the shown commit is local. Such a commit is parsed as *Parsing a commit*
+  "shown once local" applies only while the shown commit is local, and until the directory takes `write.lock` (see *A
+  writer sees the newest commit*). Such a commit is parsed as *Parsing a commit*
   describes, reading what is not local from Aspen, and becomes the target; if that parse fails it is only made the
   target (logged at warn, unless the commit was deleted meanwhile), and shown once local. A shown commit that is not
   local yet and is not downloading (its target failed) is made the target again by the next `listAll`, after the
@@ -630,6 +631,21 @@ that prefers a local copy at a point of its choosing, rather than in `open`, wai
   (hiding it could make it start a new index and delete the real one's files). Mirroring continues in the background:
   the shown commit and the target are still tracked and each `listAll` still downloads the newest commit, so a lagging
   mirror reader that takes the lock over fills in its copy, reading remotely meanwhile.
+- **A writer sees the newest commit (implemented).** Taking `write.lock` makes the mirror show the newest commit at
+  that moment, local or not, whatever `showBeforeLocal` is (`LocalMirror.showNewest`, called by `obtainLock` once the
+  fence is taken): it is parsed as a commit shown before it is local is (*Parsing a commit*), shown, and made the
+  download target if it is not local. Once this directory holds the lock no other writer can commit, so that commit is
+  the one any writer here appends to, and every reader of "the latest commit" through this directory
+  (`SegmentInfos.readLatestCommit`, `DirectoryReader.listCommits`), locked or not, during the lock or after it is
+  released, agrees with the writer. Without it, a mirror with `showBeforeLocal = false` whose newest commit is still
+  downloading would show the older commit to every unlocked reader while an `IndexWriter` opened the newest: a user
+  that reads the latest commit, takes and releases the lock, then opens a writer (or passes a commit it listed to
+  `IndexWriterConfig.setIndexCommit`) would act on two commits. If the newest commit cannot be parsed, `obtainLock`
+  releases the lock it took and fails `LockObtainFailedException`, so no writer proceeds with an older commit shown.
+  The shown generation only grows. Readers already open on the older commit keep it (their inputs stay open, and its
+  files are swept only once no input has them open, as for any superseded commit). The cost: serve-first-off's
+  "nothing shown that is not local" yields, for this one commit, to the writer, which reads it from Aspen anyway until
+  it is local. Remote mode, and a mirror already showing the newest commit, are unchanged.
 - **Write-through.** In mirror mode `AspenIndexOutput` writes each flush to a local temporary file before sending it
   to Aspen, and once `close` has completed the entry in Aspen it fsyncs and renames that file, so a local copy is named
   only after the file is complete in Aspen. A local failure (disk full, I/O error) is logged and the temporary file

@@ -168,7 +168,10 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   /** Fails `LockObtainFailedException` at once if this directory holds the lock already. Otherwise it may take over a
     * fence this instance left unreleased, since no live lock of this directory holds it (see `Fence.obtain`). The
     * lock is taken with the directory's `lockToken`, read once per call: a lock stored at a higher token fails
-    * `LockSuperseded` at once, never waiting `lockWait`; one at a lower token is taken at once from its holder
+    * `LockSuperseded` at once, never waiting `lockWait`; one at a lower token is taken at once from its holder.
+    * Taking `write.lock` on a mirror directory makes the mirror show the newest commit, local or not
+    * (`LocalMirror.showNewest`); if that commit cannot be parsed the lock is released and this fails
+    * `LockObtainFailedException`
     */
   override def obtainLock(name: String): Lock =
     ensureOpen()
@@ -206,6 +209,19 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
         try wrapped.close() catch case NonFatal(e) => logger.warn(s"Could not release the writer lock of ${index.name}: $e")
         throw new AlreadyClosedException(s"AspenDirectory(${index.name}) is closed")
       reclaimer.start()
+      // A writer appends to the newest commit: a mirror shows it now, local or not, so that every reader of the latest
+      // commit through this directory agrees with the writer, during the lock and after it
+      mirror.foreach: m =>
+        try m.showNewest()
+        catch
+          case e: Throwable =>
+            try wrapped.close()
+            catch case NonFatal(c) => logger.warn(s"Could not release the writer lock of ${index.name}: $c")
+            e match
+              case NonFatal(other) =>
+                throw new LockObtainFailedException(
+                  s"Lock $name of ${index.name} was released: the newest commit could not be shown: $other", other)
+              case fatal => throw fatal
       wrapped
     else
       new Lock:

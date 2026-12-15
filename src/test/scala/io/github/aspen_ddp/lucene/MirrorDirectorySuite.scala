@@ -2,9 +2,11 @@ package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.lucene.impl.{Blocking, LeaseManager, LocalIndexInput, SwitchingIndexInput}
 import org.apache.lucene.document.{Document, Field, StringField}
-import org.apache.lucene.index.{DirectoryReader, IndexWriter, IndexWriterConfig, SegmentInfos, SerialMergeScheduler, Term}
+import org.apache.lucene.index.{DirectoryReader, IndexFileNames, IndexWriter, IndexWriterConfig, SegmentInfos, SerialMergeScheduler,
+  Term}
 import org.apache.lucene.search.{IndexSearcher, TermQuery}
-import org.apache.lucene.store.{DataAccessHint, FilterIndexInput, IOContext, MemorySegmentAccessInput}
+import org.apache.lucene.store.{DataAccessHint, FilterIndexInput, IOContext, LockObtainFailedException,
+  MemorySegmentAccessInput}
 import org.scalatest.concurrent.Eventually.*
 import org.scalatest.time.{Millis, Seconds, Span}
 
@@ -1189,6 +1191,106 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
                   allLocal(d) should be (true)
               finally gate.open()
           finally w.close()
+
+  /** The generation of the newest commit as `SegmentInfos` and `listCommits` read it from `d`, which must agree */
+  private def latestGeneration(d: AspenDirectory): Long =
+    val g = SegmentInfos.readLatestCommit(d).getGeneration
+    DirectoryReader.listCommits(d).asScala.last.getGeneration should be (g)
+    g
+
+  atest("with showBeforeLocal false, taking write.lock shows the newest commit before it is local"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        val w = new IndexWriter(r, config())
+        withDirs(r):
+          val gate = new Gate
+          try
+            commit(w, "a", 3)
+            val older = SegmentInfos.readLatestCommit(r).getGeneration
+            val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false)
+            withDirs(d):
+              eventually:
+                d.listAll()
+                allLocal(d) should be (true)
+              val reader = DirectoryReader.open(d)
+              try
+                // Another writer commits; the new commit's downloads are held, so the mirror keeps the older one shown
+                mirrorOf(d).beforeFile = gate.hook
+                commit(w, "b", 4)
+                w.close()
+                val newest = SegmentInfos.readLatestCommit(r).getGeneration
+                newest should be > older
+                latestGeneration(d) should be (older)
+                // Taking the write lock shows the newest commit, though it is not local
+                val lock = d.obtainLock(IndexWriter.WRITE_LOCK_NAME)
+                try
+                  generation(d) should be (newest)
+                  latestGeneration(d) should be (newest)
+                finally lock.close()
+                latestGeneration(d) should be (newest)
+                segmentsIn(d.listAll()) should be (Set(IndexFileNames.fileNameFromGeneration("segments", "", newest)))
+                allLocal(d) should be (false)
+                // A writer opens that commit, as every reader of the last commit now does
+                val seen = SegmentInfos.readLatestCommit(d)
+                val writer = new IndexWriter(d, config().setOpenMode(IndexWriterConfig.OpenMode.APPEND))
+                try
+                  val nrt = DirectoryReader.open(writer)
+                  try
+                    nrt.numDocs should be (7)
+                    count(nrt, "b") should be (4)
+                  finally nrt.close()
+                  seen.getGeneration should be (newest)
+                finally writer.close()
+                // The reader opened on the older commit still reads all its documents
+                reader.numDocs should be (3)
+                count(reader, "a") should be (3)
+                val stored = reader.storedFields()
+                val ids = (0 until reader.maxDoc()).map(i => stored.document(i).get("id")).toSet
+                ids should be ((0 until 3).map(i => s"a-$i").toSet)
+                gate.open()
+                eventually:
+                  d.listAll()
+                  allLocal(d) should be (true)
+              finally reader.close()
+          finally
+            gate.open()
+            w.close()
+
+  atest("taking write.lock on a mirror fails, and leaves the lock free, if the newest commit cannot be parsed"):
+    newIndex().flatMap: index =>
+      blockingly:
+        val root = os.temp.dir()
+        val r = remote(index)
+        withDirs(r):
+          val w = new IndexWriter(r, config())
+          try commit(w, "a", 3)
+          finally w.close()
+          val d = serveFirst(index, root, waitOnOpen = false, showBeforeLocal = false)
+          withDirs(d):
+            eventually:
+              d.listAll()
+              allLocal(d) should be (true)
+            val shownBefore = generation(d)
+            // A newest segments_N that is not a commit: written by another directory holding the lock
+            val corrupt = "segments_z"
+            val held = r.obtainLock(IndexWriter.WRITE_LOCK_NAME)
+            try
+              val out = r.createOutput(corrupt, IOContext.DEFAULT)
+              try out.writeBytes(Array.fill[Byte](64)(7), 64)
+              finally out.close()
+              r.sync(java.util.List.of(corrupt))
+            finally held.close()
+            val failure = the [LockObtainFailedException] thrownBy d.obtainLock(IndexWriter.WRITE_LOCK_NAME)
+            failure.getMessage should include ("newest commit could not be shown")
+            generation(d) should be (shownBefore)
+            // The lock is free: another directory takes it at once (lockWait is zero), and so does this one after
+            val again = r.obtainLock(IndexWriter.WRITE_LOCK_NAME)
+            try r.deleteFile(corrupt)
+            finally again.close()
+            d.obtainLock(IndexWriter.WRITE_LOCK_NAME).close()
+            generation(d) should be (shownBefore)
 
   /** A directory with three commits, opened with `waitOnOpen = false` and its downloads held by `gate` */
   private def heldOpen(index: AspenIndex, r: AspenDirectory, gate: Gate,
