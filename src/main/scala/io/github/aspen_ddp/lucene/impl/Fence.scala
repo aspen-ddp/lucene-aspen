@@ -19,7 +19,7 @@ final case class FenceHolder(pointer: DataObjectPointer, revision: ObjectRevisio
   /** Makes `tx` commit only while the fence is still at the holder's revision: a holder that was taken over aborts */
   def guard(tx: Transaction): Unit = tx.sharedLockRevision(pointer, revision)
 
-/** Writer locks, each a fence object as in amoeba-disk: a takeover overwrites it with the next epoch, so every
+/** Writer locks, each a fence object as in amoebadisk: a takeover overwrites it with the next epoch, so every
   * transaction of the previous holder that shared-locks the fence revision it took aborts. See "Writing and
   * committing" in docs/Design.md
   */

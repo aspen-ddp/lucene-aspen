@@ -127,7 +127,7 @@ anew may give them again.
   `WriterFenced` and its file stays `Writing`; it never completes unfenced. Conversely an output created before this
   directory obtained `write.lock` holds no fence and stays unfenced for its whole life, even once the lock is held.
   Lucene's `IndexWriter` always obtains the lock before it creates any output, so this does not arise with it.
-- Each lock is a fence object, as in amoeba-disk (`Fence.obtain`, `AspenLock`). Its first use allocates the fence
+- Each lock is a fence object, as in amoebadisk (`Fence.obtain`, `AspenLock`). Its first use allocates the fence
   DataObject (epoch 0, released) and inserts its pointer under the lock's name in the `locks` tree in one transaction
   (`requireDoesNotExist`); a racing first use re-reads and uses the winner's. Taking the lock overwrites the fence with
   `epoch + 1`, the instance id and `released = false`, requiring the revision read, so two racing takeovers cannot both

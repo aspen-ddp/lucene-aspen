@@ -9,7 +9,7 @@ through a block cache, safe deletion through per-file reader registrations, pass
 **Architecture:** Each index is a registered root KeyValue object holding config and five TKVL trees (locks,
 files, chunks, pending deletions, leases). Files are sequences of fixed-size chunk DataObjects written by appends;
 each file also has a small readers KeyValue object in which every directory instance that has the file open holds
-a key. Every `AspenDirectory` instance renews one lease key; the writer's lock is an amoeba-disk-style fence whose
+a key. Every `AspenDirectory` instance renews one lease key; the writer's lock is an amoebadisk-style fence whose
 revision every writer metadata transaction shared-locks; a reclaimer in the writer frees a deleted file by
 freeing its readers object under a `FullContentLock` on empty content, so deletion safety rests on transaction
 collisions, not clocks.
@@ -262,7 +262,7 @@ in the spec (revised 2026-12-11).
     DirectoryOptions)(using ExecutionContext): Future[FenceHolder]` — creates the lock's fence DataObject and
     locks-tree entry on first use (one transaction), then takes it by overwriting with `epoch + 1`, own instance
     id, `released = false`, allowed only if it is `released` or the owner's lease is absent or expired (settled
-    reads); otherwise fails `LockObtainFailedException`. Pattern: amoeba-disk `DiskCatalog.takeOwnership`.
+    reads); otherwise fails `LockObtainFailedException`. Pattern: amoebadisk `DiskCatalog.takeOwnership`.
   - `final class AspenLock(holder: FenceHolder, index: AspenIndex, ...) extends org.apache.lucene.store.Lock`:
     `ensureValid()` settled-reads the fence and throws `WriterFenced` if its revision differs from
     `holder.revision` or the lease is lost; `close()` overwrites the fence with `released = true` (guarded by the

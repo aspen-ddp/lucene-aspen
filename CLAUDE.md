@@ -26,7 +26,7 @@ with its own tests and `docs/Design.md` update, when that project needs it; then
   `io.github.aspen_ddp.aspen`
 - Aspen's invariants apply to every transaction. Read its root `CLAUDE.md` first (the pin rule, one update per object per
   transaction, storing the pointer of every object allocated), then its `client/CLAUDE.md` and `client/tkvl/CLAUDE.md`
-- The writer fence follows amoeba-disk (`../amoebadisk`, `Fence.scala`, `OwnerLease.scala`, `BlockCommitter.scala`)
+- The writer fence follows amoebadisk (`../amoebadisk`, `Fence.scala`, `OwnerLease.scala`, `BlockCommitter.scala`)
 - Shared libraries (scaffeine, scribe, os-lib) come with Aspen, in its versions. `build.sbt` lists only what Aspen does not
   use
 

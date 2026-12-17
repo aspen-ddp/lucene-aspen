@@ -159,7 +159,7 @@ instance updates only its own lease key and its own keys in readers objects. Col
 
 ### Commit, rename and the writer lock
 
-- Locks follow amoeba-disk's proven pattern (`Fence.scala`, `OwnerLease.scala` in `../amoebadisk`): each lock
+- Locks follow amoebadisk's proven pattern (`Fence.scala`, `OwnerLease.scala` in `../amoebadisk`): each lock
   name has a small **fence** DataObject holding an epoch, the owner's instance id and a `released` flag. Lucene
   and its conformance tests take locks under arbitrary names, so fences live in the locks tree; only
   `IndexWriter.WRITE_LOCK_NAME` (`write.lock`) fences the writer's transactions.
@@ -169,7 +169,7 @@ instance updates only its own lease key and its own keys in readers objects. Col
   fails once the fence has changed or the instance's lease is lost. `Lock.close()` marks the fence `released`.
 - **Fencing:** every writer transaction (create, chunk allocation, close, rename, delete, reclaim) carries a
   a shared revision lock on the fence (`tx.sharedLockRevision`) at the revision the writer took it at, as
-  amoeba-disk's `BlockCommitter` does.
+  amoebadisk's `BlockCommitter` does.
   Lease renewals do not touch the fence, so they do not invalidate in-flight work; a takeover rewrites the
   fence, so every later transaction of the old writer aborts. Split brain is impossible regardless of clocks
   or pauses.
@@ -296,7 +296,7 @@ decided; where they differ, `Design.md` and the code are current.
 - Lease-based deletion instead of a fixed grace period (a fixed period breaks long-lived readers silently).
 - Per-file readers objects (the user's proposal) with one renewed lease per instance, replacing an earlier
   timestamp-and-margin rule: deletion safety comes from transaction collisions, not clocks.
-- Writer fencing via amoeba-disk's fence object and `tx.sharedLockRevision`; the writer's instance lease is its
+- Writer fencing via amoebadisk's fence object and `tx.sharedLockRevision`; the writer's instance lease is its
   heartbeat; fences for all lock names live in a locks tree.
 - Reclaimer runs in the writer instance.
 - Chunk pointers in a separate chunk-map tree, so file size has no metadata cap.
