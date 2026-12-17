@@ -21,12 +21,12 @@ with its own tests and `docs/Design.md` update, when that project needs it; then
   fixtures. **Rerun it after every Aspen change**, or this repository keeps building against the old jars
 - This is an ordinary user of Aspen, with no special access to its internals. If something needed is `private[aspen]`, it
   has to become public API in Aspen (adding it is in scope for this project); after such a change, run `sbt test` in
-  AmoebaFS, amoeba-disk and amoebagraph as Aspen's rules require. amoebagraph is under active development: test it
+  AmoebaFS, amoebadisk and amoebagraph as Aspen's rules require. amoebagraph is under active development: test it
   from a separate, clean branch (a git worktree of its main line), never its working checkout. Do not put code in a package under
   `io.github.aspen_ddp.aspen`
 - Aspen's invariants apply to every transaction. Read its root `CLAUDE.md` first (the pin rule, one update per object per
   transaction, storing the pointer of every object allocated), then its `client/CLAUDE.md` and `client/tkvl/CLAUDE.md`
-- The writer fence follows amoeba-disk (`../amoeba-disk`, `Fence.scala`, `OwnerLease.scala`, `BlockCommitter.scala`)
+- The writer fence follows amoeba-disk (`../amoebadisk`, `Fence.scala`, `OwnerLease.scala`, `BlockCommitter.scala`)
 - Shared libraries (scaffeine, scribe, os-lib) come with Aspen, in its versions. `build.sbt` lists only what Aspen does not
   use
 

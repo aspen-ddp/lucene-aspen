@@ -53,7 +53,7 @@ Lucene files need.
 - Scala 3, built with sbt, using Aspen as a library exactly as AmoebaFS does: `"io.github.aspen-ddp" %%
   "aspen" % "0.6-SNAPSHOT" % "compile->compile;test->test"`, published locally from `../aspen`. Public Aspen API
   only; no code under `io.github.aspen_ddp.aspen`. **Adding public API to Aspen is in scope:** whatever this
-  library needs is added to `../aspen` and republished (`sbt publishLocal`), then AmoebaFS, amoeba-disk and
+  library needs is added to `../aspen` and republished (`sbt publishLocal`), then AmoebaFS, amoebadisk and
   amoebagraph are re-tested as Aspen's rules require. amoebagraph is under active development, so it is tested
   from a separate, clean branch (a git worktree of its main line), never its working checkout. Copy AmoebaFS's `build.sbt` conventions (Scala version, test options, Aspen's test logging setup).
 - Aspen's invariants hold for every transaction (Aspen's root `CLAUDE.md`): the pin rule, each object updated
@@ -159,7 +159,7 @@ instance updates only its own lease key and its own keys in readers objects. Col
 
 ### Commit, rename and the writer lock
 
-- Locks follow amoeba-disk's proven pattern (`Fence.scala`, `OwnerLease.scala` in `../amoeba-disk`): each lock
+- Locks follow amoeba-disk's proven pattern (`Fence.scala`, `OwnerLease.scala` in `../amoebadisk`): each lock
   name has a small **fence** DataObject holding an epoch, the owner's instance id and a `released` flag. Lucene
   and its conformance tests take locks under arbitrary names, so fences live in the locks tree; only
   `IndexWriter.WRITE_LOCK_NAME` (`write.lock`) fences the writer's transactions.

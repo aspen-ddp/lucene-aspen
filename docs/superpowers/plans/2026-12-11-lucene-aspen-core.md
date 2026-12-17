@@ -51,7 +51,7 @@ in the spec (revised 2026-12-11).
   `codec.proto`); Aspen values inside are bytes in Aspen's encodings; every record carries `format_version = 1`.
 - Scala 3 quiet syntax; Scaffeine for caches; os-lib for local files. Crash-only: anything released on close also
   expires.
-- After any Aspen change: `sbt publishLocal` in `../aspen`, then `sbt test` in AmoebaFS, amoeba-disk and a clean
+- After any Aspen change: `sbt publishLocal` in `../aspen`, then `sbt test` in AmoebaFS, amoebadisk and a clean
   amoebagraph worktree of its main line (never its working checkout).
 - Each task updates `docs/Design.md` for the part it builds and removes that part's *(planned)* mark.
 
