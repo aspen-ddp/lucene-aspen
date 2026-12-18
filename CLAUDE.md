@@ -34,6 +34,9 @@ with its own tests and `docs/Design.md` update, when that project needs it; then
 - Targets Lucene 10.x; a checkout of the latest is at `../lucene` for reference (`lucene/core/.../store` for the
   `Directory` contract, `lucene/test-framework` for `BaseDirectoryTestCase`)
 - The `Directory` contract is defined by its javadoc and by `BaseDirectoryTestCase`; both must hold
+- Builds against Lucene 10.6.1 and runs on 10.5 and later: use no API newer than 10.5 without a fallback, and run
+  `sbt -Dlucene.test.version=10.5.2 test` as well as `sbt test` after a change that touches Lucene APIs
+  (`docs/Design.md`, "Operational requirements")
 
 ## Building and Testing
 - `sbt test`, or `sbt 'testOnly *TestName -- -z "test substring"'` for one test

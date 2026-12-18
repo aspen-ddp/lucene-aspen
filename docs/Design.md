@@ -1152,6 +1152,14 @@ objects those name would not be freed.
 
 ## Operational requirements
 
+- **Lucene versions.** The library builds against Lucene 10.6.1 and runs on 10.5 and later 10.x releases, so an
+  application can use it with the Lucene it already ships. It uses no API newer than 10.5 except to override
+  `IndexInput.isEfficientFor` (10.6) in its own inputs, which 10.5 never calls. Where 10.6 and 10.5 report the same
+  condition differently, it matches what both have: an unreadable `.si` file is a `CorruptSegmentInfoException` in
+  10.6 and the cause itself in 10.5, so the NRT reader recognises a freed file as the cause of any
+  `CorruptIndexException`. `sbt -Dlucene.test.version=10.5.2 test` runs the tests on 10.5.2 (still compiled against
+  10.6.1); `LuceneVersionSuite` checks the run is on that version. `sbt conformance/test` runs on 10.6.1 only, as
+  lucene-test-framework must match lucene-core.
 - **Aspen.** A running Aspen system and an `AspenClient` connected to it. The index's content allocator must be a pool
   (or allocation group) with a Replication or RandomAccessReedSolomon IDA; the metadata allocator may be any.
 - **Clocks and pauses.** Hosts' clocks agree well within `leaseExpiry - leaseRenewInterval` (25 s by default, e.g. via

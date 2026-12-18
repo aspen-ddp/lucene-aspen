@@ -675,7 +675,9 @@ class MirrorDirectorySuite extends LuceneAspenSuite:
               FilterIndexInput.unwrap(slice).asInstanceOf[MemorySegmentAccessInput].readInt(0))
             val contexts = Seq(IOContext.DEFAULT, IOContext.READONCE, IOContext.DEFAULT.withHints(DataAccessHint.RANDOM),
               IOContext.DEFAULT.withHints(DataAccessHint.SEQUENTIAL))
-            for i <- all; c <- contexts do i.isEfficientFor(c) should be (FilterIndexInput.unwrap(i).isEfficientFor(c))
+            // isEfficientFor arrived in Lucene 10.6: the tests also run on 10.5 (build.sbt, lucene.test.version)
+            if org.apache.lucene.util.Version.LATEST.minor >= 6 then
+              for i <- all; c <- contexts do i.isEfficientFor(c) should be (FilterIndexInput.unwrap(i).isEfficientFor(c))
             slice.readByte() should be (3.toByte)
             sliceOfSlice.readByte() should be (4.toByte)
             clone.seek(7)

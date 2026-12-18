@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene
 
 import io.github.aspen_ddp.lucene.impl.{Cancelled, CheckpointMeta, CheckpointView, FileEntry, FloorHeld, LeaseManager,
   LocalMirror, NrtCheckpoint, NrtChoice, Shown}
-import org.apache.lucene.index.{CorruptSegmentInfoException, DirectoryReader, FilterDirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
+import org.apache.lucene.index.{CorruptIndexException, DirectoryReader, FilterDirectoryReader, IndexFileNames, IndexNotFoundException, LeafReader, SegmentInfos,
   SegmentReader, StandardDirectoryReader}
 import org.apache.lucene.search.ReferenceManager
 import org.apache.lucene.store.{AlreadyClosedException, BufferedChecksumIndexInput, ByteBuffersDataInput,
@@ -459,11 +459,13 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
           case sr: SegmentReader if reuses(sr) => sr: LeafReader
         .asJava
 
-  /** Whether `e` reports a file that is gone: as thrown, or as the cause of an unreadable `.si` */
+  /** Whether `e` reports a file that is gone: as thrown, or as the cause of a `CorruptIndexException`. Lucene 10.6
+   *  wraps a `.si` file it cannot open in `CorruptSegmentInfoException`, a `CorruptIndexException`; 10.5 throws the
+   *  cause itself. Matching on the superclass, which both have, keeps the library running on both */
   private def isGone(e: IOException): Boolean =
     def missing(t: Throwable): Boolean = t.isInstanceOf[NoSuchFileException] || t.isInstanceOf[FileNotFoundException]
     e match
-      case c: CorruptSegmentInfoException => missing(c.getCause)
+      case c: CorruptIndexException => missing(c.getCause)
       case other => missing(other)
 
   private def track(reader: DirectoryReader, shown: Shown, ids: Option[Set[UUID]]): Unit =
