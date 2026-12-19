@@ -23,8 +23,8 @@ import scala.util.control.NonFatal
   * been published (the outcome is unknown), so it stays held as well until a later record commits. Refreshes run one
   * at a time; one whose point is unchanged publishes nothing. A failure, `WriterFenced` included, is thrown to the
   * caller; any failure of a writer whose fence has moved on, or whose lease is lost, is thrown as `WriterFenced` (the
-  * failure suppressed in it), a file of the point that the new writer deleted, say. `directory` is the one `writer` writes to, holding
-  * `write.lock`. Nothing depends on close: if the writer crashes its holds vanish with it
+  * failure suppressed in it), a file of the point that the new writer deleted, say. `directory` is the one `writer`
+  * writes to, holding `write.lock`. Nothing depends on close: if the writer crashes its holds vanish with it
   *
   * `userData`, if given, is called with each point's `SegmentInfos` as it is published, and its entries are added to
   * the user data the point carries (those of the writer's last commit; a key of the function wins). They are recorded
