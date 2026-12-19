@@ -708,21 +708,20 @@ small fenced transaction.
   which must hold `write.lock` (the record carries its fence epoch). It is a `ReferenceManager[DirectoryReader]` over
   the writer's NRT reader, opened with `DirectoryReader.open(writer, applyAllDeletes = true, writeAllDeletes = true)`
   and refreshed with `openIfChanged(old, writer, true)`, so deletions are in `.liv` files in Aspen rather than only in
-  the writer's memory; the writer's host can `acquire()` it to search the published point. The constructor publishes
-  the writer's current point. `publish()` (`maybeRefreshBlocking`) refreshes the reader and, if the point changed,
-  looks up every file's entry (all must be `Complete`, else `IOException`) and writes the record before the new reader
-  is shown, blocking until it commits. Calls run one at a time; a caller arriving while one runs waits, then publishes
-  the newest point. An unchanged point publishes nothing. There is no timer: the application's refresh cadence (or an
-  adapter's refresh hook) bounds the publish rate, as it bounds `SearcherManager` refreshes. A failure, `WriterFenced`
-  included, is thrown to the caller. A failure of a writer whose fence has moved on, whatever it is, is thrown as
-  `WriterFenced`, the original suppressed in it: after a takeover the new writer deletes the old one's unreferenced
-  files, so the old writer's next publish fails to open or look up a file of its point (a `NoSuchFileException`, or a
-  `CorruptIndexException` Lucene wraps it in), which would otherwise pass for a transient or corruption failure. The
-  fence is read (`Lock.ensureValid`) only once a publish has failed. A commit needs no publish: readers see commits
-  directly. The `IndexWriter` must
-  write straight to the `AspenDirectory`: a wrapper that keeps files out of Aspen (`NRTCachingDirectory`, say) makes
-  publishing fail loudly (`NoSuchFileException` or `IOException` when an entry is looked up), as readers elsewhere
-  could not open those files.
+  the writer's memory; the writer's host can `acquire()` it to search the published point. The constructor publishes the
+  writer's current point. `publish()` (`maybeRefreshBlocking`) refreshes the reader and, if the point changed, looks up
+  every file's entry (all must be `Complete`, else `IOException`) and writes the record before the new reader is shown,
+  blocking until it commits. Calls run one at a time; a caller arriving while one runs waits, then publishes the newest
+  point. An unchanged point publishes nothing. There is no timer: the application's refresh cadence (or an adapter's
+  refresh hook) bounds the publish rate, as it bounds `SearcherManager` refreshes. A failure, `WriterFenced` included,
+  is thrown to the caller. A failure of a writer whose fence has moved on, or whose lease is lost (`Lock.ensureValid`
+  fails either way), whatever it is, is thrown as `WriterFenced`, the original suppressed in it: after a takeover the
+  new writer deletes the old one's unreferenced files, so the old writer's next publish fails to open or look up a file
+  of its point (a `NoSuchFileException`, or a `CorruptIndexException` Lucene wraps it in), which would otherwise pass
+  for a transient or corruption failure. The fence is read (`Lock.ensureValid`) only once a publish has failed. A commit
+  needs no publish: readers see commits directly. The `IndexWriter` must write straight to the `AspenDirectory`: a
+  wrapper that keeps files out of Aspen (`NRTCachingDirectory`, say) makes publishing fail loudly (`NoSuchFileException`
+  or `IOException` when an entry is looked up), as readers elsewhere could not open those files.
 - **User data on a point.** `AspenNrtPublisher(writer, directory, userData = None)` takes an optional function
   `SegmentInfos => java.util.Map[String, String]`. For each point published, the record's `SegmentInfos` bytes are those
   of a clone of the point's infos whose user data is the point's own (the writer's last commit's) plus the function's

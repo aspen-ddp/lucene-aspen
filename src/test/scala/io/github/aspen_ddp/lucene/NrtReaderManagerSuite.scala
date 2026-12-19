@@ -2,7 +2,7 @@ package io.github.aspen_ddp.lucene
 
 import org.apache.lucene.document.{Document, Field, StringField}
 import org.apache.lucene.index.{DirectoryReader, FilterDirectoryReader, IndexNotFoundException, IndexReader, LeafReader, NotStandardDirectoryReader, IndexWriter, IndexWriterConfig, NoMergePolicy,
-  SegmentReader, SerialMergeScheduler, Term}
+  SegmentInfos, SegmentReader, SerialMergeScheduler, Term}
 import org.apache.lucene.search.{IndexSearcher, MatchAllDocsQuery}
 import org.apache.lucene.store.LockObtainFailedException
 
@@ -241,6 +241,57 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
             manager.maybeRefreshBlocking()
             (before, shown, manager.lastRefreshKeptBehind)
     yield res should be ((false, (10, false), false))
+
+  atest("a refresh meeting a second gone file keeps its reader behind, until a later refresh shows the newest point"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val dir = open(index)
+        try
+          val rd = open(index)
+          try
+            val iwc = () => config().setUseCompoundFile(false).setMergePolicy(NoMergePolicy.INSTANCE)
+            val writer = new IndexWriter(dir, iwc())
+            val kept =
+              try
+                val publisher = new AspenNrtPublisher(writer, dir)
+                try
+                  add(writer, "c", 5)
+                  writer.commit()
+                  withManager(rd): manager =>
+                    // A newer commit, and a checkpoint above it, both holding segment _1
+                    add(writer, "u", 5)
+                    writer.commit()
+                    add(writer, "v", 5)
+                    publisher.publish()
+                    // One of _1's files gone, from both: the checkpoint is skipped, then the commit is gone too
+                    dir.deleteFile(dir.listAll().find(inSegment("_1")).get)
+                    dir.reclaimNow()
+                    manager.maybeRefreshBlocking()
+                    val kept = (numDocs(manager), manager.lastRefreshKeptBehind)
+                    // A new writer, its commit and checkpoint without segment _1: both readable. The broken commit goes
+                    // first, or the new writer would delete its gone file again
+                    scala.util.Try(publisher.close())
+                    scala.util.Try(writer.rollback())
+                    dir.deleteFile(SegmentInfos.getLastCommitSegmentsFileName(dir.listAll()))
+                    val again = new IndexWriter(dir, iwc().setOpenMode(IndexWriterConfig.OpenMode.CREATE))
+                    try
+                      val published = new AspenNrtPublisher(again, dir)
+                      try
+                        add(again, "w", 5)
+                        again.commit()
+                        add(again, "x", 2)
+                        published.publish()
+                        manager.maybeRefreshBlocking()
+                        (kept, numDocs(manager), manager.lastRefreshKeptBehind)
+                      finally published.close()
+                    finally again.close()
+                finally scala.util.Try(publisher.close())
+              finally scala.util.Try(writer.rollback())
+            kept
+          finally rd.close()
+        finally dir.close()
+    yield res should be (((5, true), 7, false))
 
   atest("a refresh from a commit to a checkpoint with changed deletes succeeds"):
     for
