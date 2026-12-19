@@ -714,7 +714,12 @@ small fenced transaction.
   is shown, blocking until it commits. Calls run one at a time; a caller arriving while one runs waits, then publishes
   the newest point. An unchanged point publishes nothing. There is no timer: the application's refresh cadence (or an
   adapter's refresh hook) bounds the publish rate, as it bounds `SearcherManager` refreshes. A failure, `WriterFenced`
-  included, is thrown to the caller. A commit needs no publish: readers see commits directly. The `IndexWriter` must
+  included, is thrown to the caller. A failure of a writer whose fence has moved on, whatever it is, is thrown as
+  `WriterFenced`, the original suppressed in it: after a takeover the new writer deletes the old one's unreferenced
+  files, so the old writer's next publish fails to open or look up a file of its point (a `NoSuchFileException`, or a
+  `CorruptIndexException` Lucene wraps it in), which would otherwise pass for a transient or corruption failure. The
+  fence is read (`Lock.ensureValid`) only once a publish has failed. A commit needs no publish: readers see commits
+  directly. The `IndexWriter` must
   write straight to the `AspenDirectory`: a wrapper that keeps files out of Aspen (`NRTCachingDirectory`, say) makes
   publishing fail loudly (`NoSuchFileException` or `IOException` when an entry is looked up), as readers elsewhere
   could not open those files.
@@ -790,6 +795,13 @@ small fenced transaction.
   that was taken over, whose successor deleted its uncommitted files; readers then fall back to the last commit,
   losing the uncommitted documents. A gone file of a commit starts again too. A second gone file in one refresh keeps
   the current reader (the next refresh tries again); in the constructor it is thrown.
+- **Kept behind.** `lastRefreshKeptBehind` tells whether the last refresh that returned kept the current reader although
+  it chose a newer point it could not show: a second gone file, or in mirror mode a commit the mirror does not show yet
+  or a checkpoint not yet local (below). It is false after a refresh that showed the newest point or found nothing
+  newer, and before the first refresh. Lucene's `ReferenceManager` reports both kinds of kept reader alike (no new
+  reader, no failure), so a caller that answers waiters on refresh (a waiter for "a refresh that began after now", say)
+  reads it after its refresh to tell a refresh that reached the newest point from one that fell short and must be
+  retried.
 - **Mirror mode.** Over a mirror directory the newest commit in the choice is the file table's newest `segments_N`, not
   the commit the mirror shows, so a checkpoint built on commit N does not beat commit N+1 just because N+1 is still
   downloading; and a refresh shows a winner only once it is local, but for the two exceptions below (the constructor,

@@ -9,6 +9,7 @@ import scribe.Logging
 
 import java.io.IOException
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 /** The writer side of near-real-time visibility: at each refresh it publishes the `IndexWriter`'s point (its
   * `SegmentInfos` and the entry of every file) as the index's NRT checkpoint, which readers on other hosts open.
@@ -21,8 +22,9 @@ import scala.jdk.CollectionConverters.*
   * the latest checkpoint's files outlive merges while the writer lives. A point whose publish failed may still have
   * been published (the outcome is unknown), so it stays held as well until a later record commits. Refreshes run one
   * at a time; one whose point is unchanged publishes nothing. A failure, `WriterFenced` included, is thrown to the
-  * caller. `directory` is the one `writer` writes to, holding `write.lock`. Nothing depends on close: if the writer
-  * crashes its holds vanish with it
+  * caller; any failure of a writer whose fence has moved on is thrown as `WriterFenced` (the failure suppressed in it),
+  * a file of the point that the new writer deleted, say. `directory` is the one `writer` writes to, holding
+  * `write.lock`. Nothing depends on close: if the writer crashes its holds vanish with it
   *
   * `userData`, if given, is called with each point's `SegmentInfos` as it is published, and its entries are added to
   * the user data the point carries (those of the writer's last commit; a key of the function wins). They are recorded
@@ -55,7 +57,9 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory,
   def publish(): Unit = maybeRefreshBlocking()
 
   override protected def refreshIfNeeded(old: DirectoryReader): DirectoryReader =
-    val next = DirectoryReader.openIfChanged(old, writer, true)
+    val next =
+      try DirectoryReader.openIfChanged(old, writer, true)
+      catch case e: Throwable => throw fencedOr(e)
     if next != null then
       try publishPoint(infosOf(next))
       catch
@@ -95,7 +99,7 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory,
         case e: Throwable =>
           try writer.decRefDeleter(infos)
           catch case e2: Throwable => e.addSuppressed(e2)
-          throw e
+          throw fencedOr(e)
     try directory.publishCheckpoint(record)
     catch
       case e: (WriterFenced | CheckpointTooLarge | IllegalStateException | IllegalArgumentException) =>
@@ -111,7 +115,7 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory,
             possiblyPublished = infos :: possiblyPublished
             None
         release.foreach(releaseQuietly)
-        throw e
+        throw fencedOr(e)
     // A close while the record was being written has released the held points; this one is then released as well
     val release = synchronized:
       if closed then List(infos)
@@ -121,6 +125,20 @@ final class AspenNrtPublisher(writer: IndexWriter, directory: AspenDirectory,
         possiblyPublished = Nil
         previous
     release.foreach(releaseQuietly)
+
+  /** `e`, unless the writer has been fenced: then that `WriterFenced`, with `e` suppressed in it. A writer taken over
+    * fails for reasons of the takeover's making, such as a file of its point that the new writer deleted, which would
+    * otherwise look like a transient failure worth retrying. The fence is read only on such a failure
+    */
+  private def fencedOr(e: Throwable): Throwable = e match
+    case _: WriterFenced => e
+    case NonFatal(_) =>
+      directory.writerFenced() match
+        case Some(fenced) =>
+          fenced.addSuppressed(e)
+          fenced
+        case None => e
+    case _ => e
 
   private def recordOf(infos: SegmentInfos): NrtCheckpoint =
     val buffer = new ByteBuffersDataOutput()

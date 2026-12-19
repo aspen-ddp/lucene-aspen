@@ -225,6 +225,23 @@ class NrtReaderManagerSuite extends LuceneAspenSuite:
             (before.size, after.size, before.forall((n, k) => after.get(n).exists(_ eq k)))
     yield res should be ((1, 2, true))
 
+  atest("a refresh that shows the newest point, or finds nothing newer, has not kept its reader behind"):
+    for
+      index <- newIndex()
+      res <- blockingly:
+        withWriter(index): (_, writer, publisher, rd) =>
+          add(writer, "c", 5)
+          writer.commit()
+          withManager(rd): manager =>
+            val before = manager.lastRefreshKeptBehind
+            add(writer, "u", 5)
+            publisher.publish()
+            manager.maybeRefreshBlocking()
+            val shown = (numDocs(manager), manager.lastRefreshKeptBehind)
+            manager.maybeRefreshBlocking()
+            (before, shown, manager.lastRefreshKeptBehind)
+    yield res should be ((false, (10, false), false))
+
   atest("a refresh from a commit to a checkpoint with changed deletes succeeds"):
     for
       index <- newIndex()

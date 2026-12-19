@@ -173,13 +173,15 @@ class NrtMirrorSuite extends LuceneAspenSuite:
                 scala.concurrent.Await.result(refresh, 30.seconds)
                 val after = manager.acquire()
                 val kept = try after eq before finally manager.release(after)
+                val behind = manager.lastRefreshKeptBehind
                 // The download was cut short: files not begun before the cancel are still remote
                 val cutShort = !rd.readCheckpoint().get.files.forall((_, e) => isLocal(rd, e.fileId))
                 manager.maybeRefresh()
-                (kept, cutShort, manager.skippedCount, manager.heldLocal, numDocs(manager))
+                (kept, behind, cutShort, manager.skippedCount, manager.heldLocal, numDocs(manager),
+                  manager.lastRefreshKeptBehind)
               finally manager.release(before)
             finally gate.open()
-    yield res should be ((true, true, 0, 1, 10))
+    yield res should be ((true, true, true, 0, 1, 10, false))
 
   atest("a newer commit cancelling the mirror's target does not cancel a running checkpoint download"):
     for

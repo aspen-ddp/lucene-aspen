@@ -244,6 +244,48 @@ class NrtPublisherSuite extends LuceneAspenSuite:
           b.close()
     yield res should be (Some(true))
 
+  /** Publishes, after the writer's newest point was flushed but not published and a new writer took over, which deleted
+    * the point's files as unreferenced; with `opened` the point's segments were opened before the takeover (pooled in
+    * the writer), so the publish reaches the file lookup of its record rather than failing to open them. What the
+    * publish threw: whether it is `WriterFenced`, and whether a gone file is among what it suppressed
+    */
+  private def publishAfterTakeover(opened: Boolean): Future[(Option[Boolean], Boolean)] =
+    for
+      index <- newIndex()
+      res <- blockingly:
+        val a = open(index)
+        val b = open(index)
+        try
+          val writer = new IndexWriter(a, config())
+          try
+            val publisher = new AspenNrtPublisher(writer, a)
+            try
+              writer.addDocument(doc("c"))
+              writer.commit()
+              writer.addDocument(doc("late"))
+              writer.flush()
+              if opened then DirectoryReader.open(writer).close()
+              b.setLockToken(1L)
+              val successor = new IndexWriter(b, config())
+              try
+                val failure = Try(publisher.publish()).failed.toOption
+                (failure.map(_.isInstanceOf[WriterFenced]),
+                  failure.toList.flatMap(_.getSuppressed.toList).flatMap(causes)
+                    .exists(_.isInstanceOf[NoSuchFileException]))
+              finally successor.close()
+            finally Try(publisher.close())
+          finally Try(writer.rollback())
+        finally
+          a.close()
+          b.close()
+    yield res
+
+  atest("a publish failing after a takeover to open a point whose files the new writer deleted fails WriterFenced"):
+    publishAfterTakeover(opened = false).map(_ should be ((Some(true), true)))
+
+  atest("a publish failing after a takeover to look up files the new writer deleted fails WriterFenced"):
+    publishAfterTakeover(opened = true).map(_ should be ((Some(true), true)))
+
   atest("concurrent publish calls run one at a time and the last caller sees its documents published"):
     given ExecutionContext = ExecutionContext.global
     for

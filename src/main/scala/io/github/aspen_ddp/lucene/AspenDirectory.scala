@@ -271,6 +271,19 @@ final class AspenDirectory private (val index: AspenIndex, val options: Director
   private[lucene] def checkpointMaxBytes_=(limit: Option[Int]): Unit = checkpoints.maxBytes = limit
   private[lucene] def checkpointMaxBytes: Option[Int] = checkpoints.maxBytes
 
+  /** `WriterFenced` if this instance holds `write.lock` and its fence has moved on (or its lease may have been
+    * reclaimed), as the lock's `ensureValid` tells by reading the fence; `None` if it is still the holder's, if the
+    * lock is not held, or if that cannot be told
+    */
+  private[lucene] def writerFenced(): Option[WriterFenced] =
+    heldLock.get().flatMap: lock =>
+      try
+        lock.ensureValid()
+        None
+      catch
+        case f: WriterFenced => Some(f)
+        case NonFatal(_) => None
+
   /** The epoch of the held `write.lock`'s fence; `IllegalStateException` if it is not held */
   private[lucene] def writerEpoch: Long = heldFence().epoch
 

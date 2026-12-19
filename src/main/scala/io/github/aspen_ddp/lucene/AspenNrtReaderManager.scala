@@ -30,8 +30,10 @@ import scala.util.{Failure, Success}
   * it. A checkpoint is opened through its writer epoch's `CheckpointView`, so its files are read by the entries the
   * record names. A checkpoint one of whose files is gone is skipped for good and the refresh starts again, which then
   * shows a newer checkpoint or the newest commit; a second gone file in one refresh keeps the current reader, and the
-  * next refresh retries. The constructor fails if nothing can be opened: `IndexNotFoundException` with neither a commit
-  * nor a usable checkpoint. Other failures propagate.
+  * next refresh retries. `lastRefreshKeptBehind` tells whether the last refresh kept its reader so, short of a newer
+  * point (this, or the mirror-mode waits below), rather than because nothing newer exists. The constructor fails if
+  * nothing can be opened: `IndexNotFoundException` with neither a commit nor a usable checkpoint. Other failures
+  * propagate.
   *
   * Over a mirror-mode directory the newest commit is the file table's, and a refresh shows a winner only once it is
   * local: a commit once the mirror shows it (the refresh starts its download), a checkpoint once the refresh has
@@ -115,6 +117,16 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
 
   @volatile private var lastWarmReport: Option[WarmReport] = None
 
+  @volatile private var keptBehind = false
+
+  /** Whether the last refresh that returned kept the current reader although it found a newer point it could not show
+    * yet: a second gone file in one refresh, or in mirror mode a point not yet local (a commit the mirror does not show
+    * yet, a checkpoint whose download has not finished or failed). The next refresh tries again. False after a refresh
+    * that showed the newest point or found nothing newer, and before the first refresh. A caller that must know its
+    * refresh reached the newest point (to answer a waiter, say) reads it after the refresh, under the same refresh
+    */
+  def lastRefreshKeptBehind: Boolean = keptBehind
+
   /** Tests: what the newest warm did */
   private[lucene] def lastWarm: Option[WarmReport] = lastWarmReport
 
@@ -149,6 +161,8 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
     var attempts = 0
     var result: Option[DirectoryReader] = None
     var done = false
+    // Whether a newer point was found but not shown
+    var behind = false
     while !done do
       val newestCommit = directory.newestCommitGeneration()
       val record = directory.readCheckpoint()
@@ -180,6 +194,7 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
                 case _ => None
               track(reader, shown, ids))
             result = opened.map(_._1)
+            behind = opened.isEmpty
             done = true
           catch
             case e: IOException if isGone(e) =>
@@ -193,7 +208,9 @@ final class AspenNrtReaderManager(directory: AspenDirectory, executor: Option[Ex
               if attempts == 2 then
                 if old.isEmpty then throw e
                 logger.info(s"Keeping the current reader of $directory: two files were gone in one refresh")
+                behind = true
                 done = true
+    if old.isDefined then keptBehind = behind
     result
 
   /** Warms `reader`'s new segments before it is shown, within the directory's `prewarm` bounds. Warming swallows its
